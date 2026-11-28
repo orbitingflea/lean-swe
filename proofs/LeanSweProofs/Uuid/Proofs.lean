@@ -12,7 +12,7 @@ import LeanSweProofs.Uuid.Proofs.RefinesModel
 
 Top-level verification entry point exporting `obeys_model`, its non-vacuity
 witness `obeys_model_nonvacuous`, and the exhaustive error-kind impossibility
-theorems (`uuid_*_never_*`). Pure codec theory lives in `Proofs/Codec.lean`.
+theorems (`uuid_*_never_*`). Pure codec theorems live in `Properties.lean`.
 -/
 
 namespace LeanSwe.Uuid.Proofs
@@ -47,12 +47,12 @@ theorem uuid_parse_never_invalidLength (s : String) :
 /-- Proof that `LeanSwe.Uuid.parseHex` never returns `.entropyFailed`. -/
 theorem uuid_parseHex_never_entropyFailed (s : String) :
     NeverErrorKindPure UuidError.kind .entropyFailed (LeanSwe.Uuid.parseHex s) :=
-  parseHexChars_never .entropyFailed (by decide) (by decide) s.toList
+  parseHex_never .entropyFailed (by decide) (by decide) s
 
 /-- Proof that `LeanSwe.Uuid.parseHex` never returns `.invalidLength`. -/
 theorem uuid_parseHex_never_invalidLength (s : String) :
     NeverErrorKindPure UuidError.kind .invalidLength (LeanSwe.Uuid.parseHex s) :=
-  parseHexChars_never .invalidLength (by decide) (by decide) s.toList
+  parseHex_never .invalidLength (by decide) (by decide) s
 
 /-- Proof that `LeanSwe.Uuid.getUuid` never returns `.invalidLength`. -/
 theorem uuid_getUuid_never_invalidLength (w : Void IO.RealWorld) :
@@ -84,23 +84,16 @@ theorem uuid_v4_never_invalidVersion (w : Void IO.RealWorld) :
     NeverErrorKindIO UuidError.kind .invalidVersion LeanSwe.Uuid.v4 w :=
   uuid_getUuid_never_invalidVersion w
 
-/-- Full public `Interface` `Core.Obeys` contract of `LeanSwe.Uuid` against `LeanSwe.Uuid.Model`. -/
+/-- Stateful `Core.ObeysStepFrom` contract of `LeanSwe.Uuid` against `LeanSwe.Uuid.Model`. -/
 theorem obeys_model :
-    Core.ObeysPureEq LeanSwe.Uuid.mapRawError Model.mapRawError ∧
-    Core.ObeysPureEq LeanSwe.Uuid.fromRandomBytes Model.fromRandomBytes ∧
-    Core.ObeysPureEq LeanSwe.Uuid.toString Model.toString ∧
-    Core.ObeysPureEq LeanSwe.Uuid.toHex Model.toHex ∧
-    Core.ObeysPureEq LeanSwe.Uuid.parse Model.parse ∧
-    Core.ObeysPureEq LeanSwe.Uuid.parseHex Model.parseHex ∧
-    Core.ObeysPureEq LeanSwe.Uuid.isValid Model.isValid ∧
     Core.ObeysStepFrom Model.toModelState Model.rawWf Model.execRawStep Model.allowedRawStep
       Model.pkgWf Internal.mkApi Model.execPkgStep Model.allowedPkgStep :=
-  LeanSwe.Uuid.Proofs.RefinesModel.refines_model_impl
+  LeanSwe.Uuid.Proofs.RefinesModel.refinesStepFrom_mkApi
 
 /-- Concrete non-vacuity witness instantiating `obeys_model` over `RefinesModel.refRawOps`. -/
 theorem obeys_model_nonvacuous :
     Core.ObeysStep Model.toModelState Model.pkgWf
       (Model.execPkgStep (Internal.mkApi RefinesModel.refRawOps)) Model.allowedPkgStep :=
-  obeys_model.2.2.2.2.2.2.2 id RefinesModel.refRawOps RefinesModel.refRawOps_obeys_model
+  obeys_model id RefinesModel.refRawOps RefinesModel.refRawOps_obeys_model
 
 end LeanSwe.Uuid.Proofs

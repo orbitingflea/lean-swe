@@ -1,5 +1,6 @@
 import Core.Obeys
 import LeanSwe.Uuid.Types
+import LeanSwe.Uuid.Interface
 import LeanSweProofs.Uuid.Model
 
 /-!

@@ -29,8 +29,8 @@ Enforces:
      in an upper-layer `Proofs` theorem.
 4. Central error-coverage & differential-fuzz attestation:
    - Auto-discovers canonical `Core.NeverErrorKind{IO,BaseIO,Pure}` theorems from compiled `.olean`s.
-   - Validates fail-closed `scripts/package_manifest.json` (`purity`, `external_boundary`, `fuzz_suite`)
-     and `scripts/external_assumptions.json`.
+   - Validates fail-closed `scripts/package_manifest.json` (`kind`, `purity`, `external_boundary`,
+     `fuzz_suite`, `spec_style`, `unmodeled_pure_ops`) and `scripts/external_assumptions.json`.
    - Supports on-demand `--coverage-log <path> [--coverage-nonce <token> | --nonce <token>]`,
      `--strict-central-coverage`, and `--require-fuzz-equiv`, checking `LOG_INIT`/`LOG_CLOSE`, nonce,
      `ERR_HIT`, and `FUZZ_EQUIV` (`ok=true`, `steps > 0`, `total > 0`, `hit == total`, matching `fuzz_suite`).
@@ -1521,13 +1521,26 @@ private def resolveInterfaceOpForProj?
       matchesFound := matchesFound.push c.name
   return if matchesFound.size == 1 then some matchesFound[0]! else none
 
+private def isAsciiAlpha (c : Char) : Bool :=
+  ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z')
+
+private def isAsciiIdentCont (c : Char) : Bool :=
+  isAsciiAlpha c || ('0' ≤ c && c ≤ '9') || c == '_'
+
+private def isValidManifestOpIdent (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | c :: cs => isAsciiAlpha c && cs.all isAsciiIdentCont
+
 private def checkRefinesModelTheorem
     (env : Environment)
     (transImpsOf : Name → Std.HashSet Name)
     (knownPkgs : Array Name)
     (pkg : Name)
+    (purity? : Option String)
+    (unmodeledPureOps : Array String)
     (modelMods : Std.HashSet Name)
-    (axCacheIn : AxCache) : MetaM (Array String × AxCache) := do
+    (axCacheIn : AxCache) : MetaM (Array String × Std.HashSet Name × AxCache) := do
   let mut errs : Array String := #[]
   let mut axCache := axCacheIn
   let topProofMod := Name.str pkg "Proofs"
@@ -1541,9 +1554,9 @@ private def checkRefinesModelTheorem
 
   let thmName := Name.str topProofMod "obeys_model"
   let some (.thmInfo tv) := env.find? thmName
-    | return (#[s!"MISSING_REFINES_MODEL: {pkg} lacks public theorem {thmName}"], axCache)
+    | return (#[s!"MISSING_REFINES_MODEL: {pkg} lacks public theorem {thmName}"], {}, axCache)
   if isPrivateName thmName || normalizeLeanSweMod (moduleOfConst env thmName) != topProofMod then
-    return (#[s!"MISSING_REFINES_MODEL: {thmName} must be a public theorem in {topProofMod}"], axCache)
+    return (#[s!"MISSING_REFINES_MODEL: {thmName} must be a public theorem in {topProofMod}"], {}, axCache)
 
   let (badAx?, nextAx) ← checkAxiomsOk axCache thmName
   axCache := nextAx
@@ -2028,8 +2041,12 @@ private def checkRefinesModelTheorem
             |>.insert (Name.str pkg "defaultOpsBase")
             |>.insert (Name.str pkg "defaultRawOps")
         let ifaceSingleton : Std.HashSet Name := Std.HashSet.emptyWithCapacity 1 |>.insert ifaceMod
+        let unmodeledSet : Std.HashSet Name :=
+          unmodeledPureOps.foldl (fun s op => s.insert (Name.str pkg op)) {}
+        let mut exposedPureOps : Std.HashSet Name := {}
         let mut sawAnyIfaceOp := false
         let mut sawAnyEffectfulOp := false
+        let mut sawCoveredPureOp := false
         for c in ifaceData.constants do
           let .defnInfo dv := c | continue
           if isPrivateName c.name || isCompilerAux c.name || env.isProjectionFn c.name then continue
@@ -2046,8 +2063,22 @@ private def checkRefinesModelTheorem
             if !coveredStepOps.contains c.name && !coveredByFields && !coveredByHelper && !coveredByBuilder then
               errs := errs.push s!"INCOMPLETE_INTERFACE_REFINEMENT: effectful Interface operation {c.name} is not covered by {thmName}"
           else
-            if !coveredPureOps.contains c.name then
-              errs := errs.push s!"INCOMPLETE_INTERFACE_REFINEMENT: pure Interface operation {c.name} is missing from {thmName}"
+            exposedPureOps := exposedPureOps.insert c.name
+            if coveredPureOps.contains c.name then
+              sawCoveredPureOp := true
+            else if !unmodeledSet.contains c.name then
+              errs := errs.push s!"INCOMPLETE_INTERFACE_REFINEMENT: pure Interface operation {c.name} is not covered by {thmName}"
+        if !unmodeledPureOps.isEmpty then
+          if purity? == some "pure" || !sawAnyEffectfulOp then
+            errs := errs.push s!"INCOMPLETE_INTERFACE_REFINEMENT: package {pkg} declares 'unmodeled_pure_ops' without any effectful Interface operation"
+          for opStr in unmodeledPureOps do
+            let opFull := Name.str pkg opStr
+            if !exposedPureOps.contains opFull then
+              errs := errs.push s!"STALE_UNMODELED_PURE_OP: {pkg} lists '{opStr}' in scripts/package_manifest.json 'unmodeled_pure_ops', which is not a public pure Interface operation"
+            else if coveredPureOps.contains opFull then
+              errs := errs.push s!"STALE_UNMODELED_PURE_OP: {pkg} lists '{opStr}' in scripts/package_manifest.json 'unmodeled_pure_ops', but {opFull} is already covered by {thmName}"
+        if sawAnyIfaceOp && !sawAnyEffectfulOp && !sawCoveredPureOp then
+          errs := errs.push s!"INCOMPLETE_INTERFACE_REFINEMENT: pure-only package {pkg} covers zero pure Interface operations in {thmName}"
         if sawAnyEffectfulOp && !coveredCapBuilders.isEmpty then
           let defApiName := Name.str pkg "defaultApi"
           let defOpsName := Name.str pkg "defaultOps"
@@ -2103,7 +2134,7 @@ private def checkRefinesModelTheorem
     else
       errs := errs.push s!"INCOMPLETE_INTERFACE_REFINEMENT: {ifaceMod} is not imported"
 
-  return (errs, axCache)
+  return (errs, coveredPureOps, axCache)
 
 private structure CliConfig where
   libDir : System.FilePath := ".lake/build/lib/lean"
@@ -2157,11 +2188,18 @@ private structure CoverageLogData where
   sawInit : Bool := false
   sawClose : Bool := false
 
+private structure ParsedPackageManifest where
+  present : Bool := false
+  purity : Std.HashMap Name String := {}
+  externalBoundary : Std.HashMap Name Bool := {}
+  fuzzSuite : Std.HashMap Name String := {}
+  unmodeledPureOps : Std.HashMap Name (Array String) := {}
+
 private def parsePackageManifest (repoDir : System.FilePath) :
-    IO (Except String (Bool × Std.HashMap Name String × Std.HashMap Name Bool × Std.HashMap Name String)) := do
+    IO (Except String ParsedPackageManifest) := do
   let manifestPath := repoDir / "scripts" / "package_manifest.json"
   if !(← manifestPath.pathExists) then
-    return .ok (false, {}, {}, {})
+    return .ok {}
   let raw ← IO.FS.readFile manifestPath
   match Lean.Json.parse raw with
   | .error err => return .error s!"MALFORMED_PACKAGE_MANIFEST: {err}"
@@ -2171,14 +2209,34 @@ private def parsePackageManifest (repoDir : System.FilePath) :
     let mut purityOut : Std.HashMap Name String := {}
     let mut extBoundaryOut : Std.HashMap Name Bool := {}
     let mut fuzzSuiteOut : Std.HashMap Name String := {}
+    let mut unmodeledOut : Std.HashMap Name (Array String) := {}
     for (pkgStr, entry) in pkgs do
-      let .obj _ := entry
+      let .obj entryObj := entry
         | return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' entry must be a JSON object"
+      for (k, _) in entryObj do
+        if k != "kind" && k != "purity" && k != "deps" && k != "external_boundary" &&
+            k != "fuzz_suite" && k != "spec_style" && k != "unmodeled_pure_ops" then
+          return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has unknown key '{k}'"
+      let mut entryKind? : Option String := none
+      match entry.getObjVal? "kind" with
+      | .error _ => pure ()
+      | .ok kVal =>
+        match kVal.getStr? with
+        | .ok kStr =>
+          if kStr != "model" && kStr != "property" && kStr != "support" then
+            return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has invalid 'kind' '{kStr}'"
+          entryKind? := some kStr
+        | .error _ => return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has non-string 'kind'"
+      let mut entryPurity? : Option String := none
       match entry.getObjVal? "purity" with
       | .error _ => pure ()
       | .ok pVal =>
         match pVal.getStr? with
-        | .ok pStr => purityOut := purityOut.insert pkgStr.toName pStr
+        | .ok pStr =>
+          if pStr != "pure" && pStr != "nondet_io" && pStr != "mixed" && pStr != "types_only" then
+            return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has invalid 'purity' '{pStr}'"
+          entryPurity? := some pStr
+          purityOut := purityOut.insert pkgStr.toName pStr
         | .error _ => return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has non-string 'purity'"
       match entry.getObjValAs? Bool "external_boundary" with
       | .ok eb => extBoundaryOut := extBoundaryOut.insert pkgStr.toName eb
@@ -2194,7 +2252,54 @@ private def parsePackageManifest (repoDir : System.FilePath) :
           fuzzSuiteOut := fuzzSuiteOut.insert pkgStr.toName fsStr
         | .error _ =>
           return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has non-string 'fuzz_suite'"
-    return .ok (true, purityOut, extBoundaryOut, fuzzSuiteOut)
+      let mut entrySpecStyle? : Option String := none
+      match entry.getObjVal? "spec_style" with
+      | .error _ => pure ()
+      | .ok ssVal =>
+        match ssVal.getStr? with
+        | .ok ssStr =>
+          if ssStr != "pure_eq" && ssStr != "inverse_render" && ssStr != "state_step" then
+            return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has invalid 'spec_style' '{ssStr}'"
+          entrySpecStyle? := some ssStr
+        | .error _ =>
+          return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has non-string 'spec_style'"
+      match entry.getObjVal? "unmodeled_pure_ops" with
+      | .error _ => pure ()
+      | .ok uVal =>
+        if entryKind? != some "model" then
+          return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' declares 'unmodeled_pure_ops' but kind is not 'model'"
+        if entryPurity? != some "mixed" && entryPurity? != some "nondet_io" then
+          return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' declares 'unmodeled_pure_ops' with disallowed purity"
+        if entrySpecStyle? != some "state_step" then
+          return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' declares 'unmodeled_pure_ops' without spec_style 'state_step'"
+        let .arr uArr := uVal
+          | return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has non-array 'unmodeled_pure_ops'"
+        if uArr.isEmpty then
+          return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has empty 'unmodeled_pure_ops'"
+        let mut ops : Array String := #[]
+        let mut seenOps : Std.HashSet String := {}
+        let mut prevOp? : Option String := none
+        for item in uArr do
+          let .ok opStr := item.getStr?
+            | return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has non-string entry in 'unmodeled_pure_ops'"
+          if !isValidManifestOpIdent opStr then
+            return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has invalid identifier '{opStr}' in 'unmodeled_pure_ops'"
+          if seenOps.contains opStr then
+            return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' has duplicate entry '{opStr}' in 'unmodeled_pure_ops'"
+          if let some prevOp := prevOp? then
+            if !(prevOp < opStr) then
+              return .error s!"MALFORMED_PACKAGE_MANIFEST: package '{pkgStr}' field 'unmodeled_pure_ops' must be sorted"
+          seenOps := seenOps.insert opStr
+          prevOp? := some opStr
+          ops := ops.push opStr
+        unmodeledOut := unmodeledOut.insert pkgStr.toName ops
+    return .ok {
+      present := true
+      purity := purityOut
+      externalBoundary := extBoundaryOut
+      fuzzSuite := fuzzSuiteOut
+      unmodeledPureOps := unmodeledOut
+    }
 
 private def isPurePackage (env : Environment) (knownPkgs : Array Name)
     (purityMap : Std.HashMap Name String) (pkg : Name) : Bool :=
@@ -2430,7 +2535,9 @@ private def discoverProvedImpossibleCells
           cells := cells.insert cell c.name
   return (cells, errs, axCache)
 
-private def renderExpectedObeysSig (env : Environment) (knownPkgs : Array Name) (rawPkg : Name) :
+private def renderExpectedObeysSig
+    (env : Environment) (knownPkgs : Array Name)
+    (unmodeledPureOpsMap : Std.HashMap Name (Array String)) (rawPkg : Name) :
     MetaM (Except String String) := do
   let leanSweCand := ("LeanSwe." ++ rawPkg.toString).toName
   let pkg :=
@@ -2444,6 +2551,10 @@ private def renderExpectedObeysSig (env : Environment) (knownPkgs : Array Name) 
     | return .error s!"UNKNOWN_PACKAGE_FOR_PRINT_SIG: {rawPkg} has no imported module {ifaceMod}"
   let some ifaceData := env.header.moduleData[ifaceIdx]?
     | return .error s!"UNKNOWN_PACKAGE_FOR_PRINT_SIG: missing module data for {ifaceMod}"
+  let unmodeledOps := unmodeledPureOpsMap.getD pkg #[]
+  let unmodeledSet : Std.HashSet Name :=
+    unmodeledOps.foldl (fun s op => s.insert (Name.str pkg op)) {}
+  let mut exposedPureOps : Std.HashSet Name := {}
   let mut pureOps : Array (Name × Expr) := #[]
   let mut effOps : Array Name := #[]
   for c in ifaceData.constants do
@@ -2454,7 +2565,15 @@ private def renderExpectedObeysSig (env : Environment) (knownPkgs : Array Name) 
     if ← isEffectfulInterfaceOp env c.type c.name then
       effOps := effOps.push c.name
     else
-      pureOps := pureOps.push (c.name, c.type)
+      exposedPureOps := exposedPureOps.insert c.name
+      if !unmodeledSet.contains c.name then
+        pureOps := pureOps.push (c.name, c.type)
+  if !unmodeledOps.isEmpty then
+    if effOps.isEmpty then
+      return .error s!"INCOMPLETE_INTERFACE_REFINEMENT: package {pkg} declares 'unmodeled_pure_ops' without any effectful Interface operation"
+    for opStr in unmodeledOps do
+      if !exposedPureOps.contains (Name.str pkg opStr) then
+        return .error s!"STALE_UNMODELED_PURE_OP: {pkg} lists '{opStr}' in scripts/package_manifest.json 'unmodeled_pure_ops', which is not a public pure Interface operation"
   pureOps := pureOps.qsort (fun a b => a.1.toString < b.1.toString)
   effOps := effOps.qsort (fun a b => a.toString < b.toString)
   let modelMod := Name.str pkg "Model"
@@ -2579,9 +2698,14 @@ unsafe def main (args : List String) : IO UInt32 := do
       | _ => pure ()
 
   if let some targetPkg := cfg.printSigPkg? then
+    let pkgManifest ← match ← parsePackageManifest repoDir with
+      | .ok pm => pure pm
+      | .error err =>
+        IO.eprintln err
+        return 1
     let ctx : Core.Context := { fileName := "<CheckAssumptions>", fileMap := default, maxHeartbeats := 0, maxRecDepth := 8192 }
     let state : Core.State := { env }
-    let (res, _) ← (Meta.MetaM.run' (renderExpectedObeysSig env knownPkgs targetPkg)).toIO ctx state
+    let (res, _) ← (Meta.MetaM.run' (renderExpectedObeysSig env knownPkgs pkgManifest.unmodeledPureOps targetPkg)).toIO ctx state
     match res with
     | .ok sigText =>
       IO.println sigText
@@ -2612,11 +2736,16 @@ unsafe def main (args : List String) : IO UInt32 := do
       errors := errors.push err
       pure (false, ({} : Std.HashSet String), true)
 
-  let (hasPkgManifest, purityMap, extBoundaryMap, fuzzSuiteMap) ← match ← parsePackageManifest repoDir with
+  let pkgManifest ← match ← parsePackageManifest repoDir with
     | .ok res => pure res
     | .error err =>
       errors := errors.push err
-      pure (false, ({} : Std.HashMap Name String), ({} : Std.HashMap Name Bool), ({} : Std.HashMap Name String))
+      pure {}
+  let hasPkgManifest := pkgManifest.present
+  let purityMap := pkgManifest.purity
+  let extBoundaryMap := pkgManifest.externalBoundary
+  let fuzzSuiteMap := pkgManifest.fuzzSuite
+  let unmodeledPureOpsMap := pkgManifest.unmodeledPureOps
 
   let mut fuzzCoveredPkgs : Std.HashSet Name := {}
   if !suitesManifestFailed then
@@ -2977,6 +3106,7 @@ unsafe def main (args : List String) : IO UInt32 := do
         errs := errs.push s!"UNUSED_FORMAL_ASSUMPTION: {aName} in {m} is not consumed as a hypothesis by any upper-layer Proofs theorem"
 
     let mut obeysVerifiedPkgs : Std.HashSet Name := {}
+    let mut obeysCoveredPureOps : Std.HashMap Name (Std.HashSet Name) := {}
     for pkg in knownPkgs do
       let inSuites := fuzzCoveredPkgs.contains pkg
       let isExtPkg := isExternalBoundaryPkg env knownPkgs pkg
@@ -3021,12 +3151,23 @@ unsafe def main (args : List String) : IO UInt32 := do
                         modelDefCount := modelDefCount + 1
           if modelDefCount == 0 then
             errs := errs.push s!"EMPTY_OR_STUB_MODEL: {modelMod} for {pkg} defines zero non-trivial public computational functions"
+        let pkgUnmodeledPureOps := unmodeledPureOpsMap.getD pkg #[]
         if needsRefinesModel then
-          let (refErrs, nextAx) ← checkRefinesModelTheorem env transImpsOf knownPkgs pkg modelMods axCache
+          let (refErrs, coveredPure, nextAx) ← checkRefinesModelTheorem env transImpsOf knownPkgs pkg (purityMap.get? pkg) pkgUnmodeledPureOps modelMods axCache
           axCache := nextAx
           errs := errs ++ refErrs
           if refErrs.isEmpty then
             obeysVerifiedPkgs := obeysVerifiedPkgs.insert pkg
+            obeysCoveredPureOps := obeysCoveredPureOps.insert pkg coveredPure
+        else if !pkgUnmodeledPureOps.isEmpty then
+          errs := errs.push s!"MALFORMED_PACKAGE_MANIFEST: package {pkg} declares 'unmodeled_pure_ops' but has no obeys_model refinement check"
+      else if !(unmodeledPureOpsMap.getD pkg #[]).isEmpty then
+        errs := errs.push s!"MALFORMED_PACKAGE_MANIFEST: package {pkg} declares 'unmodeled_pure_ops' but has no obeys_model refinement check"
+
+    let knownPkgSet : Std.HashSet Name := knownPkgs.foldl (fun s p => s.insert p) {}
+    for (mPkg, ops) in (unmodeledPureOpsMap.toList.toArray.qsort (fun a b => a.1.toString < b.1.toString)) do
+      if !ops.isEmpty && !knownPkgSet.contains mPkg then
+        errs := errs.push s!"MALFORMED_PACKAGE_MANIFEST: package {mPkg} declares 'unmodeled_pure_ops' but is not a compiled package"
 
     let mut checkedSpecPkgs : Std.HashSet Name := {}
     for pkgNs in knownPkgs do
@@ -3113,8 +3254,10 @@ unsafe def main (args : List String) : IO UInt32 := do
                     pure false
                   else if ← isCapabilityBundleConst env knownPkgs pkgNs reqName dv.type then
                     pure false
-                  else
+                  else if ← isEffectfulInterfaceOp env dv.type reqName then
                     pure true
+                  else
+                    pure ((obeysCoveredPureOps.getD pkgNs {}).contains reqName)
                 | _ => pure false
             for ctor in enumInd.ctors do
               pkgResolvedCells := pkgResolvedCells.push (reqName, ctor)

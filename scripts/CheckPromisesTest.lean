@@ -272,6 +272,66 @@ def main (_ : List String) : IO UInt32 := do
       writeFileCreatingParents (root / "scripts/package_manifest.json")
         (baselineManifestJson.replace "    \"LeanSwe.MiniPure\": {\"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"pure_eq\"},\n" "")
 
+    runStd "manifest_valid_unmodeled_pure_ops_ok" none fun root _ _ => do
+      writeFileCreatingParents (root / "scripts/package_manifest.json")
+        (baselineManifestJson.replace
+          "\"LeanSwe.MiniComp\": {\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"state_step\"}"
+          "\"LeanSwe.MiniComp\": {\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"alpha\", \"beta\"]}")
+
+    for (label, badField) in #[
+        ("manifest_fuzz_suite_empty", "\"fuzz_suite\": \"\""),
+        ("manifest_fuzz_suite_whitespace", "\"fuzz_suite\": \"   \""),
+        ("manifest_fuzz_suite_nonstring", "\"fuzz_suite\": 123"),
+        ("manifest_unmodeled_pure_ops_empty", "\"unmodeled_pure_ops\": []"),
+        ("manifest_unmodeled_pure_ops_nonarray", "\"unmodeled_pure_ops\": \"alpha\""),
+        ("manifest_unmodeled_pure_ops_null", "\"unmodeled_pure_ops\": null"),
+        ("manifest_unmodeled_pure_ops_nonstr", "\"unmodeled_pure_ops\": [123]"),
+        ("manifest_unmodeled_pure_ops_empty_elem", "\"unmodeled_pure_ops\": [\"\"]"),
+        ("manifest_unmodeled_pure_ops_space_elem", "\"unmodeled_pure_ops\": [\" alpha\"]"),
+        ("manifest_unmodeled_pure_ops_digit_elem", "\"unmodeled_pure_ops\": [\"1alpha\"]"),
+        ("manifest_unmodeled_pure_ops_underscore_elem", "\"unmodeled_pure_ops\": [\"_alpha\"]"),
+        ("manifest_unmodeled_pure_ops_nonascii_elem", "\"unmodeled_pure_ops\": [\"αβ\"]"),
+        ("manifest_unmodeled_pure_ops_dotted", "\"unmodeled_pure_ops\": [\"Sub.alpha\"]"),
+        ("manifest_unmodeled_pure_ops_dup", "\"unmodeled_pure_ops\": [\"alpha\", \"alpha\"]"),
+        ("manifest_unmodeled_pure_ops_unsorted", "\"unmodeled_pure_ops\": [\"beta\", \"alpha\"]"),
+        ("manifest_unknown_key_rejected", "\"bogus_key\": true")] do
+      runStd label (some "MANIFEST_SCHEMA_ERROR") fun root _ _ => do
+        writeFileCreatingParents (root / "scripts/package_manifest.json")
+          (baselineManifestJson.replace
+            "\"LeanSwe.MiniComp\": {\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"state_step\"}"
+            s!"\"LeanSwe.MiniComp\": \{\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"state_step\", {badField}}")
+
+    for (label, replacementEntry) in #[
+        ("manifest_spec_style_empty_rejected",
+          "\"LeanSwe.MiniComp\": {\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"\"}"),
+        ("manifest_spec_style_invalid_rejected",
+          "\"LeanSwe.MiniComp\": {\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"bogus\"}"),
+        ("manifest_spec_style_nonstring_rejected",
+          "\"LeanSwe.MiniComp\": {\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": 123}"),
+        ("manifest_unmodeled_pure_ops_on_support_kind_rejected",
+          "\"LeanSwe.MiniComp\": {\"kind\": \"support\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"alpha\"]}"),
+        ("manifest_unmodeled_pure_ops_on_property_kind_rejected",
+          "\"LeanSwe.MiniComp\": {\"kind\": \"property\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"alpha\"]}"),
+        ("manifest_unmodeled_pure_ops_on_types_only_rejected",
+          "\"LeanSwe.MiniComp\": {\"kind\": \"model\", \"purity\": \"types_only\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"alpha\"]}"),
+        ("manifest_unmodeled_pure_ops_on_pure_eq_rejected",
+          "\"LeanSwe.MiniComp\": {\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"pure_eq\", \"unmodeled_pure_ops\": [\"alpha\"]}"),
+        ("manifest_unmodeled_pure_ops_on_inverse_render_rejected",
+          "\"LeanSwe.MiniComp\": {\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"inverse_render\", \"unmodeled_pure_ops\": [\"alpha\"]}"),
+        ("manifest_unmodeled_pure_ops_missing_spec_style_rejected",
+          "\"LeanSwe.MiniComp\": {\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"unmodeled_pure_ops\": [\"alpha\"]}")] do
+      runStd label (some "MANIFEST_SCHEMA_ERROR") fun root _ _ => do
+        writeFileCreatingParents (root / "scripts/package_manifest.json")
+          (baselineManifestJson.replace
+            "\"LeanSwe.MiniComp\": {\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [\"LeanSwe.MiniLeaf\"], \"external_boundary\": false, \"spec_style\": \"state_step\"}"
+            replacementEntry)
+
+    runStd "manifest_unmodeled_pure_ops_on_pure_pkg_rejected" (some "MANIFEST_SCHEMA_ERROR") fun root _ _ => do
+      writeFileCreatingParents (root / "scripts/package_manifest.json")
+        (baselineManifestJson.replace
+          "\"LeanSwe.MiniPure\": {\"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"pure_eq\"}"
+          "\"LeanSwe.MiniPure\": {\"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\"]}")
+
     runFiles "builder_mismatch" (some "MIDDLE_HOOK_VIOLATION") #[
       ("LeanSwe/MiniComp/Impl.lean",
        "import LeanSwe.MiniLeaf.Types\nimport LeanSwe.MiniComp.Types\nnamespace LeanSwe.MiniComp.Internal\n" ++

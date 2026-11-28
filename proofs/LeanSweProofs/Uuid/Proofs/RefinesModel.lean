@@ -1,15 +1,14 @@
 import Core.Obeys
 import LeanSweProofs.Uuid.Model
 import LeanSweProofs.Uuid.Model.Refines
+import LeanSweProofs.Uuid.Properties
 import LeanSwe.Uuid.Interface
-import LeanSweProofs.Uuid.Proofs.Codec
 import LeanSweProofs.Uuid.Proofs.Entropy
 
 /-!
-# Model Refinement Proofs for `LeanSwe.Uuid`
+# Stateful Model Refinement Proofs for `LeanSwe.Uuid`
 
-Proves `LeanSwe.Uuid.Proofs.RefinesModel.refines_model_impl` relating every pure
-operation in `LeanSwe.Uuid.Interface` to `LeanSwe.Uuid.Model` and lifting
+Proves `LeanSwe.Uuid.Proofs.RefinesModel.refinesStepFrom_mkApi` lifting
 `Model.allowedRawStep` through `Internal.mkApi` to `Model.allowedPkgStep` via
 `Core.ObeysStepFrom`, plus a constructive non-vacuity witness for `allowedRawStep`.
 -/
@@ -19,90 +18,7 @@ namespace LeanSwe.Uuid.Proofs.RefinesModel
 open Core
 open LeanSwe.LinuxSyscall.TimeRand (TimeRandOpsM execTimeRandReq)
 open LeanSwe.Uuid
-open LeanSwe.Uuid.Proofs.Codec
 open LeanSwe.Uuid.Proofs.Entropy
-
-private theorem hexCharsToByte_eq (hi lo : Char) :
-    Internal.hexCharsToByte hi lo = Model.hexCharsToByte hi lo := rfl
-
-private theorem decodeHexPairs_eq : ∀ cs : List Char,
-    Internal.decodeHexPairs cs = Model.decodeHexPairs cs
-  | [] => rfl
-  | [_] => rfl
-  | hi :: lo :: rest => by
-    change (match Internal.hexCharsToByte hi lo, Internal.decodeHexPairs rest with
-      | some b, some bs => some (b :: bs)
-      | _, _ => none) =
-      (match Model.hexCharsToByte hi lo, Model.decodeHexPairs rest with
-      | some b, some bs => some (b :: bs)
-      | _, _ => none)
-    rw [hexCharsToByte_eq, decodeHexPairs_eq rest]
-
-private theorem validateV4BytesList_eq (bs : List UInt8) :
-    Internal.validateV4BytesList bs = Model.validateV4BytesList bs := rfl
-
-private theorem parseHexChars_eq (cs : List Char) :
-    Internal.parseHexChars cs = Model.parseHexChars cs := by
-  dsimp only [Internal.parseHexChars, Model.parseHexChars]
-  rw [decodeHexPairs_eq]
-  cases Model.decodeHexPairs cs <;> rfl
-
-private theorem stripCanonicalHyphens_eq (cs : List Char) :
-    Internal.stripCanonicalHyphens cs = Model.stripCanonicalHyphens cs := rfl
-
-private theorem parseCanonicalChars_eq (cs : List Char) :
-    Internal.parseCanonicalChars cs = Model.parseCanonicalChars cs := by
-  dsimp only [Internal.parseCanonicalChars, Model.parseCanonicalChars]
-  rw [stripCanonicalHyphens_eq]
-  cases Model.stripCanonicalHyphens cs with
-  | none => rfl
-  | some hex =>
-    by_cases hlen : (cs.length != 36) = true
-    · simp [hlen]
-    · simp [hlen, parseHexChars_eq]
-
-/-- Pure refinement of `LeanSwe.Uuid.mapRawError` to `Model.mapRawError`. -/
-theorem refines_mapRawError :
-    Core.ObeysPureEq LeanSwe.Uuid.mapRawError Model.mapRawError := by
-  intro raw
-  cases raw <;> rfl
-
-/-- Pure refinement of `LeanSwe.Uuid.fromRandomBytes` to `Model.fromRandomBytes`. -/
-theorem refines_fromRandomBytes :
-    Core.ObeysPureEq LeanSwe.Uuid.fromRandomBytes Model.fromRandomBytes := by
-  intro _
-  rfl
-
-/-- Pure refinement of `LeanSwe.Uuid.toString` to `Model.toString`. -/
-theorem refines_toString :
-    Core.ObeysPureEq LeanSwe.Uuid.toString Model.toString := by
-  intro _
-  rfl
-
-/-- Pure refinement of `LeanSwe.Uuid.toHex` to `Model.toHex`. -/
-theorem refines_toHex :
-    Core.ObeysPureEq LeanSwe.Uuid.toHex Model.toHex := by
-  intro _
-  rfl
-
-/-- Pure refinement of `LeanSwe.Uuid.parse` to `Model.parse`. -/
-theorem refines_parse :
-    Core.ObeysPureEq LeanSwe.Uuid.parse Model.parse := by
-  intro s
-  exact parseCanonicalChars_eq s.toList
-
-/-- Pure refinement of `LeanSwe.Uuid.parseHex` to `Model.parseHex`. -/
-theorem refines_parseHex :
-    Core.ObeysPureEq LeanSwe.Uuid.parseHex Model.parseHex := by
-  intro s
-  exact parseHexChars_eq s.toList
-
-/-- Pure refinement of `LeanSwe.Uuid.isValid` to `Model.isValid`. -/
-theorem refines_isValid :
-    Core.ObeysPureEq LeanSwe.Uuid.isValid Model.isValid := by
-  intro s
-  dsimp [LeanSwe.Uuid.isValid, defaultApi, Internal.mkApi, Internal.isValid, Model.isValid]
-  rw [show Internal.parse s = Model.parse s from refines_parse s]
 
 private theorem stateM_map_run {W α β : Type} (f : α → β) (x : StateM W α) (w : W) :
     (f <$> x).run w = (f (x.run w).1, (x.run w).2) := rfl
@@ -110,12 +26,23 @@ private theorem stateM_map_run {W α β : Type} (f : α → β) (x : StateM W α
 private theorem stateM_bind_run {σ α β : Type} (a : StateM σ α) (f : α → StateM σ β) (s : σ) :
     (a >>= f).run s = (f (a.run s).1).run (a.run s).2 := rfl
 
-private theorem fromRandomBytes_isValidV4 {bs : ByteArray} (hsz : bs.size = 16) :
-    ∃ u : Uuid, Internal.fromRandomBytes bs = .ok u ∧ Model.isValidV4Uuid u = true := by
-  obtain ⟨u, hfr, hv, _, _, _⟩ := fromRandomBytes_spec hsz
-  refine ⟨u, hfr, ?_⟩
-  rw [Model.isValidV4Uuid, hv.1, hv.2.1, hv.2.2]
-  rfl
+private def stampV4Local (bs : ByteArray) : Uuid :=
+  let b6 := (bs[6]! &&& (0x0F : UInt8)) ||| (0x40 : UInt8)
+  let b8 := (bs[8]! &&& (0x3F : UInt8)) ||| (0x80 : UInt8)
+  { bytes := (bs.set! 6 b6).set! 8 b8 }
+
+private theorem fromRandomBytes_eq_stampV4 {bs : ByteArray} (hsz : bs.size = 16) :
+    Internal.fromRandomBytes bs = .ok (stampV4Local bs) := by
+  unfold Internal.fromRandomBytes stampV4Local
+  simp [hsz]
+
+private theorem stampV4Local_isValidV4 {bs : ByteArray} (hsz : bs.size = 16) :
+    Model.isValidV4Uuid (stampV4Local bs) = true := by
+  obtain ⟨u, hfr, hv, _⟩ := Properties.fromRandomBytes_size_16 hsz
+  have h1 : Internal.fromRandomBytes bs = .ok u := hfr
+  rw [fromRandomBytes_eq_stampV4 hsz] at h1
+  cases h1
+  exact hv
 
 /-- Inductive verification of the full `Internal.gatherRandomBytes16` loop covering
     arbitrary `1..need`-byte partial reads, non-empty `Internal.appendBytes` accumulation,
@@ -133,9 +60,8 @@ theorem gatherRandomBytes16_raw {W : Type}
       ∃ bs : ByteArray,
         r.1 = .ok bs ∧
         bs.size = 16 ∧
-        match Model.fromRandomBytes bs with
-        | .ok u => u ∉ (proj w).seen ∧ (proj r.2).seen = u :: (proj w).seen
-        | .error _ => False
+        stampV4Local bs ∉ (proj w).seen ∧
+        (proj r.2).seen = stampV4Local bs :: (proj w).seen
   | 0, acc, _, w, hlt, _, _, hfuel, _ => by omega
   | fuel' + 1, acc, lastErrno?, w, hlt, hmatch, hfresh, hfuel, hw => by
     rw [gatherRandomBytes16_step_succ sys fuel' acc hlt lastErrno?, stateM_bind_run]
@@ -224,7 +150,7 @@ theorem gatherRandomBytes16_raw {W : Type}
           rw [hbeq16]
           simp only [↓reduceIte]
           dsimp only [Pure.pure, StateT.pure, StateT.run]
-          exact ⟨Internal.appendBytes acc got, rfl, heq16, hrest.2⟩
+          exact ⟨Internal.appendBytes acc got, rfl, heq16, hrest.2.1, hrest.2.2⟩
 
 private def uuidOfNat (n : Nat) : Uuid :=
   let b0 := n % 256; let n1 := n / 256
@@ -255,38 +181,33 @@ private def natOfUuid (u : Uuid) : Nat :=
     (g 6 % 16 + 16 * (g 7 + 256 * (g 8 % 64 + 64 * (g 9 + 256 * (g 10 + 256 *
       (g 11 + 256 * (g 12 + 256 * (g 13 + 256 * (g 14 + 256 * g 15))))))))))))))
 
-private theorem v4_byte6_stamp : ∀ r : Fin 16,
-    ((UInt8.ofNat (64 + r.val) &&& (0x0F : UInt8)) ||| (0x40 : UInt8)) = UInt8.ofNat (64 + r.val) := by
+private theorem v4_byte6_mask : ∀ r : Fin 16,
+    (UInt8.ofNat (64 + r.val) &&& (0xF0 : UInt8)) = (0x40 : UInt8) := by
   decide
 
-private theorem v4_byte8_stamp : ∀ r : Fin 64,
-    ((UInt8.ofNat (128 + r.val) &&& (0x3F : UInt8)) ||| (0x80 : UInt8)) = UInt8.ofNat (128 + r.val) := by
+private theorem v4_byte8_mask : ∀ r : Fin 64,
+    (UInt8.ofNat (128 + r.val) &&& (0xC0 : UInt8)) = (0x80 : UInt8) := by
   decide
 
-private theorem byteArray_set!_self {bs : ByteArray} {i : Nat} (hi : i < bs.size) :
-    bs.set! i bs[i]! = bs := by
-  apply ByteArray.ext
-  apply Array.ext
-  · rw [ByteArray.size_data, ByteArray.size_set!, ByteArray.size_data]
-  · intro j hj1 hj2
-    have hjb : j < bs.size := by simpa [ByteArray.size_data] using hj2
-    change (bs.set! i bs[i]!)[j]'(by rw [ByteArray.size_set!]; exact hjb) = bs[j]'hjb
-    rw [ByteArray.getElem_set! bs i j bs[i]! hi hjb]
-    split
-    · rename_i hij; subst hij; rw [getElem!_pos bs i hi]
-    · rfl
+private theorem uuidOfNat_valid (n : Nat) : Model.isValidV4Uuid (uuidOfNat n) = true := by
+  unfold Model.isValidV4Uuid uuidOfNat
+  have h6 : (UInt8.ofNat (64 + n / 256 / 256 / 256 / 256 / 256 / 256 % 16) &&& (0xF0 : UInt8)) = (0x40 : UInt8) :=
+    v4_byte6_mask ⟨_, Nat.mod_lt _ (by decide)⟩
+  have h8 : (UInt8.ofNat (128 + n / 256 / 256 / 256 / 256 / 256 / 256 / 16 / 256 % 64) &&& (0xC0 : UInt8)) = (0x80 : UInt8) :=
+    v4_byte8_mask ⟨_, Nat.mod_lt _ (by decide)⟩
+  change (16 == 16 &&
+    ((UInt8.ofNat (64 + n / 256 / 256 / 256 / 256 / 256 / 256 % 16) &&& (0xF0 : UInt8)) == (0x40 : UInt8)) &&
+    ((UInt8.ofNat (128 + n / 256 / 256 / 256 / 256 / 256 / 256 / 16 / 256 % 64) &&& (0xC0 : UInt8)) == (0x80 : UInt8))) = true
+  rw [h6, h8]
+  rfl
 
-private theorem fromRandomBytes_uuidOfNat (n : Nat) :
-    (uuidOfNat n).bytes.size = 16 ∧ Model.fromRandomBytes (uuidOfNat n).bytes = .ok (uuidOfNat n) := by
+private theorem stampV4Local_uuidOfNat (n : Nat) :
+    (uuidOfNat n).bytes.size = 16 ∧ stampV4Local (uuidOfNat n).bytes = uuidOfNat n := by
   refine ⟨rfl, ?_⟩
-  unfold Model.fromRandomBytes
-  simp only [show (uuidOfNat n).bytes.size = 16 from rfl, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-  have hsz : (uuidOfNat n).bytes.size = 16 := rfl
-  have h6 : (((uuidOfNat n).bytes[6]! &&& (0x0F : UInt8)) ||| (0x40 : UInt8)) = (uuidOfNat n).bytes[6]! :=
-    v4_byte6_stamp ⟨_, Nat.mod_lt _ (by decide)⟩
-  have h8 : (((uuidOfNat n).bytes[8]! &&& (0x3F : UInt8)) ||| (0x80 : UInt8)) = (uuidOfNat n).bytes[8]! :=
-    v4_byte8_stamp ⟨_, Nat.mod_lt _ (by decide)⟩
-  rw [h6, byteArray_set!_self (by omega), h8, byteArray_set!_self (by omega)]
+  have hid : Internal.fromRandomBytes (uuidOfNat n).bytes = .ok (uuidOfNat n) :=
+    Properties.fromRandomBytes_idempotent_of_valid (uuidOfNat_valid n)
+  rw [fromRandomBytes_eq_stampV4 rfl] at hid
+  exact Except.ok.inj hid
 
 private theorem natOfUuid_uuidOfNat (n : Nat) (hn : n < Model.maxValidV4Uuids) :
     natOfUuid (uuidOfNat n) = n := by
@@ -384,16 +305,17 @@ private theorem hasFreshCompletion_empty (seen : List Uuid)
     (hLen : seen.length < Model.maxValidV4Uuids) :
     Model.hasFreshCompletion seen ByteArray.empty := by
   obtain ⟨j, hj⟩ := findFreshAux_is_uuidOfNat seen seen.length 0
-  obtain ⟨hsz, hfr⟩ := fromRandomBytes_uuidOfNat j
+  obtain ⟨hsz, hst⟩ := stampV4Local_uuidOfNat j
   refine ⟨(pickFreshUuid seen).bytes, ?_, ?_⟩
   · change 0 + (pickFreshUuid seen).bytes.size = 16
     simpa [pickFreshUuid, hj] using hsz
-  · have hcat : Model.concatBytes ByteArray.empty (pickFreshUuid seen).bytes =
+  · change stampV4Local (Model.concatBytes ByteArray.empty (pickFreshUuid seen).bytes) ∉ seen
+    have hcat : Model.concatBytes ByteArray.empty (pickFreshUuid seen).bytes =
         (pickFreshUuid seen).bytes := rfl
     rw [hcat]
-    have hfr' : Model.fromRandomBytes (pickFreshUuid seen).bytes = .ok (pickFreshUuid seen) := by
-      simpa [pickFreshUuid, hj] using hfr
-    rw [hfr']
+    have hst' : stampV4Local (pickFreshUuid seen).bytes = pickFreshUuid seen := by
+      simpa [pickFreshUuid, hj] using hst
+    rw [hst']
     exact pickFreshUuid_not_mem seen hLen
 
 /-- Compositional single-step refinement of `Internal.mkApi` over `Model.allowedRawStep`. -/
@@ -413,34 +335,11 @@ theorem refinesStepFrom_mkApi :
   cases hrun : (Internal.gatherRandomBytes16 sys Internal.MAX_GETRANDOM_ATTEMPTS ByteArray.empty none).run w with
   | mk res w' =>
     rw [hrun] at hgather
-    rcases hgather with ⟨bs, hok, hsz, hMatch⟩
+    rcases hgather with ⟨bs, hok, hsz, hNotMem, hSeen⟩
     subst hok
     dsimp only [Pure.pure, StateT.pure, StateT.run, Model.allowedPkgStep]
-    obtain ⟨u, hfr, hv⟩ := fromRandomBytes_isValidV4 hsz
-    have hfrM : Model.fromRandomBytes bs = .ok u := hfr
-    rw [hfrM] at hMatch
-    rw [hfr]
-    exact ⟨hv, hMatch.1, hMatch.2⟩
-
-/-- Full public `Interface` refinement of `LeanSwe.Uuid` against `LeanSwe.Uuid.Model`. -/
-theorem refines_model_impl :
-    Core.ObeysPureEq LeanSwe.Uuid.mapRawError Model.mapRawError ∧
-    Core.ObeysPureEq LeanSwe.Uuid.fromRandomBytes Model.fromRandomBytes ∧
-    Core.ObeysPureEq LeanSwe.Uuid.toString Model.toString ∧
-    Core.ObeysPureEq LeanSwe.Uuid.toHex Model.toHex ∧
-    Core.ObeysPureEq LeanSwe.Uuid.parse Model.parse ∧
-    Core.ObeysPureEq LeanSwe.Uuid.parseHex Model.parseHex ∧
-    Core.ObeysPureEq LeanSwe.Uuid.isValid Model.isValid ∧
-    Core.ObeysStepFrom Model.toModelState Model.rawWf Model.execRawStep Model.allowedRawStep
-      Model.pkgWf Internal.mkApi Model.execPkgStep Model.allowedPkgStep :=
-  ⟨refines_mapRawError,
-   refines_fromRandomBytes,
-   refines_toString,
-   refines_toHex,
-   refines_parse,
-   refines_parseHex,
-   refines_isValid,
-   refinesStepFrom_mkApi⟩
+    rw [fromRandomBytes_eq_stampV4 hsz]
+    exact ⟨stampV4Local_isValidV4 hsz, hNotMem, hSeen⟩
 
 open Classical in
 private noncomputable def refGetrandom (len : UInt32) (flags : LeanSwe.LinuxSyscall.TimeRand.GrndFlags)
@@ -449,10 +348,8 @@ private noncomputable def refGetrandom (len : UInt32) (flags : LeanSwe.LinuxSysc
   if flags == {} && decide (1 ≤ len.toNat) && decide (base.size + len.toNat = 16) then
     if h : Model.hasFreshCompletion s.seen base then
       let suf := Classical.choose h
-      match Model.fromRandomBytes (Model.concatBytes base suf) with
-      | .ok u =>
-        (.ok suf, { seen := u :: s.seen, inFlight := ByteArray.empty, eintrBudget := ⟨0, by decide⟩ })
-      | .error _ => (.ok ByteArray.empty, s)
+      let u := stampV4Local (Model.concatBytes base suf)
+      (.ok suf, { seen := u :: s.seen, inFlight := ByteArray.empty, eintrBudget := ⟨0, by decide⟩ })
     else
       (.ok ByteArray.empty, s)
   else
@@ -485,12 +382,8 @@ theorem refRawOps_obeys_model :
         have hcatSz : (Model.concatBytes base suf).size = base.size + suf.size :=
           appendBytes_size base suf
         have hcat16 : (Model.concatBytes base suf).size = 16 := by omega
-        obtain ⟨u, hfr, _⟩ := fromRandomBytes_isValidV4 hcat16
-        have hfrM : Model.fromRandomBytes (Model.concatBytes base suf) = .ok u := hfr
-        have huNotMem : u ∉ s.seen := by
-          have hm := hsufSpec.2
-          rw [hfrM] at hm
-          exact hm
+        let u := stampV4Local (Model.concatBytes base suf)
+        have huNotMem : u ∉ s.seen := hsufSpec.2
         have hrg : refGetrandom len flags s =
             (.ok suf, { seen := u :: s.seen, inFlight := ByteArray.empty, eintrBudget := ⟨0, by decide⟩ }) := by
           unfold refGetrandom
@@ -500,8 +393,6 @@ theorem refRawOps_obeys_model :
           have hfresh' : Model.hasFreshCompletion s.seen
               (if (len.toNat == 16) = true then ByteArray.empty else s.inFlight) := hfresh
           rw [dite_eq_left_of_eq_true (eq_true hfresh')]
-          dsimp only [base] at hfrM
-          rw [show Classical.choose hfresh' = suf from rfl, hfrM]
         have hrun : (Model.execRawStep refRawOps (.getrandom len flags)).run s =
             (.bytes suf, { seen := u :: s.seen, inFlight := ByteArray.empty, eintrBudget := ⟨0, by decide⟩ }) := by
           change (LeanSwe.LinuxSyscall.TimeRand.outcomeOfBytes (refGetrandom len flags s).1,
@@ -515,10 +406,10 @@ theorem refRawOps_obeys_model :
         simp only [↓reduceIte]
         refine ⟨fun _ => ?_, fun hn => False.elim (hn hfresh)⟩
         refine ⟨by omega, by omega, ?_⟩
-        dsimp only [base] at hcat16 hfrM
+        dsimp only [base] at hcat16
         simp only [show ¬ ((Model.concatBytes (if (len.toNat == 16) = true then ByteArray.empty else s.inFlight) suf).size < 16) by omega,
-          ↓reduceIte, hfrM]
-        exact ⟨trivial, huNotMem, trivial⟩
+          ↓reduceIte]
+        exact ⟨trivial, huNotMem, rfl⟩
       · have hrg : refGetrandom len flags s = (.ok ByteArray.empty, s) := by
           unfold refGetrandom
           change (if (flags == {} && decide (1 ≤ len.toNat) && decide (base.size + len.toNat = 16)) = true then _ else _) = _

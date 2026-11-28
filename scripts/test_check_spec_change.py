@@ -695,6 +695,102 @@ class PackageManifestTests(unittest.TestCase):
         self.assertIn("removed unknown key(s)", reason)
         self.assertIn("err_msg_opaque", reason)
 
+    def test_unmodeled_pure_ops_validation_and_spec_change_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._init_manifest_repo(tmp)
+
+            # Valid sorted unique ASCII identifier list on mixed model + state_step passes.
+            valid = copy.deepcopy(self.BASE_MANIFEST)
+            valid["packages"]["LeanSwe.Demo"]["unmodeled_pure_ops"] = ["alpha", "beta_2"]
+            (repo / "scripts/package_manifest.json").write_text(_dump(valid), encoding="utf-8")
+            self.assertEqual(check_spec_change.validate_package_manifest(repo), [])
+
+            invalid_values = [
+                ("empty_list", [], "must be non-empty"),
+                ("non_list_str", "alpha", "must be a list"),
+                ("non_list_null", None, "must be a list"),
+                ("non_str_elem", [123], "must be a list"),
+                ("bool_elem", [True], "must be a list"),
+                ("empty_str_elem", [""], "invalid identifier"),
+                ("whitespace_elem", [" alpha"], "invalid identifier"),
+                ("dotted_elem", ["Sub.alpha"], "invalid identifier"),
+                ("leading_digit", ["1alpha"], "invalid identifier"),
+                ("leading_underscore", ["_alpha"], "invalid identifier"),
+                ("non_ascii", ["αβ"], "invalid identifier"),
+                ("duplicate", ["alpha", "alpha"], "duplicate entries"),
+                ("unsorted", ["beta", "alpha"], "must be sorted"),
+            ]
+            for name, bad_val, expected in invalid_values:
+                with self.subTest(value_case=name):
+                    m = copy.deepcopy(self.BASE_MANIFEST)
+                    m["packages"]["LeanSwe.Demo"]["unmodeled_pure_ops"] = bad_val
+                    (repo / "scripts/package_manifest.json").write_text(_dump(m), encoding="utf-8")
+                    errs = check_spec_change.validate_package_manifest(repo)
+                    self.assertTrue(any(expected in e for e in errs), f"{name}: {errs}")
+
+            # Disallowed package contexts: support, property, pure, types_only, pure_eq, inverse_render, omitted spec_style.
+            context_cases = [
+                ("support_pkg", "LeanSwe.SupportDir", {}, "kind='model'"),
+                ("property_pkg", "LeanSwe.Demo", {"kind": "property"}, "kind='model'"),
+                ("pure_pkg", "LeanSwe.PurePkg", {"spec_style": "state_step"}, "purity='pure'"),
+                ("types_only_pkg", "LeanSwe.Demo", {"purity": "types_only"}, "purity='types_only'"),
+                ("pure_eq_style", "LeanSwe.Demo", {"spec_style": "pure_eq"}, "spec_style='state_step'"),
+                ("inverse_render_style", "LeanSwe.Demo", {"spec_style": "inverse_render"}, "spec_style='state_step'"),
+                ("omitted_spec_style", "LeanSwe.Demo", {"spec_style": None}, "spec_style='state_step'"),
+            ]
+            for name, pkg, overrides, expected in context_cases:
+                with self.subTest(context_case=name):
+                    m = copy.deepcopy(self.BASE_MANIFEST)
+                    for k, v in overrides.items():
+                        if v is None:
+                            m["packages"][pkg].pop(k, None)
+                        else:
+                            m["packages"][pkg][k] = v
+                    m["packages"][pkg]["unmodeled_pure_ops"] = ["alpha"]
+                    (repo / "scripts/package_manifest.json").write_text(_dump(m), encoding="utf-8")
+                    errs = check_spec_change.validate_package_manifest(repo)
+                    self.assertTrue(any(expected in e for e in errs), f"{name}: {errs}")
+
+            # Adding, modifying, or removing unmodeled_pure_ops (even alongside a strengthening) requires spec-change.
+            added_with_strength = copy.deepcopy(self.BASE_MANIFEST)
+            added_with_strength["packages"]["LeanSwe.Demo"]["external_boundary"] = True
+            added_with_strength["packages"]["LeanSwe.Demo"]["unmodeled_pure_ops"] = ["alpha"]
+            label_add, reason_add = check_spec_change.classify_package_manifest_texts(
+                _dump(self.BASE_MANIFEST),
+                _dump(added_with_strength),
+                {"LeanSwe/Demo", "LeanSwe/PurePkg", "LeanSwe/SupportDir"},
+            )
+            self.assertEqual(label_add, check_spec_change.LABEL_CHANGE)
+            self.assertIn("unmodeled_pure_ops", reason_add)
+
+            edited = copy.deepcopy(valid)
+            edited["packages"]["LeanSwe.Demo"]["unmodeled_pure_ops"] = ["alpha", "gamma"]
+            label_mod, reason_mod = check_spec_change.classify_package_manifest_texts(
+                _dump(valid),
+                _dump(edited),
+                {"LeanSwe/Demo", "LeanSwe/PurePkg", "LeanSwe/SupportDir"},
+            )
+            self.assertEqual(label_mod, check_spec_change.LABEL_CHANGE)
+            self.assertIn("unmodeled_pure_ops", reason_mod)
+
+            label_rm, reason_rm = check_spec_change.classify_package_manifest_texts(
+                _dump(valid),
+                _dump(self.BASE_MANIFEST),
+                {"LeanSwe/Demo", "LeanSwe/PurePkg", "LeanSwe/SupportDir"},
+            )
+            self.assertEqual(label_rm, check_spec_change.LABEL_CHANGE)
+            self.assertIn("unmodeled_pure_ops", reason_rm)
+
+            # End-to-end CLI check: adding unmodeled_pure_ops rejected with spec-add, accepted with spec-change.
+            (repo / "scripts/package_manifest.json").write_text(_dump(valid), encoding="utf-8")
+            _git(repo, "add", "scripts/package_manifest.json")
+            _git(repo, "commit", "-m", "add unmodeled_pure_ops")
+            res_add = self._run_cli(repo, "HEAD~1", "HEAD", "--label", "spec-add")
+            self.assertNotEqual(res_add.returncode, 0)
+            self.assertIn("SPEC_CHANGE_REQUIRED", res_add.stderr)
+            res_chg = self._run_cli(repo, "HEAD~1", "HEAD", "--label", "spec-change")
+            self.assertEqual(res_chg.returncode, 0, res_chg.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
