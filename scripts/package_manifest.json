@@ -245,7 +245,16 @@
       ],
       "fuzz_suite": "uuid",
       "external_boundary": true,
-      "spec_style": "state_step"
+      "spec_style": "state_step",
+      "unmodeled_pure_ops": [
+        "fromRandomBytes",
+        "isValid",
+        "mapRawError",
+        "parse",
+        "parseHex",
+        "toHex",
+        "toString"
+      ]
     }
   }
 }

@@ -74,7 +74,7 @@ NON_PACKAGE_SUBDIRS = frozenset({
 })
 MANIFEST_ROOT_KEYS = frozenset({"version", "packages"})
 MANIFEST_PKG_REQUIRED_KEYS = frozenset({"kind", "purity", "deps", "external_boundary"})
-MANIFEST_PKG_OPTIONAL_KEYS = frozenset({"fuzz_suite", "spec_style"})
+MANIFEST_PKG_OPTIONAL_KEYS = frozenset({"fuzz_suite", "spec_style", "unmodeled_pure_ops"})
 MANIFEST_PKG_ALL_KEYS = MANIFEST_PKG_REQUIRED_KEYS | MANIFEST_PKG_OPTIONAL_KEYS
 MANIFEST_KINDS = frozenset({"model", "property", "support"})
 MANIFEST_PURITIES = frozenset({"pure", "nondet_io", "mixed", "types_only"})
@@ -994,6 +994,19 @@ def _is_valid_manifest_pkg_name(pkg: str) -> bool:
     return True
 
 
+def _is_valid_ascii_ident(name: str) -> bool:
+    """Return True if name is a non-empty ASCII identifier matching `[A-Za-z][A-Za-z0-9_]*`."""
+    if not name:
+        return False
+    first = name[0]
+    if not (("a" <= first <= "z") or ("A" <= first <= "Z")):
+        return False
+    return all(
+        ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch == "_"
+        for ch in name[1:]
+    )
+
+
 def _discover_packages_from_lean_paths(lean_paths: list[str]) -> tuple[set[str], set[str]]:
     """Return `(discovered_pkgs, all_lean_dirs)` from repo-relative `.lean` paths under `LeanSwe/` or `proofs/LeanSweProofs/`."""
     discovered: set[str] = set()
@@ -1106,7 +1119,7 @@ def _classify_existing_manifest_pkg_edit(pkg: str, base_entry: object, head_entr
     if removed_deps:
         return LABEL_CHANGE, f"removed deps on '{pkg}': {', '.join(removed_deps)}"
 
-    for key in ("purity", "spec_style"):
+    for key in ("purity", "spec_style", "unmodeled_pure_ops"):
         if (key in base_entry) != (key in head_entry) or base_entry.get(key) != head_entry.get(key):
             return LABEL_CHANGE, f"modified '{key}' on '{pkg}'"
 
@@ -1296,6 +1309,38 @@ def _validate_manifest_data(
                 f"package '{pkg}' has invalid spec_style '{entry['spec_style']}' "
                 f"(expected one of {sorted(MANIFEST_SPEC_STYLES)})"
             )
+
+        if "unmodeled_pure_ops" in entry:
+            unmodeled = entry["unmodeled_pure_ops"]
+            if kind != "model":
+                errors.append(
+                    f"package '{pkg}' field 'unmodeled_pure_ops' is only allowed when kind='model' (got '{kind}')"
+                )
+            if purity not in ("mixed", "nondet_io"):
+                errors.append(
+                    f"package '{pkg}' field 'unmodeled_pure_ops' is disallowed for purity='{purity}' "
+                    "(expected 'mixed' or 'nondet_io')"
+                )
+            if entry.get("spec_style") != "state_step":
+                errors.append(
+                    f"package '{pkg}' field 'unmodeled_pure_ops' requires spec_style='state_step'"
+                )
+            if not isinstance(unmodeled, list) or not all(isinstance(op, str) for op in unmodeled):
+                errors.append(
+                    f"package '{pkg}' field 'unmodeled_pure_ops' must be a list of ASCII identifier strings"
+                )
+            elif not unmodeled:
+                errors.append(f"package '{pkg}' field 'unmodeled_pure_ops' must be non-empty")
+            else:
+                for op in unmodeled:
+                    if not _is_valid_ascii_ident(op):
+                        errors.append(
+                            f"package '{pkg}' has invalid identifier '{op}' in 'unmodeled_pure_ops'"
+                        )
+                if len(set(unmodeled)) != len(unmodeled):
+                    errors.append(f"package '{pkg}' has duplicate entries in 'unmodeled_pure_ops'")
+                if unmodeled != sorted(unmodeled):
+                    errors.append(f"package '{pkg}' field 'unmodeled_pure_ops' must be sorted")
 
         if "fuzz_suite" in entry:
             suite = entry["fuzz_suite"]

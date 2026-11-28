@@ -94,17 +94,67 @@ private def classifyCaseBucket (s : String) : String :=
   else if hasUpper then "ok.upper"
   else "ok.lower"
 
+private def isLowerHexChar (c : Char) : Bool :=
+  ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f')
+
+private def isHexChar (c : Char) : Bool :=
+  isLowerHexChar c || ('A' ≤ c && c ≤ 'F')
+
+private def isVariantV4Char (c : Char) : Bool :=
+  c == '8' || c == '9' || c == 'a' || c == 'b' || c == 'A' || c == 'B'
+
+private def hexDigitLower (n : Nat) : Char :=
+  if n < 10 then Char.ofNat ('0'.toNat + n)
+  else Char.ofNat ('a'.toNat + (n - 10))
+
+private def hasCanonicalHyphens (cs : List Char) : Bool :=
+  cs.length == 36 &&
+  cs[8]? == some '-' &&
+  cs[13]? == some '-' &&
+  cs[18]? == some '-' &&
+  cs[23]? == some '-'
+
+private def expectedParseHexErr? (cs : List Char) : Option (UuidErrorKind × String) :=
+  if cs.length != 32 then some (.invalidFormat, "err.invalidFormat.len")
+  else if !(cs.all isHexChar) then some (.invalidFormat, "err.invalidFormat.nonhex")
+  else if cs[12]? != some '4' then some (.invalidVersion, "err.invalidVersion.ver")
+  else if !(match cs[16]? with | some c => isVariantV4Char c | none => false) then
+    some (.invalidVersion, "err.invalidVersion.var")
+  else none
+
+private def expectedParseErr? (cs : List Char) : Option (UuidErrorKind × String) :=
+  if cs.length != 36 then some (.invalidFormat, "err.invalidFormat.len")
+  else if !hasCanonicalHyphens cs then some (.invalidFormat, "err.invalidFormat.hyphen")
+  else
+    let hex := cs.take 8 ++ (cs.drop 9).take 4 ++ (cs.drop 14).take 4 ++ (cs.drop 19).take 4 ++ cs.drop 24
+    expectedParseHexErr? hex
+
+private def checkHexMatchesBytes (bs : ByteArray) (hex : String) : IO Unit := do
+  let hChars := hex.toList
+  unless hChars.length == 2 * bs.size && hChars.all isLowerHexChar do
+    throw (IO.userError s!"UUID_FORMAT_HEX_INVARIANT: len={bs.size} hex={repr hex}")
+  let hArr := hChars.toArray
+  for i in [:bs.size] do
+    let b := bs[i]!
+    let expHi := hexDigitLower (b.toNat / 16)
+    let expLo := hexDigitLower (b.toNat % 16)
+    if hArr[2 * i]? != some expHi || hArr[2 * i + 1]? != some expLo then
+      throw (IO.userError s!"UUID_FORMAT_HEX_BYTE_MISMATCH idx={i}: byte={b} hex={repr hex}")
+
 private def checkValidUuidCodec (u : Uuid) (tag : String) : IO (String × String) := do
   unless Model.isValidV4Uuid u do
     throw (IO.userError s!"UUID_INVALID_V4 ({tag}): {repr u}")
   let canon := toString u
   let hex := toHex u
-  unless canon == Model.toString u do
-    throw (IO.userError s!"UUID_TOSTRING_MISMATCH ({tag}): got {repr canon}, model {repr (Model.toString u)}")
-  unless hex == Model.toHex u do
-    throw (IO.userError s!"UUID_TOHEX_MISMATCH ({tag}): got {repr hex}, model {repr (Model.toHex u)}")
+  let canonChars := canon.toList
   unless canon.length == 36 && hex.length == 32 do
     throw (IO.userError s!"UUID_FORMAT_LEN ({tag}): canon={canon.length} hex={hex.length}")
+  unless hasCanonicalHyphens canonChars do
+    throw (IO.userError s!"UUID_HYPHEN_LAYOUT ({tag}): {repr canon}")
+  checkHexMatchesBytes u.bytes hex
+  let stripped := String.ofList (canonChars.filter (fun c => c != '-'))
+  unless stripped == hex do
+    throw (IO.userError s!"UUID_CANON_HEX_MISMATCH ({tag}): canon={repr canon} hex={repr hex}")
   unless exceptEq (parse canon) (.ok u) do
     throw (IO.userError s!"UUID_PARSE_ROUNDTRIP ({tag}): {repr canon}")
   unless exceptEq (parse canon.toUpper) (.ok u) do
@@ -117,27 +167,14 @@ private def checkValidUuidCodec (u : Uuid) (tag : String) : IO (String × String
     throw (IO.userError s!"UUID_ISVALID_FALSE ({tag}): {repr canon}")
   return (canon, hex)
 
-private def classifyParseErr (s : String) (e : UuidError) : String :=
-  match e.kind with
-  | .invalidFormat =>
-    let cs := s.toList
-    if cs.length != 36 then "err.invalidFormat.len"
-    else if (Model.stripCanonicalHyphens cs).isNone then "err.invalidFormat.hyphen"
-    else "err.invalidFormat.nonhex"
-  | .invalidVersion =>
-    if e.message.startsWith "UUID version" then "err.invalidVersion.ver"
-    else "err.invalidVersion.var"
-  | _ => "err.other"
-
-private def classifyParseHexErr (s : String) (e : UuidError) : String :=
-  match e.kind with
-  | .invalidFormat =>
-    if s.toList.length != 32 then "err.invalidFormat.len"
-    else "err.invalidFormat.nonhex"
-  | .invalidVersion =>
-    if e.message.startsWith "UUID version" then "err.invalidVersion.ver"
-    else "err.invalidVersion.var"
-  | _ => "err.other"
+private def checkFromRandomBytesStamp (bs : ByteArray) (u : Uuid) : IO Unit := do
+  let exp6 := (bs[6]! &&& (0x0F : UInt8)) ||| (0x40 : UInt8)
+  let exp8 := (bs[8]! &&& (0x3F : UInt8)) ||| (0x80 : UInt8)
+  unless u.bytes.size == 16 && u.bytes[6]! == exp6 && u.bytes[8]! == exp8 do
+    throw (IO.userError s!"UUID_FROMBYTES_STAMP_MISMATCH: bs={repr bs.data} u={repr u}")
+  for i in [:16] do
+    if i != 6 && i != 8 && u.bytes[i]! != bs[i]! then
+      throw (IO.userError s!"UUID_FROMBYTES_BYTE_MISMATCH idx={i}: got={u.bytes[i]!} exp={bs[i]!}")
 
 private def execUuidOp (st : UuidRunState) (op : UuidOp) (emitCov : Bool := true) : IO UuidRunState := do
   let mut st := { st with steps := st.steps + 1 }
@@ -166,80 +203,84 @@ private def execUuidOp (st : UuidRunState) (op : UuidOp) (emitCov : Bool := true
         tracker := ((st.tracker.record "v4" "ok").record "toString" "canonical16").record "toHex" "ok" }
   | .fromBytes bs =>
     let actual := fromRandomBytes bs
-    let expected := Model.fromRandomBytes bs
-    unless exceptEq actual expected do
-      throw (IO.userError s!"UUID_FROMBYTES_MISMATCH: len={bs.size} actual={repr actual} expected={repr expected}")
     match actual with
     | .ok u =>
+      unless bs.size == 16 do
+        throw (IO.userError s!"UUID_FROMBYTES_BAD_LEN_OK: len={bs.size} actual={repr actual}")
+      checkFromRandomBytesStamp bs u
       let _ ← checkValidUuidCodec u "fromRandomBytes"
       st := { st with
         tracker := ((st.tracker.record "fromRandomBytes" "ok").record "toString" "canonical16").record "toHex" "ok" }
     | .error e =>
-      if e.message.isEmpty then
-        throw (IO.userError s!"UUID_FROMBYTES_EMPTY_MSG: {repr e}")
+      if bs.size == 16 || e.kind != .invalidLength || e.message.isEmpty then
+        throw (IO.userError s!"UUID_FROMBYTES_ERR_INVARIANT: len={bs.size} err={repr e}")
       if emitCov then
         logUuidErrHit "LeanSwe.Uuid.fromRandomBytes" e
       st := { st with tracker := st.tracker.record "fromRandomBytes" "err.invalidLength" }
   | .parseStr s =>
     let actual := parse s
-    let expected := Model.parse s
-    unless exceptEq actual expected do
-      throw (IO.userError s!"UUID_PARSE_MISMATCH: input={repr s} actual={repr actual} expected={repr expected}")
     let validActual := isValid s
-    let validExpected := Model.isValid s
-    unless validActual == validExpected && validActual == actual.isOk do
-      throw (IO.userError s!"UUID_ISVALID_MISMATCH: input={repr s} actual={validActual} expected={validExpected}")
+    unless validActual == actual.isOk do
+      throw (IO.userError s!"UUID_ISVALID_MISMATCH: input={repr s} actual={validActual} isOk={actual.isOk}")
+    let expectedErr := expectedParseErr? s.toList
     let mut tr := st.tracker.record "isValid" (if validActual then "true" else "false")
-    match actual with
-    | .ok u =>
+    match actual, expectedErr with
+    | .ok u, none =>
       let (canon, _) ← checkValidUuidCodec u "parse"
       unless canon == s.toLower do
         throw (IO.userError s!"UUID_PARSE_CANON_MISMATCH: input={repr s} canon={repr canon}")
       tr := tr.record "parse" (classifyCaseBucket s)
-    | .error e =>
-      if e.message.isEmpty then
-        throw (IO.userError s!"UUID_PARSE_EMPTY_MSG: input={repr s} err={repr e}")
+    | .error e, some (expKind, errBucket) =>
+      if e.kind != expKind || e.message.isEmpty then
+        throw (IO.userError s!"UUID_PARSE_ERR_INVARIANT: input={repr s} exp={repr expKind} err={repr e}")
       if emitCov then
         logUuidErrHit "LeanSwe.Uuid.parse" e
-      tr := tr.record "parse" (classifyParseErr s e)
+      tr := tr.record "parse" errBucket
+    | _, _ =>
+      throw (IO.userError s!"UUID_PARSE_ORACLE_MISMATCH: input={repr s} actual={repr actual} expErr={repr expectedErr}")
     st := { st with tracker := tr }
   | .parseHexStr s =>
     let actual := parseHex s
-    let expected := Model.parseHex s
-    unless exceptEq actual expected do
-      throw (IO.userError s!"UUID_PARSEHEX_MISMATCH: input={repr s} actual={repr actual} expected={repr expected}")
-    match actual with
-    | .ok u =>
+    let expectedErr := expectedParseHexErr? s.toList
+    match actual, expectedErr with
+    | .ok u, none =>
       let (_, hex) ← checkValidUuidCodec u "parseHex"
       unless hex == s.toLower do
         throw (IO.userError s!"UUID_PARSEHEX_CANON_MISMATCH: input={repr s} hex={repr hex}")
       let b := if s.toList.any (fun c => 'A' ≤ c && c ≤ 'F') then "ok.upper" else "ok.lower"
       st := { st with tracker := st.tracker.record "parseHex" b }
-    | .error e =>
-      if e.message.isEmpty then
-        throw (IO.userError s!"UUID_PARSEHEX_EMPTY_MSG: input={repr s} err={repr e}")
+    | .error e, some (expKind, errBucket) =>
+      if e.kind != expKind || e.message.isEmpty then
+        throw (IO.userError s!"UUID_PARSEHEX_ERR_INVARIANT: input={repr s} exp={repr expKind} err={repr e}")
       if emitCov then
         logUuidErrHit "LeanSwe.Uuid.parseHex" e
-      st := { st with tracker := st.tracker.record "parseHex" (classifyParseHexErr s e) }
+      st := { st with tracker := st.tracker.record "parseHex" errBucket }
+    | _, _ =>
+      throw (IO.userError s!"UUID_PARSEHEX_ORACLE_MISMATCH: input={repr s} actual={repr actual} expErr={repr expectedErr}")
   | .formatRaw bs =>
     let u : Uuid := { bytes := bs }
     let sActual := toString u
-    let sExpected := Model.toString u
     let hActual := toHex u
-    let hExpected := Model.toHex u
-    unless sActual == sExpected do
-      throw (IO.userError s!"UUID_FORMAT_STR_MISMATCH: len={bs.size} actual={repr sActual} expected={repr sExpected}")
-    unless hActual == hExpected do
-      throw (IO.userError s!"UUID_FORMAT_HEX_MISMATCH: len={bs.size} actual={repr hActual} expected={repr hExpected}")
+    checkHexMatchesBytes bs hActual
+    if bs.size == 16 then
+      let cs := sActual.toList
+      unless hasCanonicalHyphens cs && String.ofList (cs.filter (fun c => c != '-')) == hActual do
+        throw (IO.userError s!"UUID_FORMAT_STR16_INVARIANT: str={repr sActual} hex={repr hActual}")
+    else
+      unless sActual == hActual do
+        throw (IO.userError s!"UUID_FORMAT_STR_NON16_INVARIANT: len={bs.size} str={repr sActual} hex={repr hActual}")
     let b := if bs.size == 16 then "canonical16" else "non16"
     st := { st with tracker := (st.tracker.record "toString" b).record "toHex" "ok" }
   | .mapErr raw =>
     let actual := mapRawError raw
-    let expected := Model.mapRawError raw
-    unless actual == expected do
-      throw (IO.userError s!"UUID_MAPERR_MISMATCH: raw={repr raw} actual={repr actual} expected={repr expected}")
-    if actual.kind != .entropyFailed || actual.message.isEmpty then
+    let (expErrno, rawDetail) := match raw with
+      | .osError code d => (some code, d)
+      | .shortRead _ d => (none, d)
+      | .userError d => (none, d)
+    if actual.kind != .entropyFailed || actual.message.isEmpty || actual.errnoCode != expErrno then
       throw (IO.userError s!"UUID_MAPERR_INVARIANT: raw={repr raw} actual={repr actual}")
+    if !rawDetail.isEmpty && actual.message != rawDetail then
+      throw (IO.userError s!"UUID_MAPERR_DETAIL_MISMATCH: raw={repr raw} actual={repr actual}")
     let b := match raw with
       | .osError _ d => if d.isEmpty then "osError.empty" else "osError.detail"
       | .shortRead _ d => if d.isEmpty then "shortRead.empty" else "shortRead.detail"
@@ -343,9 +384,9 @@ private def genRandomOp (r : Rng) : UuidOp × Rng :=
     (.fromBytes bs, r2)
   | 4 =>
     let (bs, r2) := r1.nextBytes 16
-    match Model.fromRandomBytes bs with
+    match fromRandomBytes bs with
     | .ok u =>
-      let (s, r3) := mutateUuidString r2 (Model.toString u)
+      let (s, r3) := mutateUuidString r2 (toString u)
       (.parseStr s, r3)
     | .error _ => (.parseStr "", r2)
   | 5 =>
@@ -353,9 +394,9 @@ private def genRandomOp (r : Rng) : UuidOp × Rng :=
     (.parseStr s, r2)
   | 6 =>
     let (bs, r2) := r1.nextBytes 16
-    match Model.fromRandomBytes bs with
+    match fromRandomBytes bs with
     | .ok u =>
-      let (s, r3) := mutateUuidString r2 (Model.toHex u)
+      let (s, r3) := mutateUuidString r2 (toHex u)
       (.parseHexStr s, r3)
     | .error _ => (.parseHexStr "", r2)
   | 7 =>
@@ -410,7 +451,7 @@ private def runScriptedEntropyChecks (st : UuidRunState) (emitCov : Bool := true
   ]
   let full16 := ByteArray.mk #[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
   let (rPartial, lensPartial) ← runScript "partialChunks" (chunks.map .ok)
-  unless exceptEq rPartial (Model.fromRandomBytes full16) && lensPartial == #[16, 15, 12, 7] do
+  unless exceptEq rPartial (fromRandomBytes full16) && lensPartial == #[16, 15, 12, 7] do
     throw (IO.userError s!"UUID_SCRIPT_PARTIAL_MISMATCH: res={repr rPartial} lens={lensPartial}")
   let mut eintrScript : Array (Except LeanSwe.LinuxSyscall.Errno ByteArray) := Array.mkEmpty 32
   for _ in [:16] do
@@ -418,7 +459,7 @@ private def runScriptedEntropyChecks (st : UuidRunState) (emitCov : Bool := true
   for b in [1:17] do
     eintrScript := eintrScript.push (.ok (ByteArray.mk #[UInt8.ofNat b]))
   let (rEintr, lensEintr) ← runScript "eintrRecovery" eintrScript
-  unless exceptEq rEintr (Model.fromRandomBytes full16) && lensEintr.size == 32 do
+  unless exceptEq rEintr (fromRandomBytes full16) && lensEintr.size == 32 do
     throw (IO.userError s!"UUID_SCRIPT_EINTR_MISMATCH: res={repr rEintr} calls={lensEintr.size}")
   let (rZero, _) ← runScript "zeroChunk" #[.ok ByteArray.empty]
   let (rOver, _) ← runScript "overChunk" #[.ok (ByteArray.mk (Array.replicate 17 0xAA))]

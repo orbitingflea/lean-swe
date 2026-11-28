@@ -104,6 +104,7 @@ import LeanSweProofs.EnvVars.Model.Refines
 import LeanSweProofs.EnvVars.Proofs
 import LeanSweProofs.Uuid.Model
 import LeanSweProofs.Uuid.Model.Refines
+import LeanSweProofs.Uuid.Properties
 import LeanSweProofs.Uuid.Proofs.Codec
 import LeanSweProofs.Uuid.Proofs.Entropy
 import LeanSweProofs.Uuid.Proofs.RefinesModel

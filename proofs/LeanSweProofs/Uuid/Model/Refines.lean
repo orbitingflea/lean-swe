@@ -46,13 +46,16 @@ def concatBytes (a b : ByteArray) : ByteArray :=
   if a.size == 0 then b
   else ByteArray.mk (a.data.toList ++ b.data.toList).toArray
 
+private def stampV4Bytes (bs : ByteArray) : Uuid :=
+  let b6 := (bs[6]! &&& (0x0F : UInt8)) ||| (0x40 : UInt8)
+  let b8 := (bs[8]! &&& (0x3F : UInt8)) ||| (0x80 : UInt8)
+  { bytes := (bs.set! 6 b6).set! 8 b8 }
+
 /-- `prefixBytes` can be extended to 16 bytes stamping to an unseen RFC 4122 v4 UUID. -/
 def hasFreshCompletion (seen : List Uuid) (prefixBytes : ByteArray) : Prop :=
   ∃ suf : ByteArray,
     prefixBytes.size + suf.size = 16 ∧
-    match fromRandomBytes (concatBytes prefixBytes suf) with
-    | .ok u => u ∉ seen
-    | .error _ => False
+    stampV4Bytes (concatBytes prefixBytes suf) ∉ seen
 
 /-- Execute one `TimeRandReq` against an arbitrary `TimeRandOpsM (StateM W)`. -/
 def execRawStep {W : Type} (sys : TimeRandOpsM (StateM W))
@@ -93,10 +96,10 @@ def allowedRawStep (s : UuidRawState) (req : TimeRandReq)
           s'.eintrBudget.val ≤ s.eintrBudget.val ∧
           hasFreshCompletion s.seen next
         else
+          let u := stampV4Bytes next
           s'.inFlight = ByteArray.empty ∧
-          match fromRandomBytes next with
-          | .ok u => u ∉ s.seen ∧ s'.seen = u :: s.seen
-          | .error _ => False) ∧
+          u ∉ s.seen ∧
+          s'.seen = u :: s.seen) ∧
       (¬ hasFreshCompletion s.seen base → s' = s)
     else
       s' = s

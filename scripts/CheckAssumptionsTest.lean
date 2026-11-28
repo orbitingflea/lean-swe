@@ -1793,6 +1793,114 @@ private def runCentralCoverageSelfTests (base : MiniRepo) (tmpRoot bin : System.
          "    \"LeanSwe.MiniExt\": { \"kind\": \"model\", \"purity\": \"nondet_io\", \"deps\": [], \"fuzz_suite\": 123, \"external_boundary\": true }\n" ++
          "  }\n}\n")
 
+    for (label, styleJson) in #[
+        ("central_cov_empty_manifest_spec_style_rejected", "\"\""),
+        ("central_cov_whitespace_manifest_spec_style_rejected", "\" inverse_render \""),
+        ("central_cov_unknown_manifest_spec_style_rejected", "\"inverse-render\""),
+        ("central_cov_nonstring_manifest_spec_style_rejected", "123")] do
+      runJsonMut label "MALFORMED_PACKAGE_MANIFEST" fun rc => do
+        writeFileCreatingParents (rc / "scripts/package_manifest.json")
+          ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+           s!"    \"LeanSwe.MiniPure\": \{ \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false, \"spec_style\": {styleJson} },\n" ++
+           "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false },\n" ++
+           "    \"LeanSwe.MiniExt\": { \"kind\": \"model\", \"purity\": \"nondet_io\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true }\n" ++
+           "  }\n}\n")
+
+    for (label, pureEntryJson) in #[
+        ("central_cov_unknown_manifest_kind_rejected",
+          "\"kind\": \"bogus\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false"),
+        ("central_cov_nonstring_manifest_kind_rejected",
+          "\"kind\": 123, \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false"),
+        ("central_cov_unknown_manifest_purity_rejected",
+          "\"kind\": \"model\", \"purity\": \"bogus\", \"deps\": [], \"external_boundary\": false"),
+        ("central_cov_nonstring_manifest_purity_rejected",
+          "\"kind\": \"model\", \"purity\": 123, \"deps\": [], \"external_boundary\": false"),
+        ("central_cov_unknown_manifest_pkg_key_rejected",
+          "\"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false, \"unmodeled_pure_op\": [\"eval\"]")] do
+      runJsonMut label "MALFORMED_PACKAGE_MANIFEST" fun rc => do
+        writeFileCreatingParents (rc / "scripts/package_manifest.json")
+          ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+           s!"    \"LeanSwe.MiniPure\": \{ {pureEntryJson} },\n" ++
+           "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false },\n" ++
+           "    \"LeanSwe.MiniExt\": { \"kind\": \"model\", \"purity\": \"nondet_io\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true }\n" ++
+           "  }\n}\n")
+
+    for (label, extEntryJson) in #[
+        ("central_cov_unmodeled_pure_ops_empty_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": []"),
+        ("central_cov_unmodeled_pure_ops_nonarray_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": \"eval\""),
+        ("central_cov_unmodeled_pure_ops_null_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": null"),
+        ("central_cov_unmodeled_pure_ops_nonstr_elem_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [123]"),
+        ("central_cov_unmodeled_pure_ops_empty_elem_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"\"]"),
+        ("central_cov_unmodeled_pure_ops_dotted_elem_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"Sub.eval\"]"),
+        ("central_cov_unmodeled_pure_ops_space_elem_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\" eval\"]"),
+        ("central_cov_unmodeled_pure_ops_digit_elem_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"1eval\"]"),
+        ("central_cov_unmodeled_pure_ops_underscore_elem_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"_eval\"]"),
+        ("central_cov_unmodeled_pure_ops_nonascii_elem_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"αβ\"]"),
+        ("central_cov_unmodeled_pure_ops_dup_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\", \"eval\"]"),
+        ("central_cov_unmodeled_pure_ops_unsorted_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"zeta\", \"alpha\"]"),
+        ("central_cov_unmodeled_pure_ops_support_kind_rejected",
+          "\"kind\": \"support\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\"]"),
+        ("central_cov_unmodeled_pure_ops_property_kind_rejected",
+          "\"kind\": \"property\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\"]"),
+        ("central_cov_unmodeled_pure_ops_missing_kind_rejected",
+          "\"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\"]"),
+        ("central_cov_unmodeled_pure_ops_pure_purity_rejected",
+          "\"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\"]"),
+        ("central_cov_unmodeled_pure_ops_types_only_purity_rejected",
+          "\"kind\": \"model\", \"purity\": \"types_only\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\"]"),
+        ("central_cov_unmodeled_pure_ops_pure_eq_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"pure_eq\", \"unmodeled_pure_ops\": [\"eval\"]"),
+        ("central_cov_unmodeled_pure_ops_inverse_render_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"inverse_render\", \"unmodeled_pure_ops\": [\"eval\"]"),
+        ("central_cov_unmodeled_pure_ops_missing_spec_style_rejected",
+          "\"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"unmodeled_pure_ops\": [\"eval\"]"),
+        ("central_cov_unmodeled_pure_ops_no_obeys_model_rejected",
+          "\"kind\": \"model\", \"purity\": \"nondet_io\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\"]")] do
+      runJsonMut label "MALFORMED_PACKAGE_MANIFEST" fun rc => do
+        writeFileCreatingParents (rc / "scripts/package_manifest.json")
+          ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+           "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false },\n" ++
+           "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false },\n" ++
+           s!"    \"LeanSwe.MiniExt\": \{ {extEntryJson} }\n" ++
+           "  }\n}\n")
+
+    runJsonMut "central_cov_unmodeled_pure_ops_orphan_pkg_rejected" "MALFORMED_PACKAGE_MANIFEST" fun rc => do
+      writeFileCreatingParents (rc / "scripts/package_manifest.json")
+        ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+         "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false },\n" ++
+         "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false },\n" ++
+         "    \"LeanSwe.MiniExt\": { \"kind\": \"model\", \"purity\": \"nondet_io\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true },\n" ++
+         "    \"LeanSwe.GhostPkg\": { \"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\"] }\n" ++
+         "  }\n}\n")
+
+    let validStyleRepo := tmpRoot / "central_cov_valid_spec_style_ok"
+    copyDirTree repo validStyleRepo
+    writeFileCreatingParents (validStyleRepo / "scripts/package_manifest.json")
+      ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+       "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"pure_eq\" },\n" ++
+       "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false, \"spec_style\": \"inverse_render\" },\n" ++
+       "    \"LeanSwe.MiniExt\": { \"kind\": \"model\", \"purity\": \"nondet_io\", \"deps\": [], \"fuzz_suite\": \"miniext\", \"external_boundary\": true, \"spec_style\": \"state_step\" }\n" ++
+       "  }\n}\n")
+    let vsOut ← runCmd bin.toString
+      #[lib.toString, validStyleRepo.toString, "--coverage-log", rtLog.toString, "--nonce", goodNonce]
+    let vsComb := vsOut.stdout ++ "\n" ++ vsOut.stderr
+    if vsOut.exitCode != 0 || (vsComb.splitOn "errors=0").length <= 1 then
+      throw (IO.userError s!"FAIL [central_cov_valid_spec_style_ok]: expected exit=0 errors=0:\n{vsComb}")
+    IO.println "PASS [central_cov_valid_spec_style_ok] -> accepted pure_eq/inverse_render/state_step"
+    IO.FS.removeDirAll validStyleRepo
+
     let prOut ← runCmd bin.toString
       #[lib.toString, repo.toString, "--coverage-log", rtLog.toString, "--nonce", goodNonce]
     let prComb := prOut.stdout ++ "\n" ++ prOut.stderr
@@ -2317,6 +2425,280 @@ def main (_ : List String) : IO UInt32 := do
       writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Interface.lean")
         "import LeanSwe.MiniPure.Impl\nnamespace LeanSwe.MiniPure\ndef eval (n : Nat) : Nat := Internal.evalImpl n\ndef unverifiedOp (n : Nat) : Nat := n + 42\nend LeanSwe.MiniPure\n"
       return #["LeanSwe/MiniPure/Interface", "LeanSwe/MiniPure/SpecTests", "LeanSwe/MiniPure/Proofs", "LeanSwe"]
+
+    runPositiveCase base tmpRoot bin "mixed_pkg_listed_unmodeled_pure_op_ok" fun mr => do
+      writeFileCreatingParents (mr.root / "scripts/package_manifest.json")
+        ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+         "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\"] },\n" ++
+         "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false }\n" ++
+         "  }\n}\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Types.lean")
+        "namespace LeanSwe.MiniPure\nstructure RawBoxOpsM (m : Type → Type) where\n  readBox : m Nat\nstructure BoxApiM (m : Type → Type) where\n  readBox : m Nat\nend LeanSwe.MiniPure\n"
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Model.lean")
+        ("import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Model\n" ++
+         "def rawWf (_ : Nat) : Bool := true\n" ++
+         "def execRaw {W : Type} (raw : RawBoxOpsM (StateM W)) (_ : Unit) : StateM W Nat := raw.readBox\n" ++
+         "def rawAllowed (s : Nat) (_ : Unit) (out s' : Nat) : Prop := out = s ∧ s' = s\n" ++
+         "def execPkg {W : Type} (api : BoxApiM (StateM W)) (_ : Unit) : StateM W Nat := api.readBox\n" ++
+         "def pkgAllowed (s : Nat) (_ : Unit) (out s' : Nat) : Prop := out = s ∧ s' = s\n" ++
+         "end LeanSwe.MiniPure.Model\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Impl.lean")
+        "import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Internal\ndef evalImpl (n : Nat) : Nat := n + 1\ndef mkApiM {m : Type → Type} [Monad m] (raw : RawBoxOpsM m) : BoxApiM m := { readBox := raw.readBox }\nend LeanSwe.MiniPure.Internal\n"
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Interface.lean")
+        "import LeanSwe.MiniPure.Impl\nnamespace LeanSwe.MiniPure\ndef defaultOps : RawBoxOpsM IO := { readBox := pure 0 }\ndef defaultApi : BoxApiM IO := Internal.mkApiM defaultOps\ndef eval (n : Nat) : Nat := Internal.evalImpl n\ndef readBox : IO Nat := defaultApi.readBox\nend LeanSwe.MiniPure\n"
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/SpecTests.lean")
+        "import Core.NondetTest\nimport LeanSwe.MiniPure.Interface\nnamespace LeanSwe.MiniPure\nopen Core Core.NondetTest\ndef test_minipure_matches {r} [NondetTest r] (fn : Nat → Nat) : r Unit := do\n  let x ← nondet Nat\n  NondetTest.assert (fn x = x + 1)\nend LeanSwe.MiniPure\n"
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Proofs.lean")
+        ("import Core.Obeys\nimport LeanSwe.MiniPure.Model\nimport LeanSwe.MiniPure.SpecTests\nnamespace LeanSwe.MiniPure.Proofs\n" ++
+         "theorem proof_minipure : Core.AllPass (LeanSwe.MiniPure.test_minipure_matches LeanSwe.MiniPure.eval) := fun _ => ⟨rfl, trivial⟩\n" ++
+         "theorem obeys_model : Core.ObeysStepFrom id Model.rawWf Model.execRaw Model.rawAllowed Model.rawWf Internal.mkApiM Model.execPkg Model.pkgAllowed := fun _ _ h w req hwf => h w req hwf\n" ++
+         "end LeanSwe.MiniPure.Proofs\n")
+      return #["LeanSwe/MiniPure/Types", "LeanSwe/MiniPure/Model", "LeanSwe/MiniPure/Impl", "LeanSwe/MiniPure/Interface", "LeanSwe/MiniPure/SpecTests", "LeanSwe/MiniPure/Proofs", "LeanSwe"]
+
+    for (caseLabel, extraManifest, extraIface, extraModel, obeysExpr, expectedErr) in #[
+        ("mixed_pkg_unlisted_pure_op_rejected",
+          "", "", "",
+          "Core.ObeysStepFrom id Model.rawWf Model.execRaw Model.rawAllowed Model.rawWf Internal.mkApiM Model.execPkg Model.pkgAllowed := fun _ _ h w req hwf => h w req hwf",
+          "INCOMPLETE_INTERFACE_REFINEMENT: pure Interface operation LeanSwe.MiniPure.eval"),
+        ("mixed_pkg_partial_unmodeled_pure_ops_rejected",
+          ", \"unmodeled_pure_ops\": [\"eval\"]", "def extra (n : Nat) : Nat := n + 2\n", "",
+          "Core.ObeysStepFrom id Model.rawWf Model.execRaw Model.rawAllowed Model.rawWf Internal.mkApiM Model.execPkg Model.pkgAllowed := fun _ _ h w req hwf => h w req hwf",
+          "INCOMPLETE_INTERFACE_REFINEMENT: pure Interface operation LeanSwe.MiniPure.extra"),
+        ("mixed_pkg_subnamespace_pure_op_unlisted_rejected",
+          ", \"unmodeled_pure_ops\": [\"eval\"]", "namespace Sub\ndef helper (n : Nat) : Nat := n + 2\nend Sub\n", "",
+          "Core.ObeysStepFrom id Model.rawWf Model.execRaw Model.rawAllowed Model.rawWf Internal.mkApiM Model.execPkg Model.pkgAllowed := fun _ _ h w req hwf => h w req hwf",
+          "INCOMPLETE_INTERFACE_REFINEMENT: pure Interface operation LeanSwe.MiniPure.Sub.helper"),
+        ("mixed_pkg_stale_unknown_unmodeled_pure_op_rejected",
+          ", \"unmodeled_pure_ops\": [\"eval\", \"ghostOp\"]", "", "",
+          "Core.ObeysStepFrom id Model.rawWf Model.execRaw Model.rawAllowed Model.rawWf Internal.mkApiM Model.execPkg Model.pkgAllowed := fun _ _ h w req hwf => h w req hwf",
+          "STALE_UNMODELED_PURE_OP"),
+        ("mixed_pkg_stale_private_unmodeled_pure_op_rejected",
+          ", \"unmodeled_pure_ops\": [\"eval\", \"privHelper\"]", "private def privHelper (n : Nat) : Nat := n + 3\n", "",
+          "Core.ObeysStepFrom id Model.rawWf Model.execRaw Model.rawAllowed Model.rawWf Internal.mkApiM Model.execPkg Model.pkgAllowed := fun _ _ h w req hwf => h w req hwf",
+          "STALE_UNMODELED_PURE_OP"),
+        ("mixed_pkg_stale_effectful_unmodeled_pure_op_rejected",
+          ", \"unmodeled_pure_ops\": [\"eval\", \"readBox\"]", "", "",
+          "Core.ObeysStepFrom id Model.rawWf Model.execRaw Model.rawAllowed Model.rawWf Internal.mkApiM Model.execPkg Model.pkgAllowed := fun _ _ h w req hwf => h w req hwf",
+          "STALE_UNMODELED_PURE_OP"),
+        ("mixed_pkg_stale_bundle_unmodeled_pure_op_rejected",
+          ", \"unmodeled_pure_ops\": [\"defaultApi\", \"eval\"]", "", "",
+          "Core.ObeysStepFrom id Model.rawWf Model.execRaw Model.rawAllowed Model.rawWf Internal.mkApiM Model.execPkg Model.pkgAllowed := fun _ _ h w req hwf => h w req hwf",
+          "STALE_UNMODELED_PURE_OP"),
+        ("mixed_pkg_stale_already_covered_unmodeled_pure_op_rejected",
+          ", \"unmodeled_pure_ops\": [\"eval\"]", "", "def evalModel (n : Nat) : Nat := n + 1\n",
+          "Core.ObeysPureEq LeanSwe.MiniPure.eval Model.evalModel ∧ Core.ObeysStepFrom id Model.rawWf Model.execRaw Model.rawAllowed Model.rawWf Internal.mkApiM Model.execPkg Model.pkgAllowed := ⟨fun _ => rfl, fun _ _ h w req hwf => h w req hwf⟩",
+          "STALE_UNMODELED_PURE_OP")] do
+      runMutantCase base tmpRoot bin caseLabel expectedErr fun mr => do
+        writeFileCreatingParents (mr.root / "scripts/package_manifest.json")
+          ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+           s!"    \"LeanSwe.MiniPure\": \{ \"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"state_step\"{extraManifest} },\n" ++
+           "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false }\n" ++
+           "  }\n}\n")
+        writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Types.lean")
+          "namespace LeanSwe.MiniPure\nstructure RawBoxOpsM (m : Type → Type) where\n  readBox : m Nat\nstructure BoxApiM (m : Type → Type) where\n  readBox : m Nat\nend LeanSwe.MiniPure\n"
+        writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Model.lean")
+          ("import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Model\n" ++
+           extraModel ++
+           "def rawWf (_ : Nat) : Bool := true\n" ++
+           "def execRaw {W : Type} (raw : RawBoxOpsM (StateM W)) (_ : Unit) : StateM W Nat := raw.readBox\n" ++
+           "def rawAllowed (s : Nat) (_ : Unit) (out s' : Nat) : Prop := out = s ∧ s' = s\n" ++
+           "def execPkg {W : Type} (api : BoxApiM (StateM W)) (_ : Unit) : StateM W Nat := api.readBox\n" ++
+           "def pkgAllowed (s : Nat) (_ : Unit) (out s' : Nat) : Prop := out = s ∧ s' = s\n" ++
+           "end LeanSwe.MiniPure.Model\n")
+        writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Impl.lean")
+          "import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Internal\ndef evalImpl (n : Nat) : Nat := n + 1\ndef mkApiM {m : Type → Type} [Monad m] (raw : RawBoxOpsM m) : BoxApiM m := { readBox := raw.readBox }\nend LeanSwe.MiniPure.Internal\n"
+        writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Interface.lean")
+          ("import LeanSwe.MiniPure.Impl\nnamespace LeanSwe.MiniPure\n" ++
+           "def defaultOps : RawBoxOpsM IO := { readBox := pure 0 }\n" ++
+           "def defaultApi : BoxApiM IO := Internal.mkApiM defaultOps\n" ++
+           "def eval (n : Nat) : Nat := Internal.evalImpl n\n" ++
+           extraIface ++
+           "def readBox : IO Nat := defaultApi.readBox\n" ++
+           "end LeanSwe.MiniPure\n")
+        writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/SpecTests.lean")
+          "import Core.NondetTest\nimport LeanSwe.MiniPure.Interface\nnamespace LeanSwe.MiniPure\nopen Core Core.NondetTest\ndef test_minipure_matches {r} [NondetTest r] (fn : Nat → Nat) : r Unit := do\n  let x ← nondet Nat\n  NondetTest.assert (fn x = x + 1)\nend LeanSwe.MiniPure\n"
+        writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Proofs.lean")
+          ("import Core.Obeys\nimport LeanSwe.MiniPure.Model\nimport LeanSwe.MiniPure.SpecTests\nnamespace LeanSwe.MiniPure.Proofs\n" ++
+           "theorem proof_minipure : Core.AllPass (LeanSwe.MiniPure.test_minipure_matches LeanSwe.MiniPure.eval) := fun _ => ⟨rfl, trivial⟩\n" ++
+           s!"theorem obeys_model : {obeysExpr}\n" ++
+           "end LeanSwe.MiniPure.Proofs\n")
+        return #["LeanSwe/MiniPure/Types", "LeanSwe/MiniPure/Model", "LeanSwe/MiniPure/Impl", "LeanSwe/MiniPure/Interface", "LeanSwe/MiniPure/SpecTests", "LeanSwe/MiniPure/Proofs", "LeanSwe"]
+
+    runMutantCase base tmpRoot bin "mixed_manifest_zero_effectful_ops_unmodeled_rejected" "INCOMPLETE_INTERFACE_REFINEMENT" fun mr => do
+      writeFileCreatingParents (mr.root / "scripts/package_manifest.json")
+        ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+         "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"helper\"] },\n" ++
+         "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false }\n" ++
+         "  }\n}\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Interface.lean")
+        ("import LeanSwe.MiniPure.Impl\nnamespace LeanSwe.MiniPure\n" ++
+         "def eval (n : Nat) : Nat := Internal.evalImpl n\n" ++
+         "def helper (n : Nat) : Nat := n + 7\n" ++
+         "end LeanSwe.MiniPure\n")
+      return #["LeanSwe/MiniPure/Interface", "LeanSwe/MiniPure/SpecTests", "LeanSwe/MiniPure/Proofs", "LeanSwe"]
+
+    runMutantCase base tmpRoot bin "pure_only_pkg_zero_covered_pure_ops_rejected" "INCOMPLETE_INTERFACE_REFINEMENT" fun mr => do
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Model.lean")
+        ("import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Model\n" ++
+         "def helperWf (_ : Nat) : Bool := true\n" ++
+         "def helperAllowed (s : Nat) (_ : Unit) (out s' : Nat) : Prop := out = s ∧ s' = s\n" ++
+         "end LeanSwe.MiniPure.Model\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Impl.lean")
+        ("import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Internal\n" ++
+         "def evalImpl (n : Nat) : Nat := n + 1\n" ++
+         "def noopStep (_ : Unit) : StateM Nat Nat := get\n" ++
+         "end LeanSwe.MiniPure.Internal\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Interface.lean")
+        "import LeanSwe.MiniPure.Impl\nnamespace LeanSwe.MiniPure\ndef eval (n : Nat) : Nat := Internal.evalImpl n\nend LeanSwe.MiniPure\n"
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/SpecTests.lean")
+        "import Core.NondetTest\nimport LeanSwe.MiniPure.Interface\nnamespace LeanSwe.MiniPure\nopen Core Core.NondetTest\ndef test_minipure_matches {r} [NondetTest r] (fn : Nat → Nat) : r Unit := do\n  let x ← nondet Nat\n  NondetTest.assert (fn x = x + 1)\nend LeanSwe.MiniPure\n"
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Proofs.lean")
+        ("import Core.Obeys\nimport LeanSwe.MiniPure.Model\nimport LeanSwe.MiniPure.SpecTests\nnamespace LeanSwe.MiniPure.Proofs\n" ++
+         "theorem proof_minipure : Core.AllPass (LeanSwe.MiniPure.test_minipure_matches LeanSwe.MiniPure.eval) := fun _ => ⟨rfl, trivial⟩\n" ++
+         "theorem obeys_model : Core.ObeysStep id Model.helperWf Internal.noopStep Model.helperAllowed := fun _ _ _ => ⟨rfl, rfl⟩\n" ++
+         "end LeanSwe.MiniPure.Proofs\n")
+      return #["LeanSwe/MiniPure/Model", "LeanSwe/MiniPure/Impl", "LeanSwe/MiniPure/Interface", "LeanSwe/MiniPure/SpecTests", "LeanSwe/MiniPure/Proofs", "LeanSwe"]
+
+    runMutantCase base tmpRoot bin "pure_only_pkg_only_class_returning_covered_rejected"
+        "INCOMPLETE_INTERFACE_REFINEMENT: pure-only package LeanSwe.MiniPure covers zero pure Interface operations" fun mr => do
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Model.lean")
+        ("import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Model\n" ++
+         "def unrelated (n : Nat) : Nat := n\n" ++
+         "def dummyInstModel (n : Nat) : Inhabited Nat := ⟨n⟩\n" ++
+         "end LeanSwe.MiniPure.Model\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Interface.lean")
+        ("import LeanSwe.MiniPure.Impl\nnamespace LeanSwe.MiniPure\n" ++
+         "def eval (n : Nat) : Nat := Internal.evalImpl n\n" ++
+         "def dummyInst (n : Nat) : Inhabited Nat := ⟨n⟩\n" ++
+         "end LeanSwe.MiniPure\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/SpecTests.lean")
+        ("import Core.NondetTest\nimport LeanSwe.MiniPure.Interface\nnamespace LeanSwe.MiniPure\n" ++
+         "open Core Core.NondetTest\n" ++
+         "def test_minipure_matches {r} [NondetTest r] (fn : Nat → Nat) : r Unit := do\n" ++
+         "  let x ← nondet Nat\n  NondetTest.assert (fn x = x + 1)\nend LeanSwe.MiniPure\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Proofs.lean")
+        ("import Core.Obeys\nimport LeanSwe.MiniPure.Model\nimport LeanSwe.MiniPure.SpecTests\nnamespace LeanSwe.MiniPure.Proofs\n" ++
+         "theorem proof_minipure : Core.AllPass (LeanSwe.MiniPure.test_minipure_matches LeanSwe.MiniPure.eval) := fun _ => ⟨rfl, trivial⟩\n" ++
+         "theorem obeys_model : Core.ObeysPureEq LeanSwe.MiniPure.dummyInst Model.dummyInstModel := fun _ => rfl\n" ++
+         "end LeanSwe.MiniPure.Proofs\n")
+      return #["LeanSwe/MiniPure/Model", "LeanSwe/MiniPure/Interface", "LeanSwe/MiniPure/SpecTests", "LeanSwe/MiniPure/Proofs", "LeanSwe"]
+
+    runMutantCase base tmpRoot bin "pure_eq_omitted_unmodeled_op_rejected" "INCOMPLETE_INTERFACE_REFINEMENT: pure Interface operation LeanSwe.MiniPure.helper" fun mr => do
+      writeFileCreatingParents (mr.root / "scripts/package_manifest.json")
+        ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+         "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"pure_eq\" },\n" ++
+         "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false }\n" ++
+         "  }\n}\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Interface.lean")
+        ("import LeanSwe.MiniPure.Impl\nnamespace LeanSwe.MiniPure\n" ++
+         "def eval (n : Nat) : Nat := Internal.evalImpl n\n" ++
+         "def helper (n : Nat) : Nat := n + 7\n" ++
+         "end LeanSwe.MiniPure\n")
+      return #["LeanSwe/MiniPure/Interface", "LeanSwe/MiniPure/SpecTests", "LeanSwe/MiniPure/Proofs", "LeanSwe"]
+
+    runMutantCase base tmpRoot bin "inverse_render_omitted_op_rejected" "INCOMPLETE_INTERFACE_REFINEMENT: pure Interface operation LeanSwe.MiniPure.helper" fun mr => do
+      writeFileCreatingParents (mr.root / "scripts/package_manifest.json")
+        ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+         "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"inverse_render\" },\n" ++
+         "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false }\n" ++
+         "  }\n}\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Interface.lean")
+        ("import LeanSwe.MiniPure.Impl\nnamespace LeanSwe.MiniPure\n" ++
+         "def eval (n : Nat) : Nat := Internal.evalImpl n\n" ++
+         "def helper (n : Nat) : Nat := n + 7\n" ++
+         "end LeanSwe.MiniPure\n")
+      return #["LeanSwe/MiniPure/Interface", "LeanSwe/MiniPure/SpecTests", "LeanSwe/MiniPure/Proofs", "LeanSwe"]
+
+    runPositiveCase base tmpRoot bin "inverse_render_covered_parse_with_render_ok" fun mr => do
+      writeFileCreatingParents (mr.root / "scripts/package_manifest.json")
+        ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+         "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"inverse_render\" },\n" ++
+         "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false }\n" ++
+         "  }\n}\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Types.lean")
+        ("namespace LeanSwe.MiniPure\n" ++
+         "inductive InvKind\n  | bad\n  deriving Repr, BEq, DecidableEq\n" ++
+         "structure InvErr where\n  kind : InvKind\n  msg : String\n  deriving Repr, BEq, DecidableEq\n" ++
+         "end LeanSwe.MiniPure\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Model.lean")
+        ("import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Model\n" ++
+         "def evalModel (n : Nat) : Nat := n + 1\n" ++
+         "def render (b : Bool) (_ : Unit) : Option String := some (if b then \"true\" else \"false\")\n" ++
+         "def wf (_ : Bool) : Prop := True\n" ++
+         "end LeanSwe.MiniPure.Model\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Impl.lean")
+        ("import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Internal\n" ++
+         "def evalImpl (n : Nat) : Nat := n + 1\n" ++
+         "def parseBoolImpl (s : String) : Except InvErr Bool :=\n" ++
+         "  if s == \"true\" then .ok true else if s == \"false\" then .ok false else .error { kind := .bad, msg := \"bad\" }\n" ++
+         "end LeanSwe.MiniPure.Internal\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Interface.lean")
+        ("import LeanSwe.MiniPure.Impl\nnamespace LeanSwe.MiniPure\n" ++
+         "def eval (n : Nat) : Nat := Internal.evalImpl n\n" ++
+         "def parse (s : String) : Except InvErr Bool := Internal.parseBoolImpl s\n" ++
+         "end LeanSwe.MiniPure\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Proofs.lean")
+        ("import Core.Obeys\nimport LeanSwe.MiniPure.SpecTests\nnamespace LeanSwe.MiniPure.Proofs\n" ++
+         "theorem proof_minipure : Core.AllPass (LeanSwe.MiniPure.test_minipure_matches LeanSwe.MiniPure.eval) := fun _ => ⟨rfl, trivial⟩\n" ++
+         "private theorem render_inj : Core.RenderInjectiveModulo Model.render Eq := by\n" ++
+         "  intro a b _ _ raw ha hb; cases a <;> cases b <;> simp [Model.render] at ha hb <;> first | rfl | exact absurd (ha.trans hb.symm) (by decide)\n" ++
+         "theorem obeys_model : Core.ObeysPureEq LeanSwe.MiniPure.eval Model.evalModel ∧ " ++
+         "Core.ObeysInverseRender LeanSwe.MiniPure.parse Model.render Model.wf Eq InvErr.msg := by\n" ++
+         "  refine ⟨fun _ => rfl, Core.ObeysInverseRender.of_injective render_inj ?_ ?_⟩\n" ++
+         "  · intro raw out hp; unfold LeanSwe.MiniPure.parse LeanSwe.MiniPure.Internal.parseBoolImpl at hp\n" ++
+         "    by_cases h1 : raw = \"true\"\n" ++
+         "    · subst h1; simp at hp; subst hp; exact ⟨trivial, ⟨(), rfl⟩⟩\n" ++
+         "    · by_cases h2 : raw = \"false\"\n" ++
+         "      · subst h2; simp at hp; subst hp; exact ⟨trivial, ⟨(), rfl⟩⟩\n" ++
+         "      · simp [h1, h2] at hp\n" ++
+         "  · intro raw e hp; unfold LeanSwe.MiniPure.parse LeanSwe.MiniPure.Internal.parseBoolImpl at hp\n" ++
+         "    by_cases h1 : raw = \"true\"\n" ++
+         "    · subst h1; simp at hp\n" ++
+         "    · by_cases h2 : raw = \"false\"\n" ++
+         "      · subst h2; simp at hp\n" ++
+         "      · simp [h1, h2] at hp; subst hp; refine ⟨by decide, ?_⟩; intro a _ hr; cases a <;> simp [Model.render] at hr <;> exact absurd hr.symm (by assumption)\n" ++
+         "end LeanSwe.MiniPure.Proofs\n")
+      return #["LeanSwe/MiniPure/Types", "LeanSwe/MiniPure/Model", "LeanSwe/MiniPure/Impl", "LeanSwe/MiniPure/Interface", "LeanSwe/MiniPure/SpecTests", "LeanSwe/MiniPure/Proofs", "LeanSwe"]
+
+    runMutantCase base tmpRoot bin "unmodeled_fallible_pure_op_non_boundary_requires_error_coverage" "MISSING_ERROR_COVERAGE" fun mr => do
+      writeFileCreatingParents (mr.root / "scripts/package_manifest.json")
+        ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+         "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\", \"unmodeledFallible\"] },\n" ++
+         "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false }\n" ++
+         "  }\n}\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Types.lean")
+        ("namespace LeanSwe.MiniPure\n" ++
+         "inductive MiniErrKind\n  | boom\n  deriving Repr, BEq, DecidableEq\n" ++
+         "structure MiniErr where\n  kind : MiniErrKind\n  message : String\n  deriving Repr, BEq, DecidableEq\n" ++
+         "structure RawBoxOpsM (m : Type → Type) where\n  readBox : m Nat\n" ++
+         "structure BoxApiM (m : Type → Type) where\n  readBox : m Nat\n" ++
+         "end LeanSwe.MiniPure\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Model.lean")
+        ("import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Model\n" ++
+         "def rawWf (_ : Nat) : Bool := true\n" ++
+         "def execRaw {W : Type} (raw : RawBoxOpsM (StateM W)) (_ : Unit) : StateM W Nat := raw.readBox\n" ++
+         "def rawAllowed (s : Nat) (_ : Unit) (out s' : Nat) : Prop := out = s ∧ s' = s\n" ++
+         "def execPkg {W : Type} (api : BoxApiM (StateM W)) (_ : Unit) : StateM W Nat := api.readBox\n" ++
+         "def pkgAllowed (s : Nat) (_ : Unit) (out s' : Nat) : Prop := out = s ∧ s' = s\n" ++
+         "end LeanSwe.MiniPure.Model\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Impl.lean")
+        "import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Internal\ndef evalImpl (n : Nat) : Nat := n + 1\ndef mkApiM {m : Type → Type} [Monad m] (raw : RawBoxOpsM m) : BoxApiM m := { readBox := raw.readBox }\nend LeanSwe.MiniPure.Internal\n"
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Interface.lean")
+        ("import LeanSwe.MiniPure.Impl\nnamespace LeanSwe.MiniPure\n" ++
+         "def defaultOps : RawBoxOpsM IO := { readBox := pure 0 }\n" ++
+         "def defaultApi : BoxApiM IO := Internal.mkApiM defaultOps\n" ++
+         "def eval (n : Nat) : Nat := Internal.evalImpl n\n" ++
+         "def unmodeledFallible (n : Nat) : Except MiniErr Nat := if n == 0 then .error { kind := .boom, message := \"zero\" } else .ok n\n" ++
+         "def readBox : IO Nat := defaultApi.readBox\n" ++
+         "end LeanSwe.MiniPure\n")
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/SpecTests.lean")
+        "import Core.NondetTest\nimport LeanSwe.MiniPure.Interface\nnamespace LeanSwe.MiniPure\nopen Core Core.NondetTest\ndef test_minipure_matches {r} [NondetTest r] (fn : Nat → Nat) : r Unit := do\n  let x ← nondet Nat\n  NondetTest.assert (fn x = x + 1)\nend LeanSwe.MiniPure\n"
+      writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Proofs.lean")
+        ("import Core.Obeys\nimport LeanSwe.MiniPure.Model\nimport LeanSwe.MiniPure.SpecTests\nnamespace LeanSwe.MiniPure.Proofs\n" ++
+         "theorem proof_minipure : Core.AllPass (LeanSwe.MiniPure.test_minipure_matches LeanSwe.MiniPure.eval) := fun _ => ⟨rfl, trivial⟩\n" ++
+         "theorem obeys_model : Core.ObeysStepFrom id Model.rawWf Model.execRaw Model.rawAllowed Model.rawWf Internal.mkApiM Model.execPkg Model.pkgAllowed := fun _ _ h w req hwf => h w req hwf\n" ++
+         "end LeanSwe.MiniPure.Proofs\n")
+      return #["LeanSwe/MiniPure/Types", "LeanSwe/MiniPure/Model", "LeanSwe/MiniPure/Impl", "LeanSwe/MiniPure/Interface", "LeanSwe/MiniPure/SpecTests", "LeanSwe/MiniPure/Proofs", "LeanSwe"]
 
     runMutantCase base tmpRoot bin "omitted_effectful_interface_op_in_refines" "INCOMPLETE_INTERFACE_REFINEMENT" fun mr => do
       writeFileCreatingParents (mr.root / "LeanSwe/MiniPure/Types.lean")
@@ -3305,6 +3687,52 @@ def main (_ : List String) : IO UInt32 := do
       if !okShapes then
         throw (IO.userError s!"FAIL [print_sig_shapes_ok]: exit={psShapes.exitCode}\nstdout={st}\nstderr={psShapes.stderr}")
       IO.println "PASS [print_sig_shapes_ok] -> Except, 0-arg, poly, and effectful placeholders verified"
+
+      writeFileCreatingParents (repoCopy / "scripts/package_manifest.json")
+        ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+         "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\", \"zeroArg\"] },\n" ++
+         "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false }\n" ++
+         "  }\n}\n")
+      for targetArg in #["LeanSwe.MiniPure", "MiniPure"] do
+        let psFiltered ← runCmd bin.toString #[libCopy.toString, repoCopy.toString, "--print-sig", targetArg]
+        let fst := psFiltered.stdout
+        let okFiltered :=
+          psFiltered.exitCode == 0 &&
+          (fst.splitOn "LeanSwe.MiniPure.eval").length == 1 &&
+          (fst.splitOn "LeanSwe.MiniPure.zeroArg").length == 1 &&
+          (fst.splitOn "Core.ObeysPureEq LeanSwe.MiniPure.parse Model.parseModel").length > 1 &&
+          (fst.splitOn "<MANUAL_TEMPLATE_POLY: LeanSwe.MiniPure.polyShow").length > 1 &&
+          (fst.splitOn "Core.ObeysStepFromFinally").length > 1
+        if !okFiltered then
+          throw (IO.userError s!"FAIL [print_sig_unmodeled_pure_ops_filtered_{targetArg}]: exit={psFiltered.exitCode}\nstdout={fst}\nstderr={psFiltered.stderr}")
+      IO.println "PASS [print_sig_unmodeled_pure_ops_filtered_ok] -> omitted unmodeled_pure_ops for full and short package names"
+
+      writeFileCreatingParents (repoCopy / "scripts/package_manifest.json")
+        ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+         "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"ghostOp\"] },\n" ++
+         "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false }\n" ++
+         "  }\n}\n")
+      expectFailureCode bin "print_sig_stale_unmodeled_pure_op_rejected" "STALE_UNMODELED_PURE_OP"
+        libCopy repoCopy #["--print-sig", "LeanSwe.MiniPure"]
+
+      writeFileCreatingParents (repoCopy / "scripts/package_manifest.json")
+        ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+         "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [] },\n" ++
+         "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false }\n" ++
+         "  }\n}\n")
+      expectFailureCode bin "print_sig_malformed_manifest_rejected" "MALFORMED_PACKAGE_MANIFEST"
+        libCopy repoCopy #["--print-sig", "LeanSwe.MiniPure"]
+
+      let pureOnlyRepo := psDir / "pure_only_repo"
+      copyDirTree base.root pureOnlyRepo
+      writeFileCreatingParents (pureOnlyRepo / "scripts/package_manifest.json")
+        ("{\n  \"version\": 1,\n  \"packages\": {\n" ++
+         "    \"LeanSwe.MiniPure\": { \"kind\": \"model\", \"purity\": \"mixed\", \"deps\": [], \"external_boundary\": false, \"spec_style\": \"state_step\", \"unmodeled_pure_ops\": [\"eval\"] },\n" ++
+         "    \"LeanSwe.MiniFloat\": { \"kind\": \"model\", \"purity\": \"pure\", \"deps\": [], \"fuzz_suite\": \"minifloat\", \"external_boundary\": false }\n" ++
+         "  }\n}\n")
+      expectFailureCode bin "print_sig_zero_effectful_unmodeled_rejected" "INCOMPLETE_INTERFACE_REFINEMENT"
+        base.libDir pureOnlyRepo #["--print-sig", "LeanSwe.MiniPure"]
+
       IO.FS.removeDirAll psDir
 
     expectFailureCode bin "print_sig_unknown_pkg_rejected" "UNKNOWN_PACKAGE_FOR_PRINT_SIG"

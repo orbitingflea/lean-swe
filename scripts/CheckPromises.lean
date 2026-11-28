@@ -1632,6 +1632,17 @@ private def formatDagAuditErrors (rep : DagAuditReport) : Array String := Id.run
     errs := errs.push s!"PROOF_CONST_IN_SIGNATURE: {k} count={obsCnt} (e.g. {sampleStr})"
   return errs
 
+private def isAsciiAlpha (c : Char) : Bool :=
+  ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z')
+
+private def isAsciiIdentCont (c : Char) : Bool :=
+  isAsciiAlpha c || ('0' ≤ c && c ≤ '9') || c == '_'
+
+private def isValidManifestOpIdent (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | c :: cs => isAsciiAlpha c && cs.all isAsciiIdentCont
+
 private structure ManifestPkgSpec where
   name : Name
   kind : String
@@ -1666,6 +1677,11 @@ private def parsePackageManifest (raw : String) : Except String PackageManifest 
   let .obj pkgsObj := pkgsJson | .error "MANIFEST_SCHEMA_ERROR: 'packages' must be an object"
   let mut pkgs : Std.HashMap Name ManifestPkgSpec := {}
   for (pkgStr, entry) in pkgsObj do
+    let .obj entryObj := entry | .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} entry must be an object"
+    for (k, _) in entryObj do
+      if k != "kind" && k != "purity" && k != "deps" && k != "external_boundary" &&
+          k != "fuzz_suite" && k != "spec_style" && k != "unmodeled_pure_ops" then
+        .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} has unknown key '{k}'"
     let pkgName := pkgStr.toName
     let kind ← entry.getObjValAs? String "kind"
       |>.mapError (fun _ => s!"MANIFEST_SCHEMA_ERROR: {pkgStr} missing string 'kind'")
@@ -1687,8 +1703,53 @@ private def parsePackageManifest (raw : String) : Except String PackageManifest 
       match d.getStr? with
       | .ok ds => deps := deps.push ds.toName
       | .error _ => .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} 'deps' entry must be a string"
-    let fuzzSuite? := (entry.getObjValAs? String "fuzz_suite").toOption
-    let specStyle? := (entry.getObjValAs? String "spec_style").toOption
+    let fuzzSuite? ← match entry.getObjVal? "fuzz_suite" with
+      | .error _ => pure none
+      | .ok fsVal =>
+        match fsVal.getStr? with
+        | .ok fsStr =>
+          if fsStr.trimAscii.toString.isEmpty then
+            .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} has empty 'fuzz_suite'"
+          else pure (some fsStr)
+        | .error _ => .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} has non-string 'fuzz_suite'"
+    let specStyle? ← match entry.getObjVal? "spec_style" with
+      | .error _ => pure none
+      | .ok ssVal =>
+        match ssVal.getStr? with
+        | .ok ssStr =>
+          if ssStr != "pure_eq" && ssStr != "inverse_render" && ssStr != "state_step" then
+            .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} has invalid spec_style '{ssStr}'"
+          else pure (some ssStr)
+        | .error _ => .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} has non-string 'spec_style'"
+    match entry.getObjVal? "unmodeled_pure_ops" with
+    | .error _ => pure ()
+    | .ok uVal =>
+      if kind != "model" then
+        .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} declares 'unmodeled_pure_ops' with kind='{kind}' (expected 'model')"
+      else if purity != "mixed" && purity != "nondet_io" then
+        .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} declares 'unmodeled_pure_ops' with purity='{purity}' (expected 'mixed' or 'nondet_io')"
+      else if specStyle? != some "state_step" then
+        .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} declares 'unmodeled_pure_ops' without spec_style='state_step'"
+      else
+        let .arr uArr := uVal
+          | .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} 'unmodeled_pure_ops' must be an array"
+        if uArr.isEmpty then
+          .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} 'unmodeled_pure_ops' must be non-empty"
+        else
+          let mut seen : Std.HashSet String := {}
+          let mut prev? : Option String := none
+          for item in uArr do
+            let opStr ← item.getStr?
+              |>.mapError (fun _ => s!"MANIFEST_SCHEMA_ERROR: {pkgStr} 'unmodeled_pure_ops' entry must be a string")
+            if !isValidManifestOpIdent opStr then
+              .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} has invalid identifier '{opStr}' in 'unmodeled_pure_ops'"
+            if seen.contains opStr then
+              .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} has duplicate entry '{opStr}' in 'unmodeled_pure_ops'"
+            if let some prev := prev? then
+              if !(prev < opStr) then
+                .error s!"MANIFEST_SCHEMA_ERROR: {pkgStr} 'unmodeled_pure_ops' must be sorted"
+            seen := seen.insert opStr
+            prev? := some opStr
     pkgs := pkgs.insert pkgName {
       name := pkgName
       kind := kind
