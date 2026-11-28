@@ -534,13 +534,13 @@ def main (_ : List String) : IO UInt32 := do
        "import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Model\ndef evalModel (n : Nat) : Nat := n + 1\ndef instFooOp (n : Nat) : Nat := n + 2\nend LeanSwe.MiniPure.Model\n"),
       ("LeanSwe/MiniPure/Interface.lean", pureIfaceHdr ++ "def instFoo.op (n : Nat) : Nat := n + 2\ninstance instFoo : Inhabited (Nat → Nat) := ⟨instFoo.op⟩\ndef eval (n : Nat) : Nat := Internal.evalImpl n\nend LeanSwe.MiniPure\n")] #["LeanSwe/MiniPure/Proofs.lean"]
 
-    -- t-114(b): pure function with no Model twin passes cleanly (no forced Model twin).
+    -- Pure function with no Model twin passes cleanly (no forced Model twin).
     runFiles "pure_op_without_model_twin_ok" none #[
       ("LeanSwe/MiniPure/Interface.lean",
        pureIfaceHdr ++ "def eval (n : Nat) : Nat := Internal.evalImpl n\ndef formatLabel (n : Nat) : String := s!\"v={n}\"\nend LeanSwe.MiniPure\n")]
       #["LeanSwe/MiniPure/Proofs.lean"]
 
-    -- t-114(b): pure function with an existing Model twin omitted from obeys_model still fails.
+    -- Pure function with an existing Model twin omitted from obeys_model still fails.
     runFiles "pure_op_with_model_twin_omitted_fails" (some "OBEYS_SYNTH_PURE_MISMATCH") #[
       ("LeanSwe/MiniPure/Model.lean",
        "import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Model\ndef evalModel (n : Nat) : Nat := n + 1\ndef formatLabelModel (n : Nat) : String := s!\"v={n}\"\nend LeanSwe.MiniPure.Model\n"),
@@ -548,7 +548,7 @@ def main (_ : List String) : IO UInt32 := do
        pureIfaceHdr ++ "def eval (n : Nat) : Nat := Internal.evalImpl n\ndef formatLabel (n : Nat) : String := s!\"v={n}\"\nend LeanSwe.MiniPure\n")]
       #["LeanSwe/MiniPure/Proofs.lean"]
 
-    -- t-114(b): direct Model twin with mismatched type fails loudly instead of silently skipping.
+    -- Direct Model twin with mismatched type fails loudly instead of silently skipping.
     runFiles "pure_op_with_mismatched_model_twin_fails" (some "OBEYS_SYNTH_NO_MODEL_OP") #[
       ("LeanSwe/MiniPure/Model.lean",
        "import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Model\ndef evalModel (n : Nat) : Nat := n + 1\ndef formatLabel (n : Nat) : Nat := n\nend LeanSwe.MiniPure.Model\n"),
@@ -556,7 +556,7 @@ def main (_ : List String) : IO UInt32 := do
        pureIfaceHdr ++ "def eval (n : Nat) : Nat := Internal.evalImpl n\ndef formatLabel (n : Nat) : String := s!\"v={n}\"\nend LeanSwe.MiniPure\n")]
       #["LeanSwe/MiniPure/Proofs.lean"]
 
-    -- t-114(b): <Pkg>.Properties and <Pkg>.Properties.* recognized alongside <Pkg>.Proofs.*.
+    -- <Pkg>.Properties and <Pkg>.Properties.* recognized alongside <Pkg>.Proofs.*.
     runPromiseMutantCase bin tmpRoot baseDir realLibAbs "properties_submodule_direct_theorem_ok" (fun root libDir leanPath => do
       writeAndRecompile root libDir leanPath #[
         ("LeanSwe/MiniPure/Interface.lean",
@@ -572,14 +572,14 @@ def main (_ : List String) : IO UInt32 := do
       return roots
     ) none
 
-    -- I18: pure kind=model package with zero matched Interface ops is rejected (no dummy obeys_model).
+    -- Pure kind=model package with zero matched Interface ops is rejected (no dummy obeys_model).
     runFiles "pure_model_zero_matched_ops_rejected" (some "OBEYS_SYNTH_NO_MATCHED_PURE_OP") #[
       ("LeanSwe/MiniPure/Model.lean",
        "import LeanSwe.MiniPure.Types\nnamespace LeanSwe.MiniPure.Model\ndef unrelatedHelper (n : Nat) : Nat := n\nend LeanSwe.MiniPure.Model\n"),
       ("LeanSwe/MiniPure/Proofs.lean",
        pureProofsHdr ++ "theorem obeys_model : Core.ObeysPureEq (id : Nat → Nat) id := fun _ => rfl\nend LeanSwe.MiniPure.Proofs\n")]
 
-    -- I18: submodule Model twin with mismatched type fails loudly instead of silently returning .noModelTwin.
+    -- Submodule Model twin with mismatched type fails loudly instead of silently returning .noModelTwin.
     runFiles "pure_model_submodule_twin_mismatch_rejected" (some "OBEYS_SYNTH_NO_MODEL_OP") #[
       ("LeanSwe/MiniPure/Model/Extra.lean",
        "namespace LeanSwe.MiniPure.Model.Extra\ndef formatLabel (n : Nat) : Nat := n\nend LeanSwe.MiniPure.Model.Extra\n"),
@@ -589,7 +589,7 @@ def main (_ : List String) : IO UInt32 := do
        pureIfaceHdr ++ "def eval (n : Nat) : Nat := Internal.evalImpl n\ndef formatLabel (n : Nat) : String := s!\"v={n}\"\nend LeanSwe.MiniPure\n")]
       #["LeanSwe/MiniPure/Proofs.lean"]
 
-    -- I01: module containing an `Aeneas` segment in normal closure is NOT exempt from source/host-IO checks.
+    -- Module containing an `Aeneas` segment in normal closure is NOT exempt from source/host-IO checks.
     do
       let caseDir := tmpRoot / "case_closure_aeneas_seg"
       copyFileOrDir baseDir caseDir
@@ -603,7 +603,7 @@ def main (_ : List String) : IO UInt32 := do
         (← runCmd bin.toString #["--internal-closure-audit", libDir.toString, root.toString, (root / "scripts/package_manifest.json").toString, baselineRootsCsv ++ ",LeanSwe.MiniPure.Impl.Aeneas"])
       IO.FS.removeDirAll caseDir
 
-    -- I02: exempt role visiting Core.ioStateCell must NOT poison visited for non-exempt Impl role.
+    -- Exempt role visiting Core.ioStateCell must NOT poison visited for non-exempt Impl role.
     do
       let caseDir := tmpRoot / "case_closure_visited_poison"
       copyFileOrDir baseDir caseDir
@@ -621,7 +621,7 @@ def main (_ : List String) : IO UInt32 := do
         (← runCmd bin.toString #["--internal-closure-audit", libDir.toString, root.toString, (root / "scripts/package_manifest.json").toString, baselineRootsCsv])
       IO.FS.removeDirAll caseDir
 
-    -- I05: Proofs file using infixl (without other trigger tokens) still triggers parser and fails.
+    -- Proofs file using infixl (without other trigger tokens) still triggers parser and fails.
     do
       let caseDir := tmpRoot / "case_closure_proof_infix"
       copyFileOrDir baseDir caseDir
@@ -635,7 +635,7 @@ def main (_ : List String) : IO UInt32 := do
         (← runCmd bin.toString #["--internal-closure-audit", libDir.toString, root.toString, (root / "scripts/package_manifest.json").toString, baselineRootsCsv])
       IO.FS.removeDirAll caseDir
 
-    -- t-114(a): boundary extern symbol prefix check + generic manifest closure check.
+    -- Boundary extern symbol prefix check + generic manifest closure check.
     runFiles "boundary_bad_extern_prefix_rejected" (some "INVALID_EXTERN_SYMBOL") #[
       ("LeanSwe/MiniLeaf/Interface.lean",
        "import LeanSwe.MiniLeaf.Impl\nnamespace LeanSwe.MiniLeaf\n@[extern \"raw_ping_no_prefix\"]\nprivate opaque rawPing : Nat → BaseIO Nat\n" ++
@@ -645,7 +645,7 @@ def main (_ : List String) : IO UInt32 := do
     assertPass "baseline_generic_closure_ok"
       (← runCmd bin.toString #["--internal-closure-audit", baseLib.toString, baseRoot.toString, baseMan.toString, baselineRootsCsv])
 
-    -- t-114(a): generic manifest closure rejects undeclared package dependency imports.
+    -- Generic manifest closure rejects undeclared package dependency imports.
     do
       let caseDir := tmpRoot / "case_closure_undeclared_dep"
       copyFileOrDir baseDir caseDir
@@ -657,7 +657,7 @@ def main (_ : List String) : IO UInt32 := do
         (← runCmd bin.toString #["--internal-closure-audit", libDir.toString, root.toString, (root / "scripts/package_manifest.json").toString, baselineRootsCsv])
       IO.FS.removeDirAll caseDir
 
-    -- t-127: closure audit allows direct-dep top-level Proofs import and rejects transitive-only Proofs import.
+    -- Closure audit allows direct-dep top-level Proofs import and rejects transitive-only Proofs import.
     do
       let caseDir := tmpRoot / "case_closure_cross_proofs"
       copyFileOrDir baseDir caseDir
@@ -684,7 +684,7 @@ def main (_ : List String) : IO UInt32 := do
         (← runCmd bin.toString #["--internal-closure-audit", libDir.toString, root.toString, (root / "scripts/package_manifest.json").toString, baselineRootsCsv ++ ",LeanSwe.MiniGrand.Proofs"])
       IO.FS.removeDirAll caseDir
 
-    -- t-114(a): generic manifest closure rejects forbidden host IO externs in non-boundary packages.
+    -- Generic manifest closure rejects forbidden host IO externs in non-boundary packages.
     do
       let caseDir := tmpRoot / "case_closure_host_io"
       copyFileOrDir baseDir caseDir
@@ -699,7 +699,7 @@ def main (_ : List String) : IO UInt32 := do
         (← runCmd bin.toString #["--internal-closure-audit", libDir.toString, root.toString, (root / "scripts/package_manifest.json").toString, baselineRootsCsv])
       IO.FS.removeDirAll caseDir
 
-    -- t-114(b): public theorems in <Pkg>.Properties are checked for standard axioms (no sorry).
+    -- Public theorems in <Pkg>.Properties are checked for standard axioms (no sorry).
     runPromiseMutantCase bin tmpRoot baseDir realLibAbs "properties_sorry_rejected" (fun root libDir leanPath => do
       writeAndRecompile root libDir leanPath #[
         ("LeanSwe/MiniPure/Properties.lean",
@@ -707,7 +707,7 @@ def main (_ : List String) : IO UInt32 := do
       return baselineRootsCsv ++ ",LeanSwe.MiniPure.Properties"
     ) (some "UNALLOWED_AXIOM_IN_PROPERTY")
 
-    -- t-112 Loophole 1: canonical stateful step model-equivalence checks (joint wf + exec + allowed).
+    -- Canonical stateful step model-equivalence checks (joint wf + exec + allowed).
     let canonStepModel :=
       compModelHdr ++
       "def pkgWf (_ : Nat) : Bool := true\ndef weakWf (s : Nat) : Bool := s == 0\n" ++
