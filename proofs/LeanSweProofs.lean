@@ -59,13 +59,13 @@ import LeanSweProofs.Process.Proofs.RefinesModel
 import LeanSweProofs.Process.Proofs
 import LeanSweProofs.Time.Model
 import LeanSweProofs.Time.Model.Refines
+import LeanSweProofs.Time.Properties
 import LeanSweProofs.Time.Proofs.EpochBaseProofs
 import LeanSweProofs.Time.Proofs.HinnantProofs
 import LeanSweProofs.Time.Proofs.HinnantRoundTripProofs
 import LeanSweProofs.Time.Proofs.HinnantRangeProofs
 import LeanSweProofs.Time.Proofs.CalendarProofs
 import LeanSweProofs.Time.Proofs.FormatParseProofs
-import LeanSweProofs.Time.Proofs.RefinesPure
 import LeanSweProofs.Time.Proofs.RefinesTimeRandHelpers
 import LeanSweProofs.Time.Proofs.RefinesTimeOps
 import LeanSweProofs.Time.Proofs.RefinesModel

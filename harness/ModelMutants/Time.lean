@@ -1,5 +1,6 @@
 import Core.Obeys
 import LeanSwe.Time.Types
+import LeanSwe.Time.Interface
 import LeanSweProofs.Time.Model
 
 /-!
@@ -209,22 +210,12 @@ theorem any_zeroElapsedMeasure_fails_model {W : Type} (proj : W → TimeModelSta
       have hAddLe : sBefore.monoNanos + 1 * 1000000 ≤ (proj w1).monoNanos := by
         rw [Nat.min_eq_right (Nat.le_of_not_ge hNotMax)] at hSleepLe
         exact Nat.le_trans hSleepLe hMidLe
-      have hLe : sBefore.monoNanos ≤ (proj w1).monoNanos :=
-        Nat.le_trans (Nat.le_add_right _ _) hAddLe
       have hPos : 1000000 ≤ (proj w1).monoNanos - sBefore.monoNanos := by
         rw [Nat.one_mul] at hAddLe
         exact Nat.le_sub_of_add_le' hAddLe
-      dsimp only [elapsedDuration] at hElEq
-      simp only [hLe, ↓reduceIte] at hElEq
-      have hVal := congrArg (fun d : Std.Time.Duration => d.toNanoseconds.val) hElEq
       have hZeroNs : (0 : Std.Time.Duration).toNanoseconds.val = 0 := by decide
-      have hDiffNs : (Std.Time.Duration.ofNanoseconds
-          (Std.Time.Nanosecond.Offset.ofNat ((proj w1).monoNanos - sBefore.monoNanos))).toNanoseconds.val =
-          Int.ofNat ((proj w1).monoNanos - sBefore.monoNanos) :=
-        congrArg Std.Time.Internal.UnitVal.val
-          (toNanoseconds_ofNanoseconds (Std.Time.Nanosecond.Offset.ofNat ((proj w1).monoNanos - sBefore.monoNanos)))
-      rw [hZeroNs, hDiffNs] at hVal
-      have hSubZero : (proj w1).monoNanos - sBefore.monoNanos = 0 := Int.ofNat.inj hVal.symm
+      rw [hZeroNs] at hElEq
+      have hSubZero : (proj w1).monoNanos - sBefore.monoNanos = 0 := Int.ofNat.inj hElEq.symm
       omega
 
 /-- `zeroElapsedMeasureApi` fails `allowedPkgStep` under `Core.ObeysStepId`. -/
@@ -360,17 +351,19 @@ private theorem refTimeApi_execStepAction (act : StepAction) :
       ∃ (v : Nat) (s' : TimeModelState),
         (execStepAction refTimeApi act).run s = (v, s') ∧
         allowedStepAction s act v s' ∧
+        s.monoNanos ≤ s'.monoNanos ∧
         pkgWf s' = true := by
   induction act with
   | pureNat val =>
     intro s hwf
-    refine ⟨val, s, ?_, ⟨rfl, rfl⟩, hwf⟩
+    refine ⟨val, s, ?_, ⟨rfl, rfl⟩, Nat.le_refl _, hwf⟩
     dsimp only [execStepAction]
     exact stateM_pure_run val s
   | sleepMsNat ms val =>
     intro s hwf
     refine ⟨val, { s with monoNanos := min maxMonoNanos (s.monoNanos + ms * 1000000) }, ?_,
       ⟨rfl, Nat.le_refl _, isValidMonoNanos_min _, Int.le_refl s.wallNanos, pkgWf_wall (s := s) hwf⟩,
+      Nat.le_min.mpr ⟨of_decide_eq_true (pkgWf_mono hwf), Nat.le_add_right _ _⟩,
       pkgWf_with_mono s _ hwf (isValidMonoNanos_min _)⟩
     dsimp only [execStepAction]
     rw [stateM_bind_run, refTimeApi_sleepMs_run, stateM_pure_run]
@@ -378,26 +371,29 @@ private theorem refTimeApi_execStepAction (act : StepAction) :
     intro s hwf
     refine ⟨val, { s with monoNanos := min maxMonoNanos (s.monoNanos + sleepNanosLowerBound d) }, ?_,
       ⟨rfl, Nat.le_refl _, isValidMonoNanos_min _, Int.le_refl s.wallNanos, pkgWf_wall (s := s) hwf⟩,
+      Nat.le_min.mpr ⟨of_decide_eq_true (pkgWf_mono hwf), Nat.le_add_right _ _⟩,
       pkgWf_with_mono s _ hwf (isValidMonoNanos_min _)⟩
     dsimp only [execStepAction]
     rw [stateM_bind_run, refTimeApi_sleepDuration_run, stateM_pure_run]
   | readMono =>
     intro s hwf
     refine ⟨s.monoNanos, s, ?_,
-      ⟨Nat.le_refl s.monoNanos, pkgWf_mono hwf, rfl, Int.le_refl s.wallNanos, pkgWf_wall hwf⟩, hwf⟩
+      ⟨Nat.le_refl s.monoNanos, pkgWf_mono hwf, rfl, Int.le_refl s.wallNanos, pkgWf_wall hwf⟩,
+      Nat.le_refl _, hwf⟩
     dsimp only [execStepAction]
     exact refTimeApi_mono_run s
   | readWallNat val =>
     intro s hwf
     refine ⟨val, s, ?_,
-      ⟨rfl, Int.le_refl s.wallNanos, pkgWf_wall hwf, Nat.le_refl s.monoNanos, pkgWf_mono hwf⟩, hwf⟩
+      ⟨rfl, Int.le_refl s.wallNanos, pkgWf_wall hwf, Nat.le_refl s.monoNanos, pkgWf_mono hwf⟩,
+      Nat.le_refl _, hwf⟩
     dsimp only [execStepAction]
     rw [stateM_bind_run, refTimeApi_now_run, stateM_pure_run]
   | seq first second ihFirst ihSecond =>
     intro s hwf
-    rcases ihFirst s hwf with ⟨v1, sMid, hRun1, hAct1, hWfMid⟩
-    rcases ihSecond sMid hWfMid with ⟨v2, sEnd, hRun2, hAct2, hWfEnd⟩
-    refine ⟨v2, sEnd, ?_, ⟨v1, sMid, hAct1, hAct2⟩, hWfEnd⟩
+    rcases ihFirst s hwf with ⟨v1, sMid, hRun1, hAct1, hLe1, hWfMid⟩
+    rcases ihSecond sMid hWfMid with ⟨v2, sEnd, hRun2, hAct2, hLe2, hWfEnd⟩
+    refine ⟨v2, sEnd, ?_, ⟨v1, sMid, hAct1, hAct2⟩, Nat.le_trans hLe1 hLe2, hWfEnd⟩
     dsimp only [execStepAction]
     rw [stateM_bind_run, hRun1, hRun2]
 
@@ -448,13 +444,19 @@ theorem refTimeApi_obeys_model :
     dsimp only [execPkgStep]
     rw [stateM_bind_run, refTimeApi_sleepDuration_run, stateM_pure_run]
   | measure act =>
-    rcases refTimeApi_execStepAction act s hwf with ⟨val, sMid, hRun, hAct, hMidWf⟩
+    rcases refTimeApi_execStepAction act s hwf with ⟨val, sMid, hRun, hAct, hMonoLe, hMidWf⟩
     refine ⟨.measured (val, elapsedDuration s.monoNanos sMid.monoNanos), sMid, ?_,
       ⟨s, sMid, Nat.le_refl s.monoNanos, pkgWf_mono hwf, Int.le_refl s.wallNanos, pkgWf_wall hwf,
         hAct, Nat.le_refl sMid.monoNanos, pkgWf_mono hMidWf, Int.le_refl sMid.wallNanos,
-        pkgWf_wall hMidWf, rfl⟩⟩
-    dsimp only [execPkgStep]
-    rw [stateM_map_run, refTimeApi_measure_run, hRun]
+        pkgWf_wall hMidWf, ?_⟩⟩
+    · dsimp only [execPkgStep]
+      rw [stateM_map_run, refTimeApi_measure_run, hRun]
+    · change (if s.monoNanos ≤ sMid.monoNanos then
+        Std.Time.Duration.ofNanoseconds (Std.Time.Nanosecond.Offset.ofNat (sMid.monoNanos - s.monoNanos))
+        else 0).toNanoseconds.val = Int.ofNat (sMid.monoNanos - s.monoNanos)
+      simp only [hMonoLe, ↓reduceIte]
+      exact congrArg Std.Time.Internal.UnitVal.val
+        (toNanoseconds_ofNanoseconds (Std.Time.Nanosecond.Offset.ofNat (sMid.monoNanos - s.monoNanos)))
 
 /-- Satisfiability witness confirming `LeanSwe.Time.Model.allowedPkgStep` is inhabited. -/
 theorem time_model_satisfiable :

@@ -250,18 +250,8 @@ theorem parseUtcDate_err_nonEmpty (raw : String) {e : TimeError}
     e.kind = .invalidFormat ∧ e.message ≠ "" :=
   parseUtcDate_err raw h
 
-/-- Full public `Interface` `Core.Obeys` contract of `LeanSwe.Time` against `LeanSwe.Time.Model`. -/
+/-- Stateful `Core.Obeys` contract of `LeanSwe.Time` against `LeanSwe.Time.Model`. -/
 theorem obeys_model :
-    Core.ObeysPureEq2 LeanSwe.Time.elapsedDuration Model.elapsedDuration ∧
-    Core.ObeysPureEq2 LeanSwe.Time.deadlineNanos Model.deadlineNanos ∧
-    Core.ObeysPureEq2 LeanSwe.Time.isMonoExpired Model.isMonoExpired ∧
-    Core.ObeysPureEq LeanSwe.Time.formatUtcIso8601 Model.formatUtcIso8601 ∧
-    Core.ObeysPureEq LeanSwe.Time.parseUtcIso8601 Model.parseUtcIso8601 ∧
-    Core.ObeysPureEq LeanSwe.Time.formatUtcCompact Model.formatUtcCompact ∧
-    Core.ObeysPureEq LeanSwe.Time.formatUtcDate Model.formatUtcDate ∧
-    Core.ObeysPureEq LeanSwe.Time.parseUtcDate Model.parseUtcDate ∧
-    Core.ObeysPureEq LeanSwe.Time.utcDateOfTimestamp Model.utcDateOfTimestamp ∧
-    Core.ObeysPureEq LeanSwe.Time.timestampOfUtcDate Model.timestampOfUtcDate ∧
     Core.ObeysStepFrom Model.toModelState Model.rawWf Model.execRawStep Model.allowedRawStep
       Model.pkgWf Internal.mkTimeOps Model.execTimeOpsStep Model.allowedTimeOpsStep ∧
     Core.ObeysStepFromFinally id Model.pkgWf Model.execTimeOpsStep Model.allowedTimeOpsStep
@@ -273,7 +263,7 @@ theorem obeys_model_nonvacuous :
     Core.ObeysStep Model.toModelState Model.pkgWf
       (Model.execPkgStep (Internal.mkApiM (Internal.mkTimeOps RefinesModel.refRawOps)))
       Model.allowedPkgStep :=
-  obeys_model.2.2.2.2.2.2.2.2.2.2.2 Model.toModelState (Internal.mkTimeOps RefinesModel.refRawOps)
-    (obeys_model.2.2.2.2.2.2.2.2.2.2.1 id RefinesModel.refRawOps RefinesModel.refRawOps_obeys_model)
+  obeys_model.2 Model.toModelState (Internal.mkTimeOps RefinesModel.refRawOps)
+    (obeys_model.1 id RefinesModel.refRawOps RefinesModel.refRawOps_obeys_model)
 
 end LeanSwe.Time.Proofs

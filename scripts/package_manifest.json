@@ -225,7 +225,19 @@
       ],
       "fuzz_suite": "time",
       "external_boundary": true,
-      "spec_style": "state_step"
+      "spec_style": "state_step",
+      "unmodeled_pure_ops": [
+        "deadlineNanos",
+        "elapsedDuration",
+        "formatUtcCompact",
+        "formatUtcDate",
+        "formatUtcIso8601",
+        "isMonoExpired",
+        "parseUtcDate",
+        "parseUtcIso8601",
+        "timestampOfUtcDate",
+        "utcDateOfTimestamp"
+      ]
     },
     "LeanSwe.Toml": {
       "kind": "model",
