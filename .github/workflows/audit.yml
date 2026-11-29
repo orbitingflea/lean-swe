@@ -218,21 +218,21 @@ jobs:
             ( set -euo pipefail; source "$LAKE_ENV_FILE"; exec env LEAN_NUM_THREADS=1 lean -DwarningAsError=true --run "$@" )
           }
           lane_1() {
-            run_lean_gate scripts/CheckAssumptionsTest.lean
+            run_lean_gate scripts/TrustAudit.lean --self-test
           }
           lane_2() {
             run_lean_gate scripts/CheckPromises.lean --with-self-test .lake/build/lib/lean .
           }
           lane_3() {
-            run_lean_gate scripts/CheckAssumptions.lean
+            run_lean_gate scripts/TrustAudit.lean
           }
           lane_4() {
             run_lean_gate scripts/CheckForeignThinness.lean .
           }
           LANE_LABELS=(
-            "Lane 1: CheckAssumptionsTest"
+            "Lane 1: TrustAudit --self-test"
             "Lane 2: CheckPromises + CheckPromisesTest"
-            "Lane 3: CheckAssumptions"
+            "Lane 3: TrustAudit"
             "Lane 4: CheckForeignThinness"
           )
           LANE_LOGS=()

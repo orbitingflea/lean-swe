@@ -156,11 +156,12 @@ jobs:
           set -euo pipefail
           lake -d proofs env lean -DwarningAsError=true --run scripts/CheckPromises.lean .lake/build/lib/lean .
 
-      - name: Check assumptions self-tests
+      - name: Run trust audit and self-tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.lake_check.outcome == 'success' }}
         run: |
           set -euo pipefail
-          lake -d proofs env lean -DwarningAsError=true --run scripts/CheckAssumptionsTest.lean
+          lake -d proofs env lean -DwarningAsError=true --run scripts/TrustAudit.lean --self-test
+          lake -d proofs env lean -DwarningAsError=true --run scripts/TrustAudit.lean
 
       - name: Check non-Lean thinness gate
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.lake_check.outcome == 'success' }}
@@ -319,7 +320,7 @@ jobs:
           set -euo pipefail
           [[ -s "$RUNNER_TEMP/daily.nonce" ]] || { echo "ERROR: missing $RUNNER_TEMP/daily.nonce" >&2; exit 1; }
           DAILY_NONCE=$(< "$RUNNER_TEMP/daily.nonce"); FUZZ_COV_DIR="$RUNNER_TEMP/fuzz-cov"
-          lake -d proofs env lean -DwarningAsError=true --run scripts/CheckAssumptions.lean --nonce "$DAILY_NONCE" --require-fuzz-equiv --coverage-log "$FUZZ_COV_DIR/timerand.log" --coverage-log "$FUZZ_COV_DIR/other.log" --coverage-log "$FUZZ_COV_DIR/poll.log" --coverage-log "$FUZZ_COV_DIR/process.log" --coverage-log "$FUZZ_COV_DIR/files.log" 2>&1 | tee "$RUNNER_TEMP/verify_fuzz_cov.log"
+          lake -d proofs env lean -DwarningAsError=true --run scripts/TrustAudit.lean --nonce "$DAILY_NONCE" --require-fuzz-equiv --coverage-log "$FUZZ_COV_DIR/timerand.log" --coverage-log "$FUZZ_COV_DIR/other.log" --coverage-log "$FUZZ_COV_DIR/poll.log" --coverage-log "$FUZZ_COV_DIR/process.log" --coverage-log "$FUZZ_COV_DIR/files.log" 2>&1 | tee "$RUNNER_TEMP/verify_fuzz_cov.log"
 
       - name: Open deduplicated GitHub issue on failure
         if: ${{ failure() && !cancelled() && github.ref == 'refs/heads/main' }}

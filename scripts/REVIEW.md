@@ -1,10 +1,11 @@
 # Audit & Tooling Review Guide (`scripts/`)
 
-`scripts/` enforces repository-wide import hygiene, promise/contract audits, FFI thinness, and spec-lock gates.
+`scripts/` enforces repository-wide import hygiene, compiled `.olean` trust soundness, FFI thinness, and spec-lock gates.
 
 ## Must-Check Rules
-- **Stay `O(1)` and package-independent:** never hardcode package names, special-case branches, or per-package allowlists inside checker logic.
-- **Data-driven metadata only:** keep per-package declarations strictly in data files (`scripts/package_manifest.json`, `scripts/external_assumptions.json`, `harness/Fuzz/suites.json`).
-- **Fail closed everywhere:** reject empty allowlists, silent skips, fallback exemptions, or ratchet loopholes. Parse errors, malformed headers, missing `.olean`/`.ilean` files, and unknown manifest entries must exit non-zero.
-- **Regression self-tests required:** every new or tightened check must include both positive and negative synthetic regression tests (`CheckImports.lean --self-test`, `CheckPromisesTest.lean` / `CheckPromisesDagTest.lean`, `CheckAssumptionsTest.lean`, `scripts/test_*.py`).
-- **Clean execution:** Lean scripts must run cleanly under `lean -DwarningAsError=true --run`, remove temporary `/tmp/*` directories in `finally` blocks, and avoid committing `scripts/__pycache__/`.
+- **Keep checkers slim (~150-300 lines):** drive checks directly from compiled `.olean` environments and data files (`scripts/package_manifest.json`, `harness/Fuzz/suites.json`). Never hardcode package names or per-package allowlists.
+- **Rely on code review over adversarial sandboxes:** enforce core trust invariants (standard axioms only; zero custom axioms, `sorry`, `native_decide`, `unsafe`, `@[implemented_by]`, `@[csimp]`, `@[export]`; strict `@[extern]` boundaries), without building compiler-internal AST/bytecode verifiers or source-syntax sandboxes.
+- **Keep specs and tests optional:** never require `Model`, `Properties`, `obeys_model`, or `UnitTests` in scripts; enforce manifest parity, cycle-free `deps`, and declared `fuzz_suite` validity.
+- **Fail closed on malformed inputs:** parse errors, missing `.olean` files, unknown flags, and malformed coverage logs must exit non-zero.
+- **Lightweight pure unit tests:** test pure CLI, manifest, and log-parsing helpers in-process (`TrustAudit.lean --self-test`, `CheckImports.lean --self-test`, `scripts/test_*.py`); avoid temp-dir `lean -o` compiler subprocess harnesses.
+- **Clean execution:** Lean scripts must pass `lean -DwarningAsError=true --run`, clean up any temporary directories in `finally` blocks, and never commit `scripts/__pycache__/`.

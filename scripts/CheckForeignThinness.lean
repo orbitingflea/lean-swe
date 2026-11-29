@@ -716,7 +716,8 @@ private def isAllowedLeanSourcePath (relPath : String) : Bool :=
       relPath.startsWith "harness/UnitTests/") then
     true
   else
-    relPath.startsWith "scripts/Check" && (relPath.splitOn "/").length == 2
+    (relPath.startsWith "scripts/Check" || relPath == "scripts/TrustAudit.lean") &&
+      (relPath.splitOn "/").length == 2
 
 private def harnessManifestParityFields : Array String :=
   #["name", "type", "url", "rev", "inputRev", "subDir", "scope"]
