@@ -1,11 +1,8 @@
 import LeanSwe.NumParse.Interface
 import LeanSweProofs.NumParse.Model
-import LeanSweProofs.NumParse.SpecTests
 
 namespace LeanSwe.NumParse.Proofs
 
-open Core
-open Core.NondetTest
 open LeanSwe.NumParse
 open LeanSwe.NumParse.Model
 
@@ -22,19 +19,6 @@ theorem mapError_makeError {α : Type} (k : NumParseErrorKind) (detail : String)
 
 /-- `Internal.isDecDigit` agrees with `Model.isDecDigit`. -/
 theorem isDecDigit_eq (c : Char) : Internal.isDecDigit c = isDecDigit c := rfl
-
-/-- Extract an implementation `ok` result from a mapped model `ok` result. -/
-theorem impl_eq_ok_of_mapError {α : Type} {impl : Except NumParseError α}
-    {model : Except NumParseErrorKind α} {v : α}
-    (hm : impl.mapError (·.kind) = model) (hv : model = .ok v) : impl = .ok v := by
-  cases h : impl <;> simp [h, Except.mapError, hv] at hm ⊢; exact hm
-
-/-- Extract an implementation `error` witness from a mapped model `error` result. -/
-theorem impl_eq_error_of_mapError {α : Type} {impl : Except NumParseError α}
-    {model : Except NumParseErrorKind α} {k : NumParseErrorKind}
-    (hm : impl.mapError (·.kind) = model) (hk : model = .error k) :
-    ∃ e, impl = .error e ∧ e.kind = k := by
-  cases h : impl <;> simp [h, Except.mapError, hk] at hm ⊢; exact hm
 
 /-- Any decimal digit differs from any non-decimal character. -/
 theorem decDigit_ne_of_false {c x : Char} (hc : isDecDigit c = true) (hx : isDecDigit x = false) : c ≠ x := by

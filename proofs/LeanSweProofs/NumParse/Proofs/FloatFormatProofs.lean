@@ -1,14 +1,10 @@
 import LeanSwe.NumParse.Interface
 import LeanSweProofs.NumParse.Model
-import LeanSweProofs.NumParse.SpecTests
 import LeanSweProofs.NumParse.Proofs.IntProofs
-import LeanSweProofs.NumParse.Proofs.FloatParseProofs
 import LeanSweProofs.NumParse.Proofs.FloatRenderProofs
 
 namespace LeanSwe.NumParse.Proofs
 
-open Core
-open Core.NondetTest
 open LeanSwe.NumParse
 open LeanSwe.NumParse.Model
 
@@ -350,7 +346,8 @@ private theorem fallback_toBits_eq (x : Float) (sign : Sign) (m : Nat) (e2 : Int
     change (Float.ofModel (Float.Model.neg (Float.Model.ofScientific _ _))).toBits = x.toBits
     rw [hpos, neg_pack_finite_pos m e2 hm hvalid]; exact hpack
 
-private theorem formatFloat_spec (x : Float) :
+/-- `Internal.formatFloat` satisfies `Model.FloatFormatSpec` on every binary64 `Float`. -/
+theorem formatFloat_spec (x : Float) :
     Model.FloatFormatSpec x (Internal.formatFloat x) := by
   unfold Internal.formatFloat Model.FloatFormatSpec
   by_cases hnan : x.isNaN = true
@@ -393,98 +390,6 @@ private theorem formatFloat_spec (x : Float) :
               by_cases he : 0 ≤ e2 <;> simp only [he, ↓reduceIte] at hnu hsep hp hfb ⊢ <;>
                 exact ⟨hnu, hsep, by rw [hp]; exact hfb⟩
 
-private theorem eq_inf_toBits {x : Float} (s : Sign)
-    (h : x.toModel.unpack.beq (.infinity s) = true) :
-    (Float.ofModel (Float.Model.pack (.infinity s))).toBits = x.toBits := by
-  have hu : x.toModel.unpack = .infinity s := by
-    cases s <;> cases hu' : x.toModel.unpack with
-    | infinity s' => cases s' <;> simp [hu', UnpackedFloat.beq, UnpackedFloat.compare] at h <;> rfl
-    | notANumber | zero _ => simp [hu', UnpackedFloat.beq, UnpackedFloat.compare] at h
-    | finite s' _ _ _ => cases s' <;> simp [hu', UnpackedFloat.beq, UnpackedFloat.compare] at h
-  exact pack_unpack_toBits hu (by simp)
-
-private theorem formatFloat_roundTrip_one (x : Float) :
-    FloatFormatSpec x (Internal.formatFloat x) ∧
-      match Internal.parseFloat (Internal.formatFloat x) with
-      | .ok y => FloatBitMatch x y ∧ FloatEquiv x y
-      | .error _ => False := by
-  have hfmt := formatFloat_spec x
-  refine ⟨hfmt, ?_⟩
-  have hpf := (parseFloat_spec (Internal.formatFloat x)).1
-  have hfmt' := hfmt; unfold FloatFormatSpec at hfmt'
-  by_cases hnan : x.isNaN = true
-  · simp only [hnan, ↓reduceIte] at hfmt'; rw [hfmt'] at hpf ⊢
-    rw [impl_eq_ok_of_mapError hpf (show parseFloatModel "nan" = .ok Float.nan from rfl)]
-    have hn : Float.nan.isNaN = true := by decide
-    exact ⟨by simp [FloatBitMatch, hnan, hn], Or.inl ⟨hnan, hn⟩⟩
-  · simp only [hnan, Bool.false_eq_true, ↓reduceIte] at hfmt'
-    by_cases hinf : (x == Float.inf) = true
-    · simp only [hinf, ↓reduceIte] at hfmt'; rw [hfmt'] at hpf ⊢
-      rw [impl_eq_ok_of_mapError hpf (show parseFloatModel "inf" = .ok Float.inf from rfl)]
-      have hb : Float.inf.toBits = x.toBits := eq_inf_toBits .positive hinf
-      exact ⟨by simp [FloatBitMatch, hnan, hb], Or.inr hinf⟩
-    · simp only [hinf, Bool.false_eq_true, ↓reduceIte] at hfmt'
-      by_cases hninf : (x == -Float.inf) = true
-      · simp only [hninf, ↓reduceIte] at hfmt'; rw [hfmt'] at hpf ⊢
-        rw [impl_eq_ok_of_mapError hpf (show parseFloatModel "-inf" = .ok (-Float.inf) from rfl)]
-        have hb : (-Float.inf).toBits = x.toBits := eq_inf_toBits .negative hninf
-        exact ⟨by simp [FloatBitMatch, hnan, hb], Or.inr hninf⟩
-      · simp only [hninf, Bool.false_eq_true, ↓reduceIte] at hfmt'
-        rcases hfmt' with ⟨_, _, hm⟩
-        cases hd : Internal.parseFloat (Internal.formatFloat x) with
-        | error e =>
-          have : parseFloatModel (Internal.formatFloat x) = .error e.kind := by rw [← hpf, hd]; rfl
-          rw [this] at hm; exact False.elim hm
-        | ok y =>
-          have : parseFloatModel (Internal.formatFloat x) = .ok y := by rw [← hpf, hd]; rfl
-          rw [this] at hm
-          have hbm : FloatBitMatch x y := by simp [FloatBitMatch, hnan, hm]
-          exact ⟨hbm, floatEquiv_symm (floatBitMatch_implies_floatEquiv hbm)⟩
-
 end FloatModelLemmas
-
-/-- Proof of `test_numparse_formatFloat_specAndRoundTrip` for `defaultApi`. -/
-theorem proof_numparse_formatFloat_specAndRoundTrip :
-    AllPass (test_numparse_formatFloat_specAndRoundTrip defaultApi) := by
-  intro x
-  obtain ⟨h1, h2⟩ := formatFloat_roundTrip_one x
-  dsimp [test_numparse_formatFloat_specAndRoundTrip, defaultApi, Internal.defaultApi, Core.NondetTest.assert]
-  refine ⟨h1, ?_⟩
-  cases hpf : Internal.parseFloat (Internal.formatFloat x) <;> simp [hpf] at h2 ⊢; exact h2
-
-/-- Non-vacuity `CanReach` witness for `test_numparse_formatFloat_specAndRoundTrip`. -/
-theorem reach_numparse_formatFloat_specAndRoundTrip :
-    CanReach (test_numparse_formatFloat_specAndRoundTrip defaultApi) :=
-  ⟨0.0, proof_numparse_formatFloat_specAndRoundTrip 0.0⟩
-
-private theorem formatPreserves_all (xs : List Float) :
-    (xs.forM fun x => do
-      let s := defaultApi.formatFloat x
-      NondetTest.assert (FloatFormatSpec x s)
-      match defaultApi.parseFloat s with
-      | .ok y => NondetTest.assert (FloatBitMatch x y)
-      | .error _ => NondetTest.assert False : AllPassRun Unit) (fun _ => True) := by
-  induction xs with
-  | nil => exact trivial
-  | cons x xs ih =>
-    obtain ⟨h1, h2⟩ := formatFloat_roundTrip_one x
-    change (NondetTest.assert (FloatFormatSpec x (Internal.formatFloat x)) : AllPassRun Unit)
-      (fun _ => (match Internal.parseFloat (Internal.formatFloat x) with
-        | .ok y => NondetTest.assert (FloatBitMatch x y)
-        | .error _ => NondetTest.assert False : AllPassRun Unit) (fun _ => _))
-    refine ⟨h1, ?_⟩
-    cases hpf : Internal.parseFloat (Internal.formatFloat x) with
-    | error _ => rw [hpf] at h2; exact False.elim h2
-    | ok _ => rw [hpf] at h2; exact ⟨h2.1, ih⟩
-
-/-- Proof of `test_numparse_float_formatPreservesSpecialsAndExtremes` for `defaultApi`. -/
-theorem proof_numparse_float_formatPreservesSpecialsAndExtremes :
-    AllPass (test_numparse_float_formatPreservesSpecialsAndExtremes defaultApi) :=
-  formatPreserves_all _
-
-/-- Non-vacuity `CanReach` witness for `test_numparse_float_formatPreservesSpecialsAndExtremes`. -/
-theorem reach_numparse_float_formatPreservesSpecialsAndExtremes :
-    CanReach (test_numparse_float_formatPreservesSpecialsAndExtremes defaultApi) :=
-  proof_numparse_float_formatPreservesSpecialsAndExtremes
 
 end LeanSwe.NumParse.Proofs
