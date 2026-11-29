@@ -1,21 +1,20 @@
 # lean-swe
 
-Monorepo of everyday software engineering packages in Lean 4, combining plain Lean implementations, external C++ and Python wrappers, and machine-checked `NondetTest` specifications.
+Linux-only (`x86_64`, `aarch64`) Lean 4 monorepo of verified software engineering packages, combining pure Lean implementations, thin local C shims, machine-checked specifications and proofs, and real-OS differential fuzzing with no external Lean dependencies.
 
-## Module Layout
+## Layout
 
-Each package lives under `LeanSwe/<Package>/` in a five-part layout:
+Three Lake packages enforce one-way downward dependencies (`harness` -> `proofs` -> root):
 
-- `Types.lean`: public data types, typed error enums, and API records with zero upstream imports.
-- `Interface.lean`: public entry point importing `Types` and `Impl` and exporting clean top-level functions.
-- `Impl.lean` (or `Impl/`): plain executable Lean code inside `Internal` implementing the package against dependencies.
-- `SpecTests.lean` (or `SpecTests/`): `NondetTest` contracts (`AllPass` and `CanReach`) importing only `Core` and `Types`.
-- `Proofs.lean` (or `Proofs/`): machine-checked proofs discharging `SpecTests`.
+- **Root (`.`):** Layer 1 runtime in `Core/` (shared contract combinators) and `LeanSwe/<Package>/` (`Types.lean`, `Interface.lean`, `Impl.lean`, optional `SysBridge.lean`, and C shims under `c/`).
+- **`proofs/`:** Layer 2 specifications and proofs in `proofs/LeanSweProofs/<Package>/` (`Model.lean`, `Properties.lean`, `Proofs.lean`, and optional `SpecTests.lean` / `SpecMutants.lean`).
+- **`harness/`:** Layer 3 verification harness (`Fuzz/`, `ModelMutants/`, and `UnitTests/`), building the `leanswe-fuzz` runner.
 
 ## Build
 
 ```bash
 lake build
+lake -d proofs build
 lake -d harness build
 harness/.lake/build/bin/leanswe-fuzz --smoke
 ```

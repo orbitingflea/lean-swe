@@ -135,7 +135,7 @@ def main (args : List String) : IO UInt32 := do
         "import LeanSwe.MiniA.SpecTests\nimport LeanSwe.MiniB.Proofs\nnamespace LeanSwe.MiniA\nexample : ¬ Core.AllPass (test_a (fun _ => 0)) := by intro ⟨h, _⟩; cases h\nend LeanSwe.MiniA\n")
     ] stdRoots)
 
-  -- Level 2 Layer 1 proof-free negative & positive self-tests (t-127).
+  -- Level 2 Layer 1 proof-free negative & positive self-tests.
   assertFailWith "layer1_iface_public_theorem_rejected"
     "proofs/LeanSweProofs/MiniA/Proofs.lean or proofs/LeanSweProofs/MiniA/Properties.lean"
     (← runDagCase bin tmpRoot realLibAbs "l1_iface_pub_thm" #[
@@ -263,7 +263,7 @@ def main (args : List String) : IO UInt32 := do
         "import LeanSwe.MiniA.Types\nnamespace LeanSwe.MiniA.SysBridge\nprivate theorem unusedBridge : 2 = 2 := rfl\ndef bridgeA (n : Nat) : Nat := n\nend LeanSwe.MiniA.SysBridge\n")
     ] "LeanSwe.MiniA.SysBridge")
 
-  -- Cross-package Proofs -> direct-dep top-level Proofs/Properties public theorem reuse (t-127).
+  -- Cross-package Proofs -> direct-dep top-level Proofs/Properties public theorem reuse.
   assertPass "cross_proofs_direct_dep_public_thm_ok"
     (← runDagCase bin tmpRoot realLibAbs "cross_direct_ok" #[
       ("LeanSwe/MiniA/Properties.lean",
