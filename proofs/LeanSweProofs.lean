@@ -5,13 +5,6 @@ import LeanSweProofs.Glob.Model
 import LeanSweProofs.Glob.Proofs
 import LeanSweProofs.Fs.Model
 import LeanSweProofs.Fs.Model.HealthyStep
-import LeanSweProofs.Fs.SpecTests
-import LeanSweProofs.Fs.SpecMutants
-import LeanSweProofs.Fs.Proofs.PurePathProofs
-import LeanSweProofs.Fs.Proofs.VfsShared
-import LeanSweProofs.Fs.Proofs.CopyTreeProofs
-import LeanSweProofs.Fs.Proofs.LockProofs
-import LeanSweProofs.Fs.Proofs.AtomicWriteProofs
 import LeanSweProofs.Fs.Proofs.HealthyFilesBase
 import LeanSweProofs.Fs.Proofs.SysBridgeCore
 import LeanSweProofs.Fs.Proofs.SysBridgeLoops

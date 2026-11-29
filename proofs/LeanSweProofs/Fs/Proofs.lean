@@ -1,16 +1,6 @@
 import Core.Obeys
 import LeanSwe.Fs.Interface
 import LeanSweProofs.Fs.Model.HealthyStep
-import LeanSweProofs.Fs.SpecTests
-import LeanSweProofs.Fs.Proofs.RawDirOps
-import LeanSweProofs.Fs.Proofs.SubtreeIsolation
-import LeanSweProofs.Fs.Proofs.SubtreeModelSpecs
-import LeanSweProofs.Fs.Proofs.SubtreeTests
-import LeanSweProofs.Fs.Proofs.PurePathProofs
-import LeanSweProofs.Fs.Proofs.VfsShared
-import LeanSweProofs.Fs.Proofs.CopyTreeProofs
-import LeanSweProofs.Fs.Proofs.LockProofs
-import LeanSweProofs.Fs.Proofs.AtomicWriteProofs
 import LeanSweProofs.Fs.Proofs.FsRefines
 
 namespace LeanSwe.Fs.Proofs
