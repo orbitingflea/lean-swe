@@ -316,6 +316,14 @@ theorem process_validateRequest_never_ioError (req : ExecRequest) :
     Core.NeverErrorKindPure ProcessError.kind .ioError (LeanSwe.Process.validateRequest req) :=
   validateRequest_never_kind .ioError (by decide) req
 
+/-- `LeanSwe.Process.run` never throws an uncaught `IO.Error` on any `ExecRequest`. -/
+theorem process_run_never_throws (req : ExecRequest) (w : Void IO.RealWorld) :
+    ∃ res w', LeanSwe.Process.run req w = EST.Out.ok res w' := by
+  unfold LeanSwe.Process.run defaultApi Internal.mkFullApiM
+  dsimp only
+  rcases mkFullRawOps_run_inv _ _ req w with ⟨res, w', hrun, _⟩
+  exact ⟨res, w', hrun⟩
+
 /-- `Process.run` returns non-zero exit codes inside `ExecResult`, so it never fails with `.nonZeroExit`. -/
 theorem process_run_never_nonZeroExit (req : ExecRequest) (w : Void IO.RealWorld) :
     Core.NeverErrorKindIO ProcessError.kind .nonZeroExit (LeanSwe.Process.run req) w := by
