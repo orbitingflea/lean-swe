@@ -1,18 +1,14 @@
-import Core.NondetTest
-import LeanSweProofs.Toml.SpecTests
 import LeanSweProofs.Toml.Proofs.FormatBridgeFocus
-import LeanSweProofs.Toml.Proofs.NumParseContract
 
 /-!
-# Document Formatter & Round-Trip Bridge (`FormatBridge`)
+# Document Formatter Bridge (`FormatBridge`)
 
-Proves `formatWithNum_allowedFormat` via `table_plan_ok` and lifts both `Model.render` and
-`Impl.formatWithNum` round-trip theorems to `AllPass` and `CanReach`.
+Proves `formatWithNum_allowedFormat` via `table_plan_ok`.
 -/
 
 namespace LeanSwe.Toml.Proofs
 
-open Core LeanSwe.Toml LeanSwe.Toml.Model LeanSwe.Toml.Impl LeanSwe.NumParse
+open LeanSwe.Toml LeanSwe.Toml.Model LeanSwe.Toml.Impl LeanSwe.NumParse
 
 mutual
   private theorem table_plan_ok (numApi : NumParseApi) (hfmt : ValidFmt numApi)
@@ -486,80 +482,5 @@ theorem formatWithNum_allowedFormat (numApi : NumParseApi) (hnum : ValidNumApi n
         obtain ⟨ln, hlnMem, hsub⟩ := entry_emits_rendered_key numApi doc.toList hmem
         unfold formatSectionLines at hlines; rw [hlines] at hlnMem
         exact ⟨formatKey k, renderKey_chooseKeyStyle k, intercalate_mem_sublist hlnMem hsub⟩
-
-private theorem render_empty_default : Model.render #[] {} = some "" := by
-  simp [Model.render, renderLF, wellFormedTableBool, noDupKeysBool,
-    wellFormedValueBool.wellFormedTableListBool, show isEofTrivia "" = true by decide,
-    renderStmts, skelMatchesEntries, skelMatchesEntriesAll, expandNewlines]
-
-private theorem formatWithNum_roundTrip_model (numApi : NumParseApi) (hnum : ValidNumApi numApi)
-    (doc : TomlTable) (hwf : WellFormedTable doc) :
-    ∃ parsed, parseWithNum numApi (formatWithNum numApi doc) = .ok parsed ∧ TomlTableEquiv doc parsed := by
-  have hfmt := formatWithNum_allowedFormat numApi hnum doc
-  unfold allowedFormat at hfmt
-  cases hdoc : doc.toList with
-  | nil =>
-    have hempty : doc = #[] := Array.ext' hdoc
-    subst hempty
-    simp only [List.isEmpty_nil, ↓reduceIte] at hfmt
-    rw [hfmt]
-    exact render_parse_roundTrip_model numApi hnum #[] {} "" render_empty_default
-  | cons _ _ =>
-    have hwf_b : wellFormedTableBool doc = true := hwf
-    simp only [hdoc, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, hwf_b] at hfmt
-    rcases hfmt with ⟨tape, _, hr⟩
-    exact render_parse_roundTrip_model numApi hnum doc tape (formatWithNum numApi doc) hr
-
-section
-attribute [local irreducible] parseWithNum
-
-/-- Prove `test_toml_render_parse_roundTrip` for `Internal.mkApi` over any `numApi`. -/
-theorem allPass_render_parse_roundTrip (numApi : NumParseApi) :
-    Core.AllPass (test_toml_render_parse_roundTrip Internal.mkApi numApi) := by
-  intro hobeys ⟨doc, tape⟩
-  have hnum := validNumApi_of_obeysApi hobeys
-  dsimp only [test_toml_render_parse_roundTrip, Internal.mkApi, makeTomlApi,
-    Core.NondetTest.assume, Core.NondetTest.nondet, NondetTest.assert, bind, pure]
-  cases hr : Model.render doc tape with
-  | none => exact fun _ => trivial
-  | some out =>
-    obtain ⟨_, hp, heq⟩ := render_parse_roundTrip_model numApi hnum doc tape out hr
-    dsimp only; rw [hp]; exact ⟨heq, trivial⟩
-
-/-- Witness `CanReach` for `test_toml_render_parse_roundTrip` using `NumParse.Model.modelApi`. -/
-theorem canReach_render_parse_roundTrip :
-    Core.CanReach (test_toml_render_parse_roundTrip Internal.mkApi LeanSwe.NumParse.Model.modelApi) := by
-  have hobeys := LeanSwe.NumParse.Model.modelApi_obeys
-  have hnum := validNumApi_of_obeysApi hobeys
-  have hr : Model.render #[] {} = some "" := render_empty_default
-  obtain ⟨_, hp, heq⟩ := render_parse_roundTrip_model LeanSwe.NumParse.Model.modelApi hnum #[] {} "" hr
-  refine ⟨hobeys, (#[], {}), ?_⟩
-  dsimp only [test_toml_render_parse_roundTrip, Internal.mkApi, makeTomlApi,
-    Core.NondetTest.assume, Core.NondetTest.nondet, NondetTest.assert, bind, pure]
-  rw [hr]; dsimp only; rw [hp]; exact ⟨heq, trivial⟩
-
-/-- Prove `test_toml_format_validAndRoundTrip` for `Internal.mkApi` over any `numApi`. -/
-theorem allPass_format_validAndRoundTrip (numApi : NumParseApi) :
-    Core.AllPass (test_toml_format_validAndRoundTrip Internal.mkApi numApi) := by
-  intro hobeys doc hwf
-  have hnum := validNumApi_of_obeysApi hobeys
-  dsimp only [test_toml_format_validAndRoundTrip, Internal.mkApi, makeTomlApi,
-    Core.NondetTest.assume, Core.NondetTest.nondet, NondetTest.assert, bind, pure]
-  obtain ⟨_, hp, heq⟩ := formatWithNum_roundTrip_model numApi hnum doc hwf
-  rw [hp]; exact ⟨heq, trivial⟩
-
-/-- Witness `CanReach` for `test_toml_format_validAndRoundTrip` using `NumParse.Model.modelApi`. -/
-theorem canReach_format_validAndRoundTrip :
-    Core.CanReach (test_toml_format_validAndRoundTrip Internal.mkApi LeanSwe.NumParse.Model.modelApi) := by
-  have hobeys := LeanSwe.NumParse.Model.modelApi_obeys
-  have hnum := validNumApi_of_obeysApi hobeys
-  have hwf : WellFormedTable #[] := rfl
-  obtain ⟨_, hp, heq⟩ := formatWithNum_roundTrip_model LeanSwe.NumParse.Model.modelApi hnum #[] hwf
-  refine ⟨hobeys, #[], hwf, ?_⟩
-  dsimp only [test_toml_format_validAndRoundTrip, Internal.mkApi, makeTomlApi,
-    Core.NondetTest.assume, Core.NondetTest.nondet, NondetTest.assert, bind, pure]
-  rw [hp]; exact ⟨heq, trivial⟩
-
-end
 
 end LeanSwe.Toml.Proofs

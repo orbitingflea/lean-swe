@@ -1,13 +1,10 @@
 import LeanSwe.NumParse.Interface
 import LeanSweProofs.NumParse.Model
-import LeanSweProofs.NumParse.SpecTests
 import LeanSweProofs.NumParse.Proofs.IntProofs
 import LeanSweProofs.NumParse.Proofs.FloatExpProofs
 
 namespace LeanSwe.NumParse.Proofs
 
-open Core
-open Core.NondetTest
 open LeanSwe.NumParse
 open LeanSwe.NumParse.Model
 
