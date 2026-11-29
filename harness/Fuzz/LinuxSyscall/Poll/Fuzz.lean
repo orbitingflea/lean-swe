@@ -1027,7 +1027,7 @@ def replayTrace (trace : Array SymStep)
   let mut symMap : Std.HashMap SymFd HandleId := {}
   let mut symKindMap : Std.HashMap SymFd SymKind := {}
   let mut rawMap : Std.HashMap HandleId RawFd := {}
-  let mut openMap : Std.HashMap HandleId RawFd := {}
+  let openMapRef ← IO.mkRef ({} : Std.HashMap HandleId RawFd)
   let mut bufMap : Std.HashMap SymFd Nat := {}
   let mut hupMap : Std.HashMap SymFd Bool := {}
   let mut errMap : Std.HashMap SymFd Bool := {}
@@ -1037,6 +1037,7 @@ def replayTrace (trace : Array SymStep)
   try
     for h : idx in [:trace.size] do
       let step := trace[idx]
+      let openMap ← openMapRef.get
       match ← execOneStep ops origNofile symMap symKindMap rawMap openMap bufMap hupMap errMap finMap wrFullMap curNofile modelState step stepModel guardHang with
       | .error msg =>
         return { mismatchIdx := some idx, mismatchMsg := some msg }
@@ -1044,7 +1045,7 @@ def replayTrace (trace : Array SymStep)
         symMap := sm
         symKindMap := sk
         rawMap := rm
-        openMap := om
+        openMapRef.set om
         bufMap := bm
         hupMap := hm
         errMap := em
@@ -1055,7 +1056,7 @@ def replayTrace (trace : Array SymStep)
     return { mismatchIdx := none, mismatchMsg := none }
   finally
     let _ ← rawRlimitNofile 1 origNofile
-    closeOpenFds openMap
+    closeOpenFds (← openMapRef.get)
 
 private def remapSym (m : Std.HashMap SymFd SymFd) (s : SymFd) : Option SymFd :=
   m.get? s
@@ -1665,7 +1666,7 @@ def runPollFuzz (totalSteps : Nat) (seed : UInt64 := 0x504f4c4c46555a5a)
     let mut symMap : Std.HashMap SymFd HandleId := {}
     let mut symKindMap : Std.HashMap SymFd SymKind := {}
     let mut rawMap : Std.HashMap HandleId RawFd := {}
-    let mut openMap : Std.HashMap HandleId RawFd := {}
+    let openMapRef ← IO.mkRef ({} : Std.HashMap HandleId RawFd)
     let mut bufMap : Std.HashMap SymFd Nat := {}
     let mut hupMap : Std.HashMap SymFd Bool := {}
     let mut errMap : Std.HashMap SymFd Bool := {}
@@ -1688,11 +1689,12 @@ def runPollFuzz (totalSteps : Nat) (seed : UInt64 := 0x504f4c4c46555a5a)
           nextSym := nextSym + 1
         let step : SymStep := { allocIds, req := sreq }
         trace := trace.push step
+        let openMap ← openMapRef.get
         match ← execOneStep ops origNofile symMap symKindMap rawMap openMap bufMap hupMap errMap finMap wrFullMap curNofile modelState step with
         | .error msg =>
           let _ ← rawRlimitNofile 1 origNofile
+          openMapRef.set {}
           closeOpenFds openMap
-          openMap := {}
           let wantPrefix := ((msg.splitOn ":").headD msg).trimAscii.toString
           let wantOut? := extractPollOut? msg
           let shrunk ← shrinkTrace trace fun cand => do
@@ -1712,7 +1714,7 @@ def runPollFuzz (totalSteps : Nat) (seed : UInt64 := 0x504f4c4c46555a5a)
           symMap := sm
           symKindMap := sk
           rawMap := rm
-          openMap := om
+          openMapRef.set om
           bufMap := bm
           hupMap := hm
           errMap := em
@@ -1829,7 +1831,7 @@ def runPollFuzz (totalSteps : Nat) (seed : UInt64 := 0x504f4c4c46555a5a)
           | _ => pure ()
     finally
       let _ ← rawRlimitNofile 1 origNofile
-      closeOpenFds openMap
+      closeOpenFds (← openMapRef.get)
     stats := { stats with totalEpisodes := stats.totalEpisodes + 1 }
     epIdx := epIdx + 1
   let endNs ← IO.monoNanosNow

@@ -3665,7 +3665,7 @@ def replayTrace (epDir : System.FilePath) (trace : Array SymStep)
   let mut modelState := applyClosedStdioToState in0Code out1Code err2Code (postSeed (FilesState.withSeededTree cfg))
   let mut symMap : Std.HashMap SymFd HandleId := {}
   let mut rawMap : Std.HashMap HandleId RawFd := {}
-  let mut openMap : Std.HashMap HandleId RawFd := {}
+  let openMapRef ← IO.mkRef ({} : Std.HashMap HandleId RawFd)
   let mut procFdMap : Std.HashMap SymFd Nat := {}
   let mut hidToRawName : Std.HashMap HandleId ByteArray := {}
   try
@@ -3678,7 +3678,7 @@ def replayTrace (epDir : System.FilePath) (trace : Array SymStep)
       modelState := ms'
       if let some (hid, mfd) := mres? then
         rawMap := rawMap.insert hid mfd
-        openMap := openMap.insert hid mfd
+        openMapRef.modify (·.insert hid mfd)
         symMap := symMap.insert 0 hid
         let (msLink, rawN?) ← attachOpenedProcFd ops modelState hid mfd .rdwr
         modelState := msLink
@@ -3704,14 +3704,14 @@ def replayTrace (epDir : System.FilePath) (trace : Array SymStep)
         match opened with
         | some (hid, rfd) =>
           rawMap := rawMap.insert hid rfd
-          openMap := openMap.insert hid rfd
+          openMapRef.modify (·.insert hid rfd)
           match step.allocId with
           | some sid => symMap := symMap.insert sid hid
           | none => pure ()
         | none => pure ()
         match req, out with
         | .close hid, .unit =>
-          openMap := openMap.erase hid
+          openMapRef.modify (·.erase hid)
         | _, _ => pure ()
         if !statOutcomeNsecValid out then
           return { mismatchIdx := some idx, mismatchReq := some req, mismatchOut := some out, finalState := modelState }
@@ -3740,7 +3740,7 @@ def replayTrace (epDir : System.FilePath) (trace : Array SymStep)
       let _ ← Env.setRlimitNofile savedNofileCur savedNofileMax
     restoreStdioState ops savedStdio
     let _ ← Env.setRlimitFsize savedFsizeCur savedFsizeMax false
-    let rfds := openMap.toList.map (·.2) |>.toArray
+    let rfds := (← openMapRef.get).toList.map (·.2) |>.toArray
     cleanupEpisodeDir ops rfds savedCwd epDir crossDir? keepEpDir
 
 private def getCurrentPid : IO String := do
@@ -4611,7 +4611,7 @@ def runFilesFuzzOnDir (totalSteps : Nat) (seed : UInt64) (selfTestShrink : Bool)
         | none => none
       let mut env : GenEnv := {}
       let mut rawMap : Std.HashMap HandleId RawFd := {}
-      let mut openRfds : Std.HashMap HandleId RawFd := {}
+      let openRfdsRef ← IO.mkRef ({} : Std.HashMap HandleId RawFd)
       let mut hidToRawName : Std.HashMap HandleId ByteArray := {}
       let mut trace : Array SymStep := #[]
       let mut nextSym : SymFd := 0
@@ -4829,7 +4829,7 @@ def runFilesFuzzOnDir (totalSteps : Nat) (seed : UInt64) (selfTestShrink : Bool)
             modelState := msMem
             if let some (mHid, mFd) := memRes? then
               rawMap := rawMap.insert mHid mFd
-              openRfds := openRfds.insert mHid mFd
+              openRfdsRef.modify (·.insert mHid mFd)
               let (msLink, rawN?) ← attachOpenedProcFd ops modelState mHid mFd .rdwr
               modelState := msLink
               let pMap := match rawN? with | some rn => env.procFdMap.insert 0 rn | none => env.procFdMap
@@ -4865,14 +4865,14 @@ def runFilesFuzzOnDir (totalSteps : Nat) (seed : UInt64) (selfTestShrink : Bool)
               match opened, allocId with
               | some (hid, rfd), some sid =>
                 rawMap := rawMap.insert hid rfd
-                openRfds := openRfds.insert hid rfd
+                openRfdsRef.modify (·.insert hid rfd)
                 env := { env with allFds := env.allFds.push (sid, hid), openFds := env.openFds.push (sid, hid) }
               | none, _ => pure ()
               | _, _ => pure ()
               match sreq, out with
               | .close sid, .unit =>
                 match symToHid env sid with
-                | some hid => openRfds := openRfds.erase hid
+                | some hid => openRfdsRef.modify (·.erase hid)
                 | none => pure ()
                 env := { env with openFds := env.openFds.filter (fun p => p.1 != sid), procFdMap := env.procFdMap.erase sid }
               | _, _ => pure ()
@@ -4897,7 +4897,8 @@ def runFilesFuzzOnDir (totalSteps : Nat) (seed : UInt64) (selfTestShrink : Bool)
                   if rlimitNofile?.isSome then
                     let _ ← Env.setRlimitNofile savedNofileCur savedNofileMax
                   let _ ← Env.setRlimitFsize savedFsizeCur savedFsizeMax false
-                  let cleanupRfds := openRfds.toList.map (·.2) |>.toArray
+                  let cleanupRfds := (← openRfdsRef.get).toList.map (·.2) |>.toArray
+                  openRfdsRef.set {}
                   cleanupEpisodeDir ops cleanupRfds savedCwd epDir crossCleanup? isRoSeeded
                   let shrinkCross? := crossRoot?.map (· / "shrink")
                   let preSeeded := if hasMemfd then 1 else 0
@@ -4935,7 +4936,7 @@ def runFilesFuzzOnDir (totalSteps : Nat) (seed : UInt64) (selfTestShrink : Bool)
         if rlimitNofile?.isSome then
           let _ ← Env.setRlimitNofile savedNofileCur savedNofileMax
         let _ ← Env.setRlimitFsize savedFsizeCur savedFsizeMax false
-        let cleanupRfds := openRfds.toList.map (·.2) |>.toArray
+        let cleanupRfds := (← openRfdsRef.get).toList.map (·.2) |>.toArray
         if isRoSeeded then
           for rfd in cleanupRfds do let _ ← ops.close rfd
           let _ ← Env.chmod epDir.toString.toUTF8 0o755

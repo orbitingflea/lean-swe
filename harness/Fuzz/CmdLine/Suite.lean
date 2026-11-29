@@ -1330,29 +1330,30 @@ private def runStackSmokeCheck : IO Unit := do
 
 private def runTransientEintrProbe : IO Unit := do
   let _ ← saveStdioRaw 0
-  let mut feedFd? : Option UInt32 := none
-  let mut wrTask? : Option (Task (Except IO.Error UInt32)) := none
+  let feedFdRef ← IO.mkRef (none : Option UInt32)
+  let wrTaskRef ← IO.mkRef (none : Option (Task (Except IO.Error UInt32)))
   try
     let fd ← setupPipeInRaw "hi".toUTF8 0 0
     if fd == pipeSmallSentinel || fd == invalidFdSentinel || fd == closedWriterSentinel then
       throw (IO.userError s!"TRANSIENT_EINTR_PROBE_SETUP_FAILED fd={fd}")
-    feedFd? := some fd
+    feedFdRef.set (some fd)
     let t ← IO.asTask (prio := .dedicated) do
       IO.sleep 35
       writeFdRaw fd "!\n".toUTF8
-    wrTask? := some t
+    wrTaskRef.set (some t)
     let r ← withArmedSigalrm (some 10000) CmdLine.defaultOps.readLine
-    let wr ← IO.ofExcept (← IO.wait t)
-    wrTask? := none
+    let wrRes ← IO.wait t
+    wrTaskRef.set none
+    let wr ← IO.ofExcept wrRes
     if wr != 2 then
       throw (IO.userError s!"TRANSIENT_EINTR_PROBE_WRITE_FAILED wr={wr}")
     if r != some "hi!" then
       throw (IO.userError s!"TRANSIENT_EINTR_PROBE_MISMATCH expected=some \"hi!\" actual={repr r}")
   finally
     disarmSigalrmRaw 0
-    if let some t := wrTask? then
+    if let some t ← wrTaskRef.get then
       let _ ← IO.wait t
-    closeOptFd feedFd?
+    closeOptFd (← feedFdRef.get)
     let _ ← restoreStdioRaw 0
 
 private def runCmdLineSuite (steps : Nat) (seedVal : UInt64) : IO Unit := do
