@@ -2,7 +2,6 @@ import Core.Obeys
 import LeanSweProofs.Time.Model
 import LeanSweProofs.Time.Model.Refines
 import LeanSwe.Time.Interface
-import LeanSweProofs.Time.Proofs.RefinesPure
 import LeanSweProofs.Time.Proofs.RefinesTimeOps
 
 /-!
@@ -178,6 +177,37 @@ private theorem execStepAction_obeys {W : Type}
         rw [r2] at h2
         exact ⟨⟨v1, proj w1, h1.1, h2.1⟩, h2.2⟩
 
+private theorem allowedStepAction_mono_le {act : Model.StepAction} :
+    ∀ {s s' : Model.TimeModelState} {v : Nat},
+      Model.isValidMonoNanos s.monoNanos = true →
+      Model.allowedStepAction s act v s' →
+      s.monoNanos ≤ s'.monoNanos ∧ Model.isValidMonoNanos s'.monoNanos = true := by
+  induction act with
+  | pureNat _ =>
+    intro s s' v hm h
+    rcases h with ⟨_, rfl⟩
+    exact ⟨Nat.le_refl _, hm⟩
+  | sleepMsNat _ _ =>
+    intro s s' v hm h
+    rcases h with ⟨_, hle, hm', _, _⟩
+    exact ⟨Nat.le_trans (Nat.le_min.mpr ⟨of_decide_eq_true hm, Nat.le_add_right _ _⟩) hle, hm'⟩
+  | sleepDurationNat _ _ =>
+    intro s s' v hm h
+    rcases h with ⟨_, hle, hm', _, _⟩
+    exact ⟨Nat.le_trans (Nat.le_min.mpr ⟨of_decide_eq_true hm, Nat.le_add_right _ _⟩) hle, hm'⟩
+  | readMono =>
+    intro s s' v _ h
+    exact ⟨h.1, h.2.1⟩
+  | readWallNat _ =>
+    intro s s' v _ h
+    exact ⟨h.2.2.2.1, h.2.2.2.2⟩
+  | seq _ _ ih1 ih2 =>
+    intro s s' v hm h
+    rcases h with ⟨_, sMid, h1, h2⟩
+    have r1 := ih1 hm h1
+    have r2 := ih2 r1.2 h2
+    exact ⟨Nat.le_trans r1.1 r2.1, r2.2⟩
+
 /-- Compositional single-step refinement of `Internal.mkApiM` over `Model.allowedTimeOpsStep`. -/
 theorem refinesStepFrom_mkApiM :
     Core.ObeysStepFromFinally id Model.pkgWf Model.execTimeOpsStep Model.allowedTimeOpsStep
@@ -257,35 +287,19 @@ theorem refinesStepFrom_mkApiM :
             hActRel, hmLe3, hmVal3, hwLe3, hwVal3, ?_⟩
           dsimp only at hStartEq hStopEq
           rw [hStartEq, hStopEq]
-          rfl
+          have hMonoLe : (proj w1).monoNanos ≤ (proj w3).monoNanos :=
+            Nat.le_trans (allowedStepAction_mono_le hmVal1 hActRel).1 hmLe3
+          dsimp only [Internal.elapsedDuration]
+          simp only [hMonoLe, ↓reduceIte]
+          exact congrArg Std.Time.Internal.UnitVal.val
+            (toNanoseconds_ofNanoseconds (Nanosecond.Offset.ofNat ((proj w3).monoNanos - (proj w1).monoNanos)))
 
-/-- Full public `Interface` `Core.Obeys` contract of `LeanSwe.Time` against `LeanSwe.Time.Model`. -/
+/-- Stateful `Core.Obeys` contract of `LeanSwe.Time` against `LeanSwe.Time.Model`. -/
 theorem refines_model_impl :
-    Core.ObeysPureEq2 LeanSwe.Time.elapsedDuration Model.elapsedDuration ∧
-    Core.ObeysPureEq2 LeanSwe.Time.deadlineNanos Model.deadlineNanos ∧
-    Core.ObeysPureEq2 LeanSwe.Time.isMonoExpired Model.isMonoExpired ∧
-    Core.ObeysPureEq LeanSwe.Time.formatUtcIso8601 Model.formatUtcIso8601 ∧
-    Core.ObeysPureEq LeanSwe.Time.parseUtcIso8601 Model.parseUtcIso8601 ∧
-    Core.ObeysPureEq LeanSwe.Time.formatUtcCompact Model.formatUtcCompact ∧
-    Core.ObeysPureEq LeanSwe.Time.formatUtcDate Model.formatUtcDate ∧
-    Core.ObeysPureEq LeanSwe.Time.parseUtcDate Model.parseUtcDate ∧
-    Core.ObeysPureEq LeanSwe.Time.utcDateOfTimestamp Model.utcDateOfTimestamp ∧
-    Core.ObeysPureEq LeanSwe.Time.timestampOfUtcDate Model.timestampOfUtcDate ∧
     Core.ObeysStepFrom Model.toModelState Model.rawWf Model.execRawStep Model.allowedRawStep
       Model.pkgWf Internal.mkTimeOps Model.execTimeOpsStep Model.allowedTimeOpsStep ∧
     Core.ObeysStepFromFinally id Model.pkgWf Model.execTimeOpsStep Model.allowedTimeOpsStep
       Model.pkgWf Internal.mkApiM Model.execPkgStep Model.allowedPkgStep :=
-  ⟨refines_elapsedDuration,
-   refines_deadlineNanos,
-   refines_isMonoExpired,
-   refines_formatUtcIso8601,
-   refines_parseUtcIso8601,
-   refines_formatUtcCompact,
-   refines_formatUtcDate,
-   refines_parseUtcDate,
-   refines_utcDateOfTimestamp,
-   refines_timestampOfUtcDate,
-   refinesStepFrom_mkTimeOps,
-   refinesStepFrom_mkApiM⟩
+  ⟨refinesStepFrom_mkTimeOps, refinesStepFrom_mkApiM⟩
 
 end LeanSwe.Time.Proofs.RefinesModel

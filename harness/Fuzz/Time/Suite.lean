@@ -27,6 +27,11 @@ private def tsOfNs (ns : Int) : Std.Time.Timestamp :=
 private def dateOfDay (day : Int) : Std.Time.PlainDate :=
   Std.Time.PlainDate.ofEpochDay (Std.Time.Day.Offset.ofInt day)
 
+private inductive ParseExpect where
+  | ok (val : Int)
+  | err
+  deriving BEq, DecidableEq, Repr
+
 private inductive TimeOp where
   | nowWall
   | nowMono
@@ -38,8 +43,8 @@ private inductive TimeOp where
   | pureExpired (nowMono deadlineMono : Nat)
   | pureFormatTs (ns : Int)
   | pureDateRoundTrip (epochDay : Int)
-  | pureParseIso (raw : String)
-  | pureParseDate (raw : String)
+  | pureParseIso (raw : String) (exp : ParseExpect)
+  | pureParseDate (raw : String) (exp : ParseExpect)
   deriving BEq, DecidableEq
 
 private def reprTimeOp : TimeOp → String
@@ -53,8 +58,8 @@ private def reprTimeOp : TimeOp → String
   | .pureExpired n d => s!"pureExpired({n}, {d})"
   | .pureFormatTs ns => s!"pureFormatTs({ns})"
   | .pureDateRoundTrip d => s!"pureDateRoundTrip({d})"
-  | .pureParseIso s => s!"pureParseIso({repr s})"
-  | .pureParseDate s => s!"pureParseDate({repr s})"
+  | .pureParseIso s exp => s!"pureParseIso({repr s}, {repr exp})"
+  | .pureParseDate s exp => s!"pureParseDate({repr s}, {repr exp})"
 
 private structure TimeRunState where
   model : Model.TimeModelState
@@ -163,6 +168,31 @@ private def execIoAction (wallRef : IO.Ref Int) : Model.StepAction → IO Nat
     let _ ← execIoAction wallRef a
     execIoAction wallRef b
 
+private def padNat (width n : Nat) : String :=
+  let s := toString n
+  if s.length ≥ width then s
+  else String.ofList (List.replicate (width - s.length) '0') ++ s
+
+private def formatYearStr (y : Int) : String :=
+  if y ≥ 0 then padNat 4 y.toNat else "-" ++ padNat 4 (-y).toNat
+
+private def expectedDateStr (d : Std.Time.PlainDate) : String :=
+  s!"{formatYearStr d.year.toInt}-{padNat 2 d.month.val.toNat}-{padNat 2 d.day.val.toNat}"
+
+private def expectedIsoAndCompact (ts : Std.Time.Timestamp) : Std.Time.PlainDate × String × String :=
+  let ns := ts.toNanosecondsSinceUnixEpoch.val
+  let sec := ns.ediv 1000000000
+  let nano := (ns.emod 1000000000).toNat
+  let d := dateOfDay (sec.ediv 86400)
+  let sod := (sec.emod 86400).toNat
+  let y := formatYearStr d.year.toInt
+  let mo := padNat 2 d.month.val.toNat
+  let da := padNat 2 d.day.val.toNat
+  let hh := padNat 2 (sod / 3600)
+  let mm := padNat 2 ((sod % 3600) / 60)
+  let ss := padNat 2 (sod % 60)
+  (d, s!"{y}-{mo}-{da}T{hh}:{mm}:{ss}.{padNat 9 nano}Z", s!"{y}{mo}{da}T{hh}{mm}{ss}Z")
+
 private def classifyIsoOkBucket (raw : String) : String :=
   if raw.startsWith "-" then "ok.negYear"
   else if raw.endsWith "z" then "ok.zLower"
@@ -193,7 +223,7 @@ private def execTimeOp (st : TimeRunState) (op : TimeOp) (emitCov : Bool := true
     unless st.model.wallNanos ≤ ns do
       throw (IO.userError s!"TIME_WALL_NON_MONOTONIC: prev={st.model.wallNanos} cur={ns}")
     let iso := formatUtcIso8601 ts
-    unless iso == Model.formatUtcIso8601 ts do
+    unless iso == (expectedIsoAndCompact ts).2.1 do
       throw (IO.userError s!"TIME_WALL_FORMAT_MISMATCH: {repr iso}")
     unless exceptEq (parseUtcIso8601 iso) (.ok ts) do
       throw (IO.userError s!"TIME_WALL_ROUNDTRIP_MISMATCH: {repr iso}")
@@ -257,7 +287,7 @@ private def execTimeOp (st : TimeRunState) (op : TimeOp) (emitCov : Bool := true
       throw (IO.userError s!"TIME_MEASURE_ELAPSED_BOUNDS: elapsed={elapsedNs} outer={monoAfter - monoBefore}")
     unless Int.ofNat minSleep ≤ elapsedNs do
       throw (IO.userError s!"TIME_MEASURE_SHORT_SLEEP: elapsed={elapsedNs} minSleep={minSleep}")
-    unless elapsed == Model.elapsedDuration monoBefore (monoBefore + elapsedNs.toNat) do
+    unless elapsed == durOfNs elapsedNs do
       throw (IO.userError s!"TIME_MEASURE_ELAPSED_EQ: elapsed={repr elapsed}")
     match actionExpectedVal? act with
     | some expectedVal =>
@@ -272,37 +302,35 @@ private def execTimeOp (st : TimeRunState) (op : TimeOp) (emitCov : Bool := true
       tracker := st.tracker.record "measure" (actionBucketName act) }
   | .pureElapsed a b =>
     let actual := elapsedDuration a b
-    let expected := Model.elapsedDuration a b
-    unless actual == expected do
-      throw (IO.userError s!"TIME_ELAPSED_MISMATCH: a={a} b={b} actual={repr actual} expected={repr expected}")
+    let expectedNs : Int := if a ≤ b then Int.ofNat (b - a) else 0
+    unless actual.toNanoseconds.val == expectedNs && actual == durOfNs expectedNs do
+      throw (IO.userError s!"TIME_ELAPSED_MISMATCH: a={a} b={b} actual={repr actual} expectedNs={expectedNs}")
     st := { st with tracker := st.tracker.record "elapsedDuration" (if a ≤ b then "le" else "gt") }
   | .pureDeadline startMono limitNs =>
     let d := durOfNs limitNs
     let actual := deadlineNanos startMono d
-    let expected := Model.deadlineNanos startMono d
+    let expected := if limitNs ≥ 0 then startMono + limitNs.toNat else startMono
     unless actual == expected do
       throw (IO.userError s!"TIME_DEADLINE_MISMATCH: start={startMono} limit={limitNs} actual={actual} expected={expected}")
     st := { st with tracker := st.tracker.record "deadlineNanos" (if limitNs ≥ 0 then "nonneg" else "neg") }
   | .pureExpired nowMono deadlineMono =>
     let actual := isMonoExpired nowMono deadlineMono
-    let expected := Model.isMonoExpired nowMono deadlineMono
+    let expected := decide (deadlineMono ≤ nowMono)
     unless actual == expected do
       throw (IO.userError s!"TIME_EXPIRED_MISMATCH: now={nowMono} dl={deadlineMono} actual={actual} expected={expected}")
     st := { st with tracker := st.tracker.record "isMonoExpired" (if actual then "true" else "false") }
   | .pureFormatTs ns =>
     let ts := tsOfNs ns
     let iso := formatUtcIso8601 ts
-    let isoM := Model.formatUtcIso8601 ts
     let cmp := formatUtcCompact ts
-    let cmpM := Model.formatUtcCompact ts
     let dt := utcDateOfTimestamp ts
-    let dtM := Model.utcDateOfTimestamp ts
-    unless iso == isoM do
-      throw (IO.userError s!"TIME_FORMAT_ISO_MISMATCH: ns={ns} actual={repr iso} expected={repr isoM}")
-    unless cmp == cmpM do
-      throw (IO.userError s!"TIME_FORMAT_COMPACT_MISMATCH: ns={ns} actual={repr cmp} expected={repr cmpM}")
-    unless dt == dtM do
-      throw (IO.userError s!"TIME_UTCDATE_MISMATCH: ns={ns} actual={repr dt} expected={repr dtM}")
+    let (expDt, expIso, expCmp) := expectedIsoAndCompact ts
+    unless dt == expDt do
+      throw (IO.userError s!"TIME_UTCDATE_MISMATCH: ns={ns} actual={repr dt} expected={repr expDt}")
+    unless iso == expIso do
+      throw (IO.userError s!"TIME_FORMAT_ISO_MISMATCH: ns={ns} actual={repr iso} expected={repr expIso}")
+    unless cmp == expCmp do
+      throw (IO.userError s!"TIME_FORMAT_COMPACT_MISMATCH: ns={ns} actual={repr cmp} expected={repr expCmp}")
     let yr := dt.year.toInt
     if -9999 ≤ yr && yr ≤ 9999 then
       unless exceptEq (parseUtcIso8601 iso) (.ok ts) do
@@ -317,19 +345,19 @@ private def execTimeOp (st : TimeRunState) (op : TimeOp) (emitCov : Bool := true
   | .pureDateRoundTrip epochDay =>
     let d := dateOfDay epochDay
     let s := formatUtcDate d
-    let sM := Model.formatUtcDate d
+    let expS := expectedDateStr d
     let ts := timestampOfUtcDate d
-    let tsM := Model.timestampOfUtcDate d
-    unless s == sM do
-      throw (IO.userError s!"TIME_FORMAT_DATE_MISMATCH: day={epochDay} actual={repr s} expected={repr sM}")
-    unless ts == tsM do
-      throw (IO.userError s!"TIME_TS_OF_DATE_MISMATCH: day={epochDay} actual={repr ts} expected={repr tsM}")
+    let expNs : Int := epochDay * 86400000000000
+    let yr := d.year.toInt
+    unless s == expS do
+      throw (IO.userError s!"TIME_FORMAT_DATE_MISMATCH: day={epochDay} actual={repr s} expected={repr expS}")
+    unless ts.toNanosecondsSinceUnixEpoch.val == expNs do
+      throw (IO.userError s!"TIME_TS_OF_DATE_MISMATCH: day={epochDay} actual={repr ts} expectedNs={expNs}")
     unless utcDateOfTimestamp ts == d do
       throw (IO.userError s!"TIME_DATE_TS_ROUNDTRIP: day={epochDay}")
     let prevTs := tsOfNs (ts.toNanosecondsSinceUnixEpoch.val - 1)
     unless (utcDateOfTimestamp prevTs).toEpochDay.val == epochDay - 1 do
       throw (IO.userError s!"TIME_DATE_MIDNIGHT_MINUS_1NS: day={epochDay}")
-    let yr := d.year.toInt
     if -9999 ≤ yr && yr ≤ 9999 then
       unless exceptEq (parseUtcDate s) (.ok d) do
         throw (IO.userError s!"TIME_DATE_PARSE_ROUNDTRIP: day={epochDay} s={repr s}")
@@ -339,38 +367,40 @@ private def execTimeOp (st : TimeRunState) (op : TimeOp) (emitCov : Bool := true
       else if yr < 0 then "negYear"
       else "normal"
     st := { st with tracker := st.tracker.record "dateRoundTrip" b }
-  | .pureParseIso raw =>
+  | .pureParseIso raw exp =>
     let actual := parseUtcIso8601 raw
-    let expected := Model.parseUtcIso8601 raw
-    unless exceptEq actual expected do
-      throw (IO.userError s!"TIME_PARSE_ISO_MISMATCH: raw={repr raw} actual={repr actual} expected={repr expected}")
-    match actual with
-    | .ok _ =>
+    match actual, exp with
+    | .ok ts, .ok expNs =>
+      unless ts == tsOfNs expNs do
+        throw (IO.userError s!"TIME_PARSE_ISO_VALUE_MISMATCH: raw={repr raw} actual={repr ts} expNs={expNs}")
       st := { st with tracker := st.tracker.record "parseUtcIso8601" (classifyIsoOkBucket raw) }
-    | .error e =>
-      if e.message.isEmpty then
-        throw (IO.userError s!"TIME_PARSE_ISO_EMPTY_MSG: raw={repr raw} err={repr e}")
+    | .error e, .err =>
+      if e.kind != .invalidFormat || e.message.isEmpty then
+        throw (IO.userError s!"TIME_PARSE_ISO_ERR_INVARIANT: raw={repr raw} err={repr e}")
       if emitCov then
         logErrHit "LeanSwe.Time.parseUtcIso8601" "LeanSwe.Time.TimeErrorKind.invalidFormat" "real"
       st := { st with tracker := st.tracker.record "parseUtcIso8601" "err.invalidFormat" }
-  | .pureParseDate raw =>
+    | _, _ =>
+      throw (IO.userError s!"TIME_PARSE_ISO_EXPECT_MISMATCH: raw={repr raw} actual={repr actual} exp={repr exp}")
+  | .pureParseDate raw exp =>
     let actual := parseUtcDate raw
-    let expected := Model.parseUtcDate raw
-    unless exceptEq actual expected do
-      throw (IO.userError s!"TIME_PARSE_DATE_MISMATCH: raw={repr raw} actual={repr actual} expected={repr expected}")
-    match actual with
-    | .ok d =>
+    match actual, exp with
+    | .ok d, .ok expDay =>
+      unless d == dateOfDay expDay && formatUtcDate d == raw do
+        throw (IO.userError s!"TIME_PARSE_DATE_VALUE_MISMATCH: raw={repr raw} actual={repr d} expDay={expDay}")
       let b :=
         if d.year.toInt < 0 then "ok.neg"
         else if d.month.val.toNat == 2 && d.day.val.toNat == 29 then "ok.leap"
         else "ok.pos"
       st := { st with tracker := st.tracker.record "parseUtcDate" b }
-    | .error e =>
-      if e.message.isEmpty then
-        throw (IO.userError s!"TIME_PARSE_DATE_EMPTY_MSG: raw={repr raw} err={repr e}")
+    | .error e, .err =>
+      if e.kind != .invalidFormat || e.message.isEmpty then
+        throw (IO.userError s!"TIME_PARSE_DATE_ERR_INVARIANT: raw={repr raw} err={repr e}")
       if emitCov then
         logErrHit "LeanSwe.Time.parseUtcDate" "LeanSwe.Time.TimeErrorKind.invalidFormat" "real"
       st := { st with tracker := st.tracker.record "parseUtcDate" "err.invalidFormat" }
+    | _, _ =>
+      throw (IO.userError s!"TIME_PARSE_DATE_EXPECT_MISMATCH: raw={repr raw} actual={repr actual} exp={repr exp}")
   return st
 
 private def curatedCorpus : Array TimeOp := #[
@@ -412,44 +442,44 @@ private def curatedCorpus : Array TimeOp := #[
   .pureDateRoundTrip (-719528),
   .pureDateRoundTrip (-720000),
   .pureDateRoundTrip 11016,
-  .pureParseIso "1970-01-01T00:00:00Z",
-  .pureParseIso "1970-01-01t00:00:00z",
-  .pureParseIso "2024-02-29T23:59:59.5Z",
-  .pureParseIso "2024-02-29T23:59:59.123456789Z",
-  .pureParseIso "2024-06-15T12:34:56+05:30",
-  .pureParseIso "2024-06-15T12:34:56-07:00",
-  .pureParseIso "2024-06-15T12:34:56+01:02:03",
-  .pureParseIso "-0001-12-31T23:59:59.999999999Z",
-  .pureParseIso "",
-  .pureParseIso "2024-02-29",
-  .pureParseIso "2023-02-29T00:00:00Z",
-  .pureParseIso "2024-01-01 00:00:00Z",
-  .pureParseIso "2024-01-01T24:00:00Z",
-  .pureParseIso "2024-01-01T00:60:00Z",
-  .pureParseIso "2024-01-01T00:00:60Z",
-  .pureParseIso "2024-01-01T00:00:00.Z",
-  .pureParseIso "2024-01-01T00:00:00.1234567890Z",
-  .pureParseIso "2024-01-01T00:00:00",
-  .pureParseIso "2024-01-01T00:00:00+24:00",
-  .pureParseIso "2024-01-01T00:00:00+00:60",
-  .pureParseIso "2024-01-01T00:00:00+00:00:60",
-  .pureParseIso "2024-01-01T00:00:00+00:00x",
-  .pureParseIso "-0000-01-01T00:00:00Z",
-  .pureParseDate "1970-01-01",
-  .pureParseDate "2000-02-29",
-  .pureParseDate "2024-02-29",
-  .pureParseDate "-0001-01-01",
-  .pureParseDate "",
-  .pureParseDate "2024-02-30",
-  .pureParseDate "1900-02-29",
-  .pureParseDate "2024-00-10",
-  .pureParseDate "2024-13-10",
-  .pureParseDate "2024-01-00",
-  .pureParseDate "2024-01-32",
-  .pureParseDate "2024/01/01",
-  .pureParseDate "2024-01/01",
-  .pureParseDate "-0000-01-01",
-  .pureParseDate "2024-01-01x"
+  .pureParseIso "1970-01-01T00:00:00Z" (.ok 0),
+  .pureParseIso "1970-01-01t00:00:00z" (.ok 0),
+  .pureParseIso "2024-02-29T23:59:59.5Z" (.ok (19782 * 86400000000000 + 86399500000000)),
+  .pureParseIso "2024-02-29T23:59:59.123456789Z" (.ok (19782 * 86400000000000 + 86399123456789)),
+  .pureParseIso "2024-06-15T12:34:56+05:30" (.ok ((19889 * 86400 + 45296 - 19800) * 1000000000)),
+  .pureParseIso "2024-06-15T12:34:56-07:00" (.ok ((19889 * 86400 + 45296 + 25200) * 1000000000)),
+  .pureParseIso "2024-06-15T12:34:56+01:02:03" (.ok ((19889 * 86400 + 45296 - 3723) * 1000000000)),
+  .pureParseIso "-0001-12-31T23:59:59.999999999Z" (.ok ((-719529) * 86400000000000 + 86399999999999)),
+  .pureParseIso "" .err,
+  .pureParseIso "2024-02-29" .err,
+  .pureParseIso "2023-02-29T00:00:00Z" .err,
+  .pureParseIso "2024-01-01 00:00:00Z" .err,
+  .pureParseIso "2024-01-01T24:00:00Z" .err,
+  .pureParseIso "2024-01-01T00:60:00Z" .err,
+  .pureParseIso "2024-01-01T00:00:60Z" .err,
+  .pureParseIso "2024-01-01T00:00:00.Z" .err,
+  .pureParseIso "2024-01-01T00:00:00.1234567890Z" .err,
+  .pureParseIso "2024-01-01T00:00:00" .err,
+  .pureParseIso "2024-01-01T00:00:00+24:00" .err,
+  .pureParseIso "2024-01-01T00:00:00+00:60" .err,
+  .pureParseIso "2024-01-01T00:00:00+00:00:60" .err,
+  .pureParseIso "2024-01-01T00:00:00+00:00x" .err,
+  .pureParseIso "-0000-01-01T00:00:00Z" .err,
+  .pureParseDate "1970-01-01" (.ok 0),
+  .pureParseDate "2000-02-29" (.ok 11016),
+  .pureParseDate "2024-02-29" (.ok 19782),
+  .pureParseDate "-0001-01-01" (.ok (-719893)),
+  .pureParseDate "" .err,
+  .pureParseDate "2024-02-30" .err,
+  .pureParseDate "1900-02-29" .err,
+  .pureParseDate "2024-00-10" .err,
+  .pureParseDate "2024-13-10" .err,
+  .pureParseDate "2024-01-00" .err,
+  .pureParseDate "2024-01-32" .err,
+  .pureParseDate "2024/01/01" .err,
+  .pureParseDate "2024-01/01" .err,
+  .pureParseDate "-0000-01-01" .err,
+  .pureParseDate "2024-01-01x" .err
 ]
 
 private def genRandomTimeString (r : Rng) (maxLen : Nat) : String × Rng := Id.run do
@@ -463,6 +493,15 @@ private def genRandomTimeString (r : Rng) (maxLen : Nat) : String × Rng := Id.r
     cur := nxt
     cs := ch :: cs
   return (String.ofList cs.reverse, cur)
+
+private def genInvalidTimeString (r : Rng) (minValidLen maxLen : Nat) : String × Rng :=
+  let (s, r1) := genRandomTimeString r maxLen
+  let cs := s.toList
+  if cs.length < minValidLen || cs.any (fun c => c == 'x' || c == '/' || c == ' ') then
+    (s, r1)
+  else
+    let (pos, r2) := r1.nextRange 0 cs.length
+    (String.ofList (cs.take pos ++ 'x' :: cs.drop pos), r2)
 
 private def genRandomOp (r : Rng) (allowPosSleep : Bool) : TimeOp × Rng :=
   let (tag, r1) := r.nextNat 12
@@ -530,18 +569,18 @@ private def genRandomOp (r : Rng) (allowPosSleep : Bool) : TimeOp × Rng :=
     let (valid, r2) := r1.nextBool
     if valid then
       let (ns, r3) := r2.nextIntRange (-62167219200000000000) 253402300799999999999
-      (.pureParseIso (Model.formatUtcIso8601 (tsOfNs ns)), r3)
+      (.pureParseIso (expectedIsoAndCompact (tsOfNs ns)).2.1 (.ok ns), r3)
     else
-      let (s, r3) := genRandomTimeString r2 36
-      (.pureParseIso s, r3)
+      let (s, r3) := genInvalidTimeString r2 20 36
+      (.pureParseIso s .err, r3)
   | _ =>
     let (valid, r2) := r1.nextBool
     if valid then
       let (day, r3) := r2.nextIntRange (-719528) 2932896
-      (.pureParseDate (Model.formatUtcDate (dateOfDay day)), r3)
+      (.pureParseDate (expectedDateStr (dateOfDay day)) (.ok day), r3)
     else
-      let (s, r3) := genRandomTimeString r2 16
-      (.pureParseDate s, r3)
+      let (s, r3) := genInvalidTimeString r2 10 16
+      (.pureParseDate s .err, r3)
 
 private def runTrace (ops : Array TimeOp) (st0 : TimeRunState) (emitCov : Bool := true) :
     IO TimeRunState := do
@@ -615,7 +654,7 @@ private def selfTestShrinkImpl (seedVal : UInt64) : IO Unit := do
     let (op, r') := genRandomOp rng false
     rng := r'
     trace1 := trace1.push op
-  let fault1 : TimeOp := .pureParseIso "INJECTED-TIME-SINGLE-FAULT-0001"
+  let fault1 : TimeOp := .pureParseIso "INJECTED-TIME-SINGLE-FAULT-0001" .err
   let (idx1, r2) := rng.nextNat trace1.size
   rng := r2
   trace1 := trace1.set! idx1 fault1
@@ -634,8 +673,8 @@ private def selfTestShrinkImpl (seedVal : UInt64) : IO Unit := do
     let (op, r') := genRandomOp rng false
     rng := r'
     trace2 := trace2.push op
-  let faultA : TimeOp := .pureParseDate "INJECTED-TIME-PAIR-A"
-  let faultB : TimeOp := .pureParseDate "INJECTED-TIME-PAIR-B"
+  let faultA : TimeOp := .pureParseDate "INJECTED-TIME-PAIR-A" .err
+  let faultB : TimeOp := .pureParseDate "INJECTED-TIME-PAIR-B" .err
   let (idxA, r3) := rng.nextRange 0 11
   let (idxB, _) := r3.nextRange 12 23
   trace2 := trace2.set! idxA faultA
