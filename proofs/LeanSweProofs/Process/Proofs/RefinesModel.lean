@@ -8,7 +8,6 @@ import LeanSwe.Process.Interface
 import LeanSweProofs.Process.Proofs.RefinesModelApi
 import LeanSweProofs.Process.Proofs.RefinesModelWitness
 import LeanSweProofs.Process.Proofs.RefinesModelHostWitness
-import LeanSweProofs.Process.Proofs.RefinesModelHost
 import LeanSweProofs.Process.Proofs.FullObeys
 import LeanSweProofs.Process.Proofs.FullObeysWitness
 
