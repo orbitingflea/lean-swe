@@ -1,3 +1,4 @@
+import UnitTests.Time
 import UnitTests.Uuid
 
 /-!
