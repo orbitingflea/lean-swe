@@ -7,7 +7,7 @@ open Lake DSL
 
 package «lean-swe-harness» where
   packagesDir := "../.lake/packages"
-  moreLinkArgs := #["-Wl,-z,now"]
+  moreLinkArgs := #["-Wl,-z,now", "-lpthread"]
   leanOptions := #[
     ⟨`autoImplicit, false⟩,
     ⟨`relaxedAutoImplicit, false⟩,
@@ -21,6 +21,16 @@ require «lean-swe» from ".."
 @[default_target]
 lean_lib Fuzz where
   globs := #[.submodules `Fuzz]
+
+extern_lib «leanswe_linux_timerand_fuzz» pkg := do
+  let oFile := pkg.buildDir / "c" / "timerand_fuzz_sig.o"
+  let srcJob ← inputTextFile (pkg.dir / "Fuzz" / "LinuxSyscall" / "c" / "timerand_fuzz_sig.c")
+  let lean ← getLeanInstall
+  let oJob ← buildO oFile srcJob
+    #["-I", lean.includeDir.toString]
+    #["-O2", "-DNDEBUG", "-DLEAN_EXPORTING", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror", "-pthread"]
+  let name := nameToStaticLib "leanswe_linux_timerand_fuzz"
+  buildStaticLib (pkg.staticLibDir / name) #[oJob]
 
 @[default_target]
 lean_exe «leanswe-fuzz» where

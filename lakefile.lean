@@ -17,3 +17,13 @@ package «lean-swe» where
 @[default_target]
 lean_lib LeanSwe where
   globs := #[.one `LeanSwe, .submodules `LeanSwe]
+
+extern_lib «leanswe_linux_timerand» pkg := do
+  let oFile := pkg.buildDir / "c" / "timerand_shim.o"
+  let srcJob ← inputTextFile (pkg.dir / "LeanSwe" / "LinuxSyscall" / "c" / "timerand_shim.c")
+  let lean ← getLeanInstall
+  let oJob ← buildO oFile srcJob
+    #["-I", lean.includeDir.toString]
+    #["-O2", "-DNDEBUG", "-DLEAN_EXPORTING", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror"]
+  let name := nameToStaticLib "leanswe_linux_timerand"
+  buildStaticLib (pkg.staticLibDir / name) #[oJob]

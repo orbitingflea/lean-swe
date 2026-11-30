@@ -1,4 +1,5 @@
 import Fuzz.Common.Suite
+import Fuzz.LinuxSyscall.TimeRand.Suite
 
 namespace Fuzz.Main
 
@@ -13,7 +14,9 @@ private structure CliOptions where
   coverageLog? : Option String := none
   nonce? : Option String := none
 
-private def registeredSuites : List FuzzSuite := []
+private def registeredSuites : List FuzzSuite := [
+  Fuzz.LinuxSyscall.TimeRand.suite
+]
 
 private def isMissingVal (v : String) : Bool :=
   v.trimAscii.toString.isEmpty || v.startsWith "-"
