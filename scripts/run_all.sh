@@ -13,7 +13,7 @@ trap 'rm -rf "$tmp"' EXIT
 LEAN_PATH="" lean -R "$dir" -DwarningAsError=true \
   -o "$tmp/AuditCommon.olean" "$dir/AuditCommon.lean"
 
-for script in CheckImportsComplete.lean CheckHonesty.lean; do
+for script in CheckImportsComplete.lean CheckHonesty.lean CheckManifest.lean CheckExtern.lean; do
   LEAN_PATH="$tmp" lean -DwarningAsError=true --run "$dir/$script"
 done
 
