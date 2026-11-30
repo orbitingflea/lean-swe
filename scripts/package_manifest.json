@@ -8,6 +8,10 @@
     "LeanSwe.Glob": {
       "deps": [],
       "external_boundary": false
+    },
+    "LeanSwe.LinuxSyscall.Common": {
+      "deps": [],
+      "external_boundary": false
     }
   }
 }
