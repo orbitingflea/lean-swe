@@ -23,6 +23,13 @@
     "LeanSwe.NumParse": {
       "deps": [],
       "external_boundary": false
+    },
+    "LeanSwe.Uuid": {
+      "deps": [
+        "LeanSwe.LinuxSyscall.TimeRand"
+      ],
+      "external_boundary": true,
+      "fuzz_suite": "uuid"
     }
   }
 }

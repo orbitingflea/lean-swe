@@ -1,5 +1,6 @@
 import Fuzz.Common.Suite
 import Fuzz.LinuxSyscall.TimeRand.Suite
+import Fuzz.Uuid.Suite
 
 namespace Fuzz.Main
 
@@ -15,7 +16,8 @@ private structure CliOptions where
   nonce? : Option String := none
 
 private def registeredSuites : List FuzzSuite := [
-  Fuzz.LinuxSyscall.TimeRand.suite
+  Fuzz.LinuxSyscall.TimeRand.suite,
+  Fuzz.Uuid.suite
 ]
 
 private def isMissingVal (v : String) : Bool :=
