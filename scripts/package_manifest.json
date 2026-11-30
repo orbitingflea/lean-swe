@@ -24,6 +24,13 @@
       "deps": [],
       "external_boundary": false
     },
+    "LeanSwe.PostFork": {
+      "deps": [
+        "LeanSwe.LinuxSyscall.Common"
+      ],
+      "external_boundary": true,
+      "fuzz_suite": "postfork"
+    },
     "LeanSwe.Toml": {
       "deps": [
         "LeanSwe.NumParse"

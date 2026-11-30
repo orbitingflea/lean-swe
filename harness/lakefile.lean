@@ -32,6 +32,19 @@ extern_lib «leanswe_linux_timerand_fuzz» pkg := do
   let name := nameToStaticLib "leanswe_linux_timerand_fuzz"
   buildStaticLib (pkg.staticLibDir / name) #[oJob]
 
+extern_lib «leanswe_postfork_fuzz» pkg := do
+  let oFile := pkg.buildDir / "c" / "postfork_fuzz_env.o"
+  let srcJob ← inputTextFile (pkg.dir / "Fuzz" / "PostFork" / "c" / "postfork_fuzz_env.c")
+  let hdrTrace : JobM BuildTrace :=
+    computeTrace (TextFilePath.mk (pkg.dir / ".." / "LeanSwe" / "LinuxSyscall" / "c" / "fd_box.h"))
+  let lean ← getLeanInstall
+  let oJob ← buildO oFile srcJob
+    #["-I", lean.includeDir.toString]
+    #["-O2", "-DNDEBUG", "-DLEAN_EXPORTING", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror", "-pthread"]
+    (extraDepTrace := hdrTrace)
+  let name := nameToStaticLib "leanswe_postfork_fuzz"
+  buildStaticLib (pkg.staticLibDir / name) #[oJob]
+
 @[default_target]
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
