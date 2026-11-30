@@ -7,7 +7,7 @@ open Lake DSL
 
 package «lean-swe-proofs» where
   packagesDir := "../.lake/packages"
-  moreLinkArgs := #["-Wl,-z,now", "-lcrypto", "-Wl,--exclude-libs,libcrypto.a", "-lpthread"]
+  moreLinkArgs := #["-Wl,-z,now"]
   leanOptions := #[
     ⟨`autoImplicit, false⟩,
     ⟨`relaxedAutoImplicit, false⟩,
