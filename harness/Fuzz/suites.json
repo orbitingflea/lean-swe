@@ -1,5 +1,6 @@
 {
   "suites": {
-    "timerand": {}
+    "timerand": {},
+    "uuid": {}
   }
 }
