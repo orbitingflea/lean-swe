@@ -31,6 +31,10 @@
       "external_boundary": true,
       "fuzz_suite": "postfork"
     },
+    "LeanSwe.Tar": {
+      "deps": [],
+      "external_boundary": false
+    },
     "LeanSwe.Toml": {
       "deps": [
         "LeanSwe.NumParse"
