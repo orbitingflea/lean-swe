@@ -12,6 +12,10 @@
     "LeanSwe.LinuxSyscall.Common": {
       "deps": [],
       "external_boundary": false
+    },
+    "LeanSwe.NumParse": {
+      "deps": [],
+      "external_boundary": false
     }
   }
 }
