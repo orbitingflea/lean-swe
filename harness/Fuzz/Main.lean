@@ -1,4 +1,5 @@
 import Fuzz.Common.Suite
+import Fuzz.EnvVars.Suite
 import Fuzz.LinuxSyscall.TimeRand.Suite
 import Fuzz.PostFork.Suite
 import Fuzz.Uuid.Suite
@@ -17,6 +18,7 @@ private structure CliOptions where
   nonce? : Option String := none
 
 private def registeredSuites : List FuzzSuite := [
+  Fuzz.EnvVars.suite,
   Fuzz.PostFork.suite,
   Fuzz.LinuxSyscall.TimeRand.suite,
   Fuzz.Uuid.suite
