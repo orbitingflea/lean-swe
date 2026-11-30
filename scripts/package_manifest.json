@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "packages": {
+    "LeanSwe.Base64": {
+      "deps": [],
+      "external_boundary": false
+    },
+    "LeanSwe.Glob": {
+      "deps": [],
+      "external_boundary": false
+    }
+  }
+}

@@ -25,9 +25,6 @@ private def allowedAxioms : Std.HashSet Name :=
     |>.insert ``Classical.choice
     |>.insert ``Quot.sound
 
-private def isProjectMod (m : Name) : Bool :=
-  m.getRoot == `LeanSwe || m.getRoot == `LeanSweProofs
-
 private def isSameModInduct (env : Environment) (modIdx : Nat) (p : Name) : Bool :=
   p != .anonymous && env.getModuleIdxFor? p == some modIdx &&
     match env.find? p with
@@ -94,7 +91,7 @@ private def checkEnv (env : Environment) : Nat × Nat × Array String := Id.run 
   let mut constCount : Nat := 0
   for h : i in [0 : env.header.moduleNames.size] do
     let m := env.header.moduleNames[i]
-    if !isProjectMod m then continue
+    if !AuditCommon.isProjectMod m then continue
     modCount := modCount + 1
     if !(Lean.Compiler.CSimp.ext.ext.getModuleEntries env i).isEmpty then
       errors := errors.push s!"FORBIDDEN_CSIMP: module {m}"
