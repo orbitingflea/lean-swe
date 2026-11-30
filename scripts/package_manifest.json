@@ -24,6 +24,12 @@
       "deps": [],
       "external_boundary": false
     },
+    "LeanSwe.Toml": {
+      "deps": [
+        "LeanSwe.NumParse"
+      ],
+      "external_boundary": false
+    },
     "LeanSwe.Uuid": {
       "deps": [
         "LeanSwe.LinuxSyscall.TimeRand"
