@@ -1,4 +1,5 @@
 import LeanSwe.Base64.Interface
+import LeanSwe.EnvVars.Interface
 import LeanSwe.Glob.Interface
 import LeanSwe.Json.Interface
 import LeanSwe.LinuxSyscall.Common.Types
