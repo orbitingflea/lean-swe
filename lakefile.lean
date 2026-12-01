@@ -27,3 +27,16 @@ extern_lib «leanswe_linux_timerand» pkg := do
     #["-O2", "-DNDEBUG", "-DLEAN_EXPORTING", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror"]
   let name := nameToStaticLib "leanswe_linux_timerand"
   buildStaticLib (pkg.staticLibDir / name) #[oJob]
+
+extern_lib «leanswe_postfork» pkg := do
+  let oFile := pkg.buildDir / "c" / "postfork_shim.o"
+  let srcJob ← inputTextFile (pkg.dir / "LeanSwe" / "PostFork" / "c" / "postfork_shim.c")
+  let hdrTrace : JobM BuildTrace :=
+    computeTrace (TextFilePath.mk (pkg.dir / "LeanSwe" / "LinuxSyscall" / "c" / "fd_box.h"))
+  let lean ← getLeanInstall
+  let oJob ← buildO oFile srcJob
+    #["-I", lean.includeDir.toString]
+    #["-O2", "-DNDEBUG", "-DLEAN_EXPORTING", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror", "-pthread"]
+    (extraDepTrace := hdrTrace)
+  let name := nameToStaticLib "leanswe_postfork"
+  buildStaticLib (pkg.staticLibDir / name) #[oJob]
