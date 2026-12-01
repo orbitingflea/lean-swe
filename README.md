@@ -8,7 +8,7 @@ Three Lake packages enforce downward dependencies (`harness` -> `proofs` -> root
 
 - **Root (`.`):** Runtime modules under `LeanSwe/` (`LeanSwe.lean`).
 - **`proofs/`:** Specifications, models, and proofs under `proofs/LeanSweProofs/` (`proofs/LeanSweProofs.lean`).
-- **`harness/`:** Differential fuzzing under `harness/Fuzz/` (`Common/` helpers and `leanswe-fuzz`).
+- **`harness/`:** Differential fuzzing package under `harness/Fuzz/` (suite registry in `harness/Fuzz/suites.json`).
 - **`scripts/`:** Audit checks run by `scripts/run_all.sh` (import completeness, Lean honesty, package manifest, extern boundary, layer isolation, and Layer 1 proof ban).
 
 See [REVIEW.md](REVIEW.md) for architecture and review guidelines.
@@ -18,9 +18,7 @@ See [REVIEW.md](REVIEW.md) for architecture and review guidelines.
 ```bash
 lake build --wfail
 lake -d proofs build --wfail
-lake -d harness build --wfail
 bash scripts/run_all.sh
-harness/.lake/build/bin/leanswe-fuzz --smoke
 ```
 
 ## License
