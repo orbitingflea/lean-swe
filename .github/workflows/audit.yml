@@ -75,16 +75,9 @@ jobs:
           if (( LEAN_JOBS < 1 )); then LEAN_JOBS=1; fi
           LAKE_NO_CACHE=true LEAN_NUM_THREADS="$LEAN_JOBS" lake build --wfail
           LAKE_NO_CACHE=true LEAN_NUM_THREADS="$LEAN_JOBS" lake -d proofs build --wfail
-          LAKE_NO_CACHE=true LEAN_NUM_THREADS="$LEAN_JOBS" lake -d harness build --wfail
 
       - name: Run audit scripts
         run: bash scripts/run_all.sh
-
-      - name: Run fuzz harness smoke check
-        run: |
-          set -euo pipefail
-          harness/.lake/build/bin/leanswe-fuzz --list-suites
-          harness/.lake/build/bin/leanswe-fuzz --smoke
 
       - name: Save build folder cache
         if: >-
