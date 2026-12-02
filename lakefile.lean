@@ -18,6 +18,18 @@ package «lean-swe» where
 lean_lib LeanSwe where
   globs := #[.one `LeanSwe, .submodules `LeanSwe]
 
+target clock.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "clock.o"
+  let srcJob ← inputTextFile <| pkg.dir / "LeanSwe" / "Io" / "Clock" / "clock.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  let flags := #["-O2", "-fPIC", "-std=c11", "-Wall", "-Wextra", "-Werror"]
+  buildO oFile srcJob weakArgs flags "cc" getLeanTrace
+
+extern_lib libleanswe_clock pkg := do
+  let clockO ← clock.o.fetch
+  let name := nameToStaticLib "leanswe_clock"
+  buildStaticLib (pkg.staticLibDir / name) #[clockO]
+
 target random.o pkg : System.FilePath := do
   let oFile := pkg.buildDir / "c" / "random.o"
   let srcJob ← inputTextFile <| pkg.dir / "LeanSwe" / "Io" / "Random" / "random.c"

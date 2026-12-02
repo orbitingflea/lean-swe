@@ -1,9 +1,10 @@
+import Fuzz.Clock.Suite
 import Fuzz.Common.Suite
 import Fuzz.Random.Suite
 
 open Fuzz.Common
 
-private def suites : List FuzzSuite := [Fuzz.Random.suite]
+private def suites : List FuzzSuite := [Fuzz.Clock.suite, Fuzz.Random.suite]
 private def usage : String :=
   "Usage: leanswe-fuzz [--list-suites | --all | --suite <name>...] [--steps <n>] [--seed <u64>]"
 
