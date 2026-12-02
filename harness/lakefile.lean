@@ -17,3 +17,11 @@ package «lean-swe-harness» where
 
 require «lean-swe-proofs» from "../proofs"
 require «lean-swe» from ".."
+
+@[default_target]
+lean_lib Fuzz where
+  globs := #[.submodules `Fuzz]
+
+@[default_target]
+lean_exe «leanswe-fuzz» where
+  root := `Fuzz.Main

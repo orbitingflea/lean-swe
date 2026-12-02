@@ -75,9 +75,26 @@ jobs:
           if (( LEAN_JOBS < 1 )); then LEAN_JOBS=1; fi
           LAKE_NO_CACHE=true LEAN_NUM_THREADS="$LEAN_JOBS" lake build --wfail
           LAKE_NO_CACHE=true LEAN_NUM_THREADS="$LEAN_JOBS" lake -d proofs build --wfail
+          LAKE_NO_CACHE=true LEAN_NUM_THREADS="$LEAN_JOBS" lake -d harness build --wfail
 
       - name: Run audit scripts
         run: bash scripts/run_all.sh
+
+      - name: Run fuzz harness check
+        run: |
+          set -euo pipefail
+          harness/.lake/build/bin/leanswe-fuzz --list-suites | python3 -c '
+          import json, sys
+          raw = sys.stdin.read().splitlines()
+          if len(raw) != len(set(raw)):
+              raise SystemExit(f"DUPLICATE_LISTED_SUITES: {raw}")
+          with open("harness/Fuzz/suites.json", encoding="utf-8") as f:
+              expected = sorted(json.load(f)["suites"].keys())
+          if sorted(raw) != expected:
+              raise SystemExit(f"SUITE_PARITY_MISMATCH: binary={sorted(raw)} json={expected}")
+          print(f"FUZZ_SUITES_PARITY: ok count={len(raw)}")
+          '
+          harness/.lake/build/bin/leanswe-fuzz --all --steps 500
 
       - name: Save build folder cache
         if: >-
