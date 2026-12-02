@@ -1,4 +1,10 @@
 {
   "version": 1,
-  "packages": {}
+  "packages": {
+    "LeanSwe.Io.Random": {
+      "deps": [],
+      "external_boundary": true,
+      "fuzz_suite": "random"
+    }
+  }
 }
