@@ -1,8 +1,9 @@
 import Fuzz.Common.Suite
+import Fuzz.Random.Suite
 
 open Fuzz.Common
 
-private def suites : List FuzzSuite := []
+private def suites : List FuzzSuite := [Fuzz.Random.suite]
 private def usage : String :=
   "Usage: leanswe-fuzz [--list-suites | --all | --suite <name>...] [--steps <n>] [--seed <u64>]"
 

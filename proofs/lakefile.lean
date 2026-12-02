@@ -19,4 +19,4 @@ require «lean-swe» from ".."
 
 @[default_target]
 lean_lib LeanSweProofs where
-  globs := #[.one `LeanSweProofs]
+  globs := #[.one `LeanSweProofs, .submodules `LeanSweProofs]
