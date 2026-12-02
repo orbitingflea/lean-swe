@@ -26,45 +26,42 @@ private def pickLength (rng : Rng) : Nat × Rng :=
   else
     rng.nextRange 65 4096
 
-private def checkCall (label : String) (seed : UInt64) (s : State) (n : Nat) :
-    IO (State × ByteArray) := do
-  let bytes ← try randomBytes n catch e =>
-    throw (IO.userError s!"{label} seed={seed} n={n}: unexpected error: {e}")
-  match step s n (.ok bytes) with
-  | some next => return (next, bytes)
+private def checkCall (label : String) (seed : UInt64) (s : State) (fault : Bool) (n : Nat) :
+    IO (State × Option ByteArray) := do
+  let (out, errMsg) ← try
+    pure (Outcome.ok (← randomBytes n), "")
+  catch e =>
+    pure (Outcome.err, e.toString)
+  match step s fault n out with
+  | some next =>
+    match out with
+    | .ok bytes => return (next, some bytes)
+    | .err => return (next, none)
   | none =>
-    if bytes.size != n then
-      throw (IO.userError s!"{label} seed={seed} n={n}: got length {bytes.size}")
-    let msg := s!"{label} seed={seed} n={n}: duplicate output at length >= {uniqueThreshold}"
-    throw (IO.userError msg)
+    let detail := match out with
+      | .err => s!"unexpected error: {errMsg}"
+      | .ok bytes =>
+        if fault then s!"expected error, got {bytes.size} bytes"
+        else if bytes.size != n then s!"got length {bytes.size}"
+        else s!"duplicate output at length >= {uniqueThreshold}"
+    throw (IO.userError s!"{label} seed={seed} n={n}: {detail}")
 
 private def runSuite (seed : UInt64) (steps : Nat) : IO Unit := do
   let mut state := State.empty
   for h : i in [0 : edgeLengths.size] do
     let n := edgeLengths[i]
-    let (next, bytes) ← checkCall s!"edge[{i}]" seed state n
-    if n == 32 && !bytes.data.any (· != 0) then
+    let (next, bytes?) ← checkCall s!"edge[{i}]" seed state false n
+    if n == 32 && !(bytes?.getD ByteArray.empty).data.any (· != 0) then
       throw (IO.userError s!"edge[{i}] seed={seed}: 32-byte sample was all zeros")
     state := next
   for huge in overflowLengths do
-    let out ← try
-      let b ← randomBytes huge
-      pure (Outcome.ok b)
-    catch _ =>
-      pure Outcome.err
-    match out with
-    | .ok b =>
-      let msg := s!"overflow seed={seed} n={huge}: expected error, got {b.size} bytes"
-      throw (IO.userError msg)
-    | .err =>
-      match step state huge .err with
-      | some next => state := next
-      | none => throw (IO.userError s!"overflow seed={seed} n={huge}: model rejected error")
+    let (next, _) ← checkCall "overflow" seed state true huge
+    state := next
   let mut rng := Rng.seed seed
   for i in [0 : steps] do
     let (n, nextRng) := pickLength rng
     rng := nextRng
-    let (next, _) ← checkCall s!"step[{i}]" seed state n
+    let (next, _) ← checkCall s!"step[{i}]" seed state false n
     state := next
 
 /-- Registered fuzz suite for `LeanSwe.Io.Random`. -/
