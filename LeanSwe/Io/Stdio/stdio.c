@@ -49,16 +49,17 @@ LEAN_EXPORT lean_obj_res leanswe_stdio_write_fd(uint8_t is_stderr, b_lean_obj_ar
     sigset_t pend;
     was_pending = sigpending(&pend) != 0 || sigismember(&pend, SIGPIPE) == 1;
   }
-  int err = 0;
+  int err = 0, short_write = 0;
   size_t off = 0;
   while (off < len) {
     size_t chunk = len - off > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : len - off;
     ssize_t put = write(fd, buf + off, chunk);
     if (put < 0) { if (errno == EINTR) continue; err = errno; break; }
     if (put == 0 || (size_t)put > chunk) { err = EIO; break; }
+    if ((size_t)put < chunk) short_write = 1;
     off += (size_t)put;
   }
-  if (err == EPIPE && !was_pending) {
+  if ((err == EPIPE || short_write) && !was_pending) {
     struct timespec z = { 0, 0 };
     while (sigtimedwait(&ps, NULL, &z) < 0 && errno == EINTR) {}
   }
