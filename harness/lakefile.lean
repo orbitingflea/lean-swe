@@ -22,6 +22,24 @@ require «lean-swe» from ".."
 lean_lib Fuzz where
   globs := #[.submodules `Fuzz]
 
+target exec_env.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "exec_env.o"
+  let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "EnvVars" / "exec_env.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
+  buildO oFile srcJob weakArgs traceArgs
+
+@[default_target]
+extern_lib libleanswe_fuzz_exec_env pkg := do
+  let oJob ← exec_env.o.fetch
+  let name := nameToStaticLib "leanswe_fuzz_exec_env"
+  buildStaticLib (pkg.staticLibDir / name) #[oJob]
+
+@[default_target]
+lean_exe «leanswe-envvars-probe» where
+  root := `Fuzz.EnvVars.Probe
+
 @[default_target]
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
+  needs := #[«leanswe-envvars-probe»]
