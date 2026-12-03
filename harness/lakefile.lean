@@ -36,9 +36,10 @@ extern_lib libleanswe_fuzz_exec_env pkg := do
   buildStaticLib (pkg.staticLibDir / name) #[oJob]
 
 @[default_target]
-lean_exe «leanswe-fuzz» where
-  root := `Fuzz.Main
-
-@[default_target]
 lean_exe «leanswe-envvars-probe» where
   root := `Fuzz.EnvVars.Probe
+
+@[default_target]
+lean_exe «leanswe-fuzz» where
+  root := `Fuzz.Main
+  needs := #[«leanswe-envvars-probe»]
