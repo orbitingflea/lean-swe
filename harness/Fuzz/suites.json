@@ -2,6 +2,7 @@
   "suites": {
     "clock": {},
     "envvars": {},
-    "random": {}
+    "random": {},
+    "stdio": {}
   }
 }

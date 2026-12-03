@@ -55,3 +55,16 @@ extern_lib libleanswe_envvars pkg := do
   let oJob ← envvars.o.fetch
   let name := nameToStaticLib "leanswe_envvars"
   buildStaticLib (pkg.staticLibDir / name) #[oJob]
+
+target stdio.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "stdio.o"
+  let srcJob ← inputTextFile <| pkg.dir / "LeanSwe" / "Io" / "Stdio" / "stdio.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
+  buildO oFile srcJob weakArgs traceArgs
+
+@[default_target]
+extern_lib libleanswe_stdio pkg := do
+  let oJob ← stdio.o.fetch
+  let name := nameToStaticLib "leanswe_stdio"
+  buildStaticLib (pkg.staticLibDir / name) #[oJob]

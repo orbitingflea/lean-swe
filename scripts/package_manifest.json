@@ -15,6 +15,11 @@
       "deps": [],
       "external_boundary": true,
       "fuzz_suite": "random"
+    },
+    "LeanSwe.Io.Stdio": {
+      "deps": [],
+      "external_boundary": true,
+      "fuzz_suite": "stdio"
     }
   }
 }
