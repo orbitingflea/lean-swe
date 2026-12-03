@@ -24,6 +24,12 @@ def requireFile (p : System.FilePath) : IO Unit := do
 def isProjectMod (m : Name) : Bool :=
   m.getRoot == `LeanSwe || m.getRoot == `LeanSweProofs
 
+/-- Return whether `m` is in the package-independent `LeanSweProofs.World` namespace. -/
+def isSharedWorldMod (m : Name) : Bool :=
+  match m.components with
+  | `LeanSweProofs :: `World :: _ => true
+  | _ => false
+
 private def isAsciiAlpha (c : Char) : Bool :=
   ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
 
@@ -97,7 +103,7 @@ def loadManifest (path : System.FilePath := "scripts/package_manifest.json") :
 
 /-- Return the longest-prefix manifest package for a non-umbrella project module. -/
 def pkgOf (manifestPkgs : Array Name) (m : Name) : Option Name :=
-  if !isProjectMod m || m == `LeanSwe || m == `LeanSweProofs then none
+  if !isProjectMod m || m == `LeanSwe || m == `LeanSweProofs || isSharedWorldMod m then none
   else
     let norm :=
       if m.getRoot == `LeanSweProofs then m.replacePrefix `LeanSweProofs `LeanSwe else m

@@ -3,8 +3,9 @@ import AuditCommon
 /-!
 Verify module-layer isolation and cross-package import boundaries across compiled `LeanSwe`
 and `LeanSweProofs` modules. Enforces one-way Layer 1 / Layer 2 separation, no non-root
-umbrella imports, no cross-package `import all`, declared package membership, within-package
-import DAG, manifest-declared cross-package imports, and no cross-package `Model` leaks.
+umbrella imports, no cross-package `import all`, declared package membership (allowing the
+package-independent `LeanSweProofs.World` namespace for Layer 2 only), within-package import DAG,
+manifest-declared cross-package imports, and no cross-package `Model` leaks.
 -/
 
 open Lean
@@ -106,7 +107,15 @@ private def checkDirectImport (pkgs : Array Name)
               (roleOf pkgs m == .proofs && directOk && isTopLevelProofOrProp t pkgT)
           if !t.components.contains `Internal && targetOk then none
           else some s!"FORBIDDEN_CROSS_IMPORT: {m} -> {t}"
-      | _, _ => none
+      | none, _ =>
+        if AuditCommon.isSharedWorldMod m && AuditCommon.isProjectMod t &&
+            !AuditCommon.isSharedWorldMod t then
+          some s!"FORBIDDEN_WORLD_IMPORT: {m} -> {t}"
+        else none
+      | some _, none =>
+        if AuditCommon.isSharedWorldMod t && t.components.contains `Internal then
+          some s!"FORBIDDEN_CROSS_IMPORT: {m} -> {t}"
+        else none
 
 private def checkTransImport (pkgs : Array Name) (isDirect : Bool) (m t : Name) : Option String :=
   if m == t then none
@@ -139,7 +148,8 @@ private def checkEnv (env : Environment) (manifest : Std.HashMap Name AuditCommo
     if !AuditCommon.isProjectMod m then continue
     let some md := env.header.moduleData[i]? | continue
     modCount := modCount + 1
-    if !isRootUmbrella m && (AuditCommon.pkgOf pkgs m).isNone then
+    if !isRootUmbrella m && !AuditCommon.isSharedWorldMod m &&
+        (AuditCommon.pkgOf pkgs m).isNone then
       errors := errors.push s!"UNDECLARED_MODULE_PKG: {m}"
     let mut directSet : Std.HashSet Nat := {}
     let mut work : Array Nat := #[]
