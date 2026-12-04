@@ -82,8 +82,24 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run(
     int want[3] = {fds[0], fds[3], fds[5]}, tmp[3];
     for (int i = 0; i < 3; i++)
       if ((tmp[i] = fcntl(want[i], F_DUPFD_CLOEXEC, 3)) < 0) _exit(126);
-    for (int i = 0; i < 3; i++)
-      if (flags & (1u << i)) close(i); else if (dup2(tmp[i], i) != i) _exit(126);
+    for (int i = 0; i < 3; i++) {
+      if (flags & (1u << i)) {
+        close(i);
+      } else if (flags & (32u << i)) {
+        int mode = i == 0 ? O_WRONLY : O_RDONLY;
+        int fd;
+        do {
+          fd = open("/dev/null", mode);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) _exit(126);
+        if (fd != i) {
+          if (dup2(fd, i) != i) _exit(126);
+          close(fd);
+        }
+      } else if (dup2(tmp[i], i) != i) {
+        _exit(126);
+      }
+    }
     char *argv[4] = {(char *)exe, (char *)seed_s, (char *)idx_s, NULL};
     execv(exe, argv);
     _exit(127);
@@ -91,7 +107,7 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run(
   close(fds[0]); close(fds[3]); close(fds[5]);
   int pfd[3] = {fds[1], fds[2], fds[4]};
   size_t in_len = lean_sarray_size(in_obj), in_off = 0, cuts[2] = {cut_out, cut_err};
-  if ((flags & 1u) || in_len == 0) close_fd(&pfd[0]);
+  if ((flags & (1u | 32u)) || in_len == 0) close_fd(&pfd[0]);
   else if (fcntl(pfd[0], F_SETFL, O_NONBLOCK) != 0) { err = errno; close_fd(&pfd[0]); }
   sigset_t ps, old; sigemptyset(&ps); sigaddset(&ps, SIGPIPE);
   int masked = 0, wb = 0, wp = 0, hit_epipe = 0;

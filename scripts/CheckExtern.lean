@@ -5,7 +5,8 @@ Verify `@[extern]` boundary placement and signatures across compiled `LeanSwe` a
 `LeanSweProofs` modules. Every `@[extern]` declaration must be a module-private `opaque`
 (without `_unsafe_rec`) in `<Pkg>.Interface` for a manifest package with
 `external_boundary == true`, use only `all`/`c` standard ASCII symbols prefixed with
-`leanswe_` (length > 8), and return `IO` or `BaseIO` (final parameter `Void IO.RealWorld`).
+`leanswe_` (length > 8), and return `IO` or `BaseIO`
+(final parameter `ST.Internal.Void IO.RealWorld`).
 -/
 
 open Lean Meta
@@ -31,7 +32,7 @@ private def isIoOrBaseIoRet (ty : Expr) : MetaM Bool :=
       if h : xs.size > 0 then
         let lastTy ← inferType xs[xs.size - 1]
         let lt := (← withTransparency .reducible (whnf lastTy)).consumeMData
-        if lt.isAppOfArity ``Void 1 then isConstWhnf (lt.getArg! 0) ``IO.RealWorld
+        if lt.isAppOfArity ``ST.Internal.Void 1 then isConstWhnf (lt.getArg! 0) ``IO.RealWorld
         else pure false
       else pure false
     if !lastWorld then return false

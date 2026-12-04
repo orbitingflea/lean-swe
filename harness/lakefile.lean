@@ -27,7 +27,7 @@ target exec_env.o pkg : System.FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "EnvVars" / "exec_env.c"
   let weakArgs := #["-I", (← getLeanIncludeDir).toString]
   let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
-  buildO oFile srcJob weakArgs traceArgs
+  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
 
 @[default_target]
 extern_lib libleanswe_fuzz_exec_env pkg := do
@@ -44,7 +44,7 @@ target stdio_fuzz.o pkg : System.FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Stdio" / "stdio_fuzz.c"
   let weakArgs := #["-I", (← getLeanIncludeDir).toString]
   let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
-  buildO oFile srcJob weakArgs traceArgs
+  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
 
 @[default_target]
 extern_lib libleanswe_stdio_fuzz pkg := do

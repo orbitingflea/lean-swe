@@ -25,6 +25,7 @@ target clock.o pkg : System.FilePath := do
   let flags := #["-O2", "-fPIC", "-std=c11", "-Wall", "-Wextra", "-Werror"]
   buildO oFile srcJob weakArgs flags "cc" getLeanTrace
 
+@[default_target]
 extern_lib libleanswe_clock pkg := do
   let clockO ← clock.o.fetch
   let name := nameToStaticLib "leanswe_clock"
@@ -35,7 +36,7 @@ target random.o pkg : System.FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "LeanSwe" / "Io" / "Random" / "random.c"
   let weakArgs := #["-I", (← getLeanIncludeDir).toString]
   let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
-  buildO oFile srcJob weakArgs traceArgs
+  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
 
 @[default_target]
 extern_lib libleanswe_random pkg := do
@@ -48,7 +49,7 @@ target envvars.o pkg : System.FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "LeanSwe" / "Io" / "EnvVars" / "envvars.c"
   let weakArgs := #["-I", (← getLeanIncludeDir).toString]
   let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
-  buildO oFile srcJob weakArgs traceArgs
+  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
 
 @[default_target]
 extern_lib libleanswe_envvars pkg := do
@@ -61,7 +62,7 @@ target stdio.o pkg : System.FilePath := do
   let srcJob ← inputTextFile <| pkg.dir / "LeanSwe" / "Io" / "Stdio" / "stdio.c"
   let weakArgs := #["-I", (← getLeanIncludeDir).toString]
   let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
-  buildO oFile srcJob weakArgs traceArgs
+  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
 
 @[default_target]
 extern_lib libleanswe_stdio pkg := do
