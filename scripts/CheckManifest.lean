@@ -4,8 +4,10 @@ import AuditCommon
 Validate `scripts/package_manifest.json` and `harness/Fuzz/suites.json` against compiled
 `LeanSwe` and `LeanSweProofs` modules. Enforces package discovery parity, module ownership
 (exempting the package-independent `LeanSweProofs.World` namespace and reserving `LeanSwe.World`),
-acyclic dependencies, unique dependency entries, valid `fuzz_suite` references, and mandatory
-`fuzz_suite` entries for packages with `external_boundary == true`.
+strict `LeanSwe.Io.*` (`external_boundary == true`) and `LeanSwe.Pure.*`
+(`external_boundary == false`) partitioning, acyclic unique dependencies, 1-to-1 `fuzz_suite`
+ownership (no duplicates or unreferenced suites), and a compiled `Model` module for every
+`external_boundary == true` package.
 -/
 
 open Lean
@@ -63,12 +65,22 @@ private def checkParityAndGraph (knownPkgs : Std.HashSet Name) (projMods : Array
     Array String := Id.run do
   let mut errs : Array String := #[]
   let mut colors : Std.HashMap Name UInt8 := {}
+  let mut suiteOwners : Std.HashMap String Name := {}
+  let mut extSuites : Std.HashSet String := {}
+  let projModSet : Std.HashSet Name := projMods.foldl (init := {}) fun s m => s.insert m
   let manifestPkgs := manifest.keysArray.qsort (·.toString < ·.toString)
   for p in manifestPkgs do
     if p.components.take 2 == [`LeanSwe, `World] then
       errs := errs.push s!"RESERVED_WORLD_PKG: {p}"
+    else if !AuditCommon.isPurePkg p && !AuditCommon.isIoPkg p then
+      errs := errs.push
+        s!"INVALID_BOUNDARY_NAMESPACE: {p} (must be under LeanSwe.Pure or LeanSwe.Io)"
     if !knownPkgs.contains p then errs := errs.push s!"ORPHAN_MANIFEST_PKG: {p}"
     let entry := manifest.getD p {}
+    if AuditCommon.isPurePkg p && entry.extBoundary then
+      errs := errs.push s!"INVALID_BOUNDARY_NAMESPACE: {p} (Pure forbids external_boundary=true)"
+    if AuditCommon.isIoPkg p && !entry.extBoundary then
+      errs := errs.push s!"INVALID_BOUNDARY_NAMESPACE: {p} (Io requires external_boundary=true)"
     let mut seenDeps : Std.HashSet Name := {}
     for d in entry.deps do
       if seenDeps.contains d then errs := errs.push s!"DUP_DEP: {p} -> {d}"
@@ -79,11 +91,21 @@ private def checkParityAndGraph (knownPkgs : Std.HashSet Name) (projMods : Array
     match entry.fuzzSuite? with
     | some s =>
       if !validSuites.contains s then errs := errs.push s!"UNKNOWN_FUZZ_SUITE: {p} -> '{s}'"
+      match suiteOwners.get? s with
+      | some prev => errs := errs.push s!"DUPLICATE_FUZZ_SUITE: '{s}' in {prev} and {p}"
+      | none => suiteOwners := suiteOwners.insert s p
+      if entry.extBoundary then extSuites := extSuites.insert s
     | none =>
       if entry.extBoundary then errs := errs.push s!"MISSING_FUZZ_SUITE: {p}"
+    if entry.extBoundary then
+      let modelMod := Name.str (p.replacePrefix `LeanSwe `LeanSweProofs) "Model"
+      if !projModSet.contains modelMod then
+        errs := errs.push s!"MISSING_MODEL_MODULE: {p} expects {modelMod}"
     let (cycled, nextColors) := hasCycleFrom manifest p colors
     colors := nextColors
     if cycled then errs := errs.push s!"DEP_CYCLE: {p}"
+  for s in validSuites.toArray.qsort (· < ·) do
+    if !extSuites.contains s then errs := errs.push s!"ORPHAN_FUZZ_SUITE: '{s}'"
   for kp in knownPkgs.toArray.qsort (·.toString < ·.toString) do
     if !manifest.contains kp then errs := errs.push s!"MISSING_MANIFEST_PKG: {kp}"
   for m in projMods.qsort (·.toString < ·.toString) do

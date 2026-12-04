@@ -30,6 +30,32 @@ def isSharedWorldMod (m : Name) : Bool :=
   | `LeanSweProofs :: `World :: _ => true
   | _ => false
 
+/-- Return whether `p` is a package under the `LeanSwe.Io` namespace (`LeanSwe.Io.<...>`). -/
+def isIoPkg (p : Name) : Bool :=
+  match p.components with
+  | `LeanSwe :: `Io :: _ :: _ => true
+  | _ => false
+
+/-- Return whether `p` is a package under the `LeanSwe.Pure` namespace (`LeanSwe.Pure.<...>`). -/
+def isPurePkg (p : Name) : Bool :=
+  match p.components with
+  | `LeanSwe :: `Pure :: _ :: _ => true
+  | _ => false
+
+/-- Return direct constant references in a declaration's type, value, and inductive family. -/
+def constRefs (ci : ConstantInfo) : Array Name :=
+  let valUsed := match ci with
+    | .defnInfo v => v.value.getUsedConstants
+    | .thmInfo v => v.value.getUsedConstants
+    | .opaqueInfo v => v.value.getUsedConstants
+    | _ => #[]
+  let extra : Array Name := match ci with
+    | .ctorInfo v => #[v.induct]
+    | .recInfo v => v.all.toArray
+    | .inductInfo v => (v.all ++ v.ctors).toArray
+    | _ => #[]
+  ci.type.getUsedConstants ++ valUsed ++ extra
+
 private def isAsciiAlpha (c : Char) : Bool :=
   ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
 
@@ -115,7 +141,22 @@ def pkgOf (manifestPkgs : Array Name) (m : Name) : Option Name :=
       else acc
     best.map Prod.snd
 
-/-- Validate empty CLI args and load `LeanSwe` and `LeanSweProofs` with extensions. -/
+private unsafe def findProjectInitializers (roots : Array Import) : IO (Array String) :=
+  Lean.withImportModules roots {} fun env => do
+    let mut errs : Array String := #[]
+    for h : i in [0 : env.header.moduleNames.size] do
+      let m := env.header.moduleNames[i]
+      if !isProjectMod m then continue
+      let mut seen : Std.HashSet Name := {}
+      for ext in #[Lean.regularInitAttr.ext, Lean.builtinInitAttr.ext] do
+        for (decl, _) in ext.getModuleEntries env i ++ ext.getModuleIREntries env i do
+          if !seen.contains decl then
+            seen := seen.insert decl
+            errs := errs.push s!"FORBIDDEN_INITIALIZER: {m} {decl}"
+    return errs.qsort (· < ·)
+
+/-- Validate empty CLI args, reject project initializers before enabling execution, and load
+`LeanSwe` and `LeanSweProofs` with extensions. -/
 unsafe def loadProjectEnv (args : List String) : IO (Option Environment) := do
   try
     if let arg :: _ := args then
@@ -124,11 +165,15 @@ unsafe def loadProjectEnv (args : List String) : IO (Option Environment) := do
     let proofsLib : System.FilePath := "proofs/.lake/build/lib/lean"
     requireFile (rootLib / "LeanSwe.olean")
     requireFile (proofsLib / "LeanSweProofs.olean")
-    Lean.enableInitializersExecution
     let builtin ← Lean.getBuiltinSearchPath (← Lean.findSysroot)
     Lean.searchPathRef.set ([rootLib, proofsLib] ++ builtin)
-    let env ← importModules #[{ module := `LeanSwe }, { module := `LeanSweProofs }] {}
-      (loadExts := true)
+    let roots : Array Import := #[{ module := `LeanSwe }, { module := `LeanSweProofs }]
+    let initErrs ← findProjectInitializers roots
+    if !initErrs.isEmpty then
+      for err in initErrs do IO.eprintln err
+      return none
+    Lean.enableInitializersExecution
+    let env ← importModules roots {} (loadExts := true)
     return some env
   catch e =>
     IO.eprintln e
