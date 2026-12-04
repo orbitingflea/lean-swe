@@ -22,6 +22,19 @@ require «lean-swe» from ".."
 lean_lib Fuzz where
   globs := #[.submodules `Fuzz]
 
+target clock_fuzz.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "clock_fuzz.o"
+  let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Clock" / "clock_fuzz.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
+  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
+
+@[default_target]
+extern_lib libleanswe_clock_fuzz pkg := do
+  let oJob ← clock_fuzz.o.fetch
+  let name := nameToStaticLib "leanswe_clock_fuzz"
+  buildStaticLib (pkg.staticLibDir / name) #[oJob]
+
 target exec_env.o pkg : System.FilePath := do
   let oFile := pkg.buildDir / "c" / "exec_env.o"
   let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "EnvVars" / "exec_env.c"

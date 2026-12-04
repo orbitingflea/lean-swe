@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <lean/lean.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
@@ -14,6 +15,15 @@ static lean_obj_res mk_err(int err) {
   return lean_io_result_mk_error(lean_decode_io_error(err != 0 ? err : EIO, NULL));
 }
 
+static int wait_fd(int fd, short events) {
+  struct pollfd pfd = { fd, events, 0 };
+  int rc;
+  do { rc = poll(&pfd, 1, -1); } while (rc < 0 && errno == EINTR);
+  if (rc < 0) return errno != 0 ? errno : EIO;
+  if (pfd.revents & POLLNVAL) return EBADF;
+  return 0;
+}
+
 LEAN_EXPORT lean_obj_res leanswe_stdio_read_stdin(b_lean_obj_arg max_obj) {
   size_t cap = LEANSWE_STDIO_READ_CAP;
   if (lean_is_scalar(max_obj)) {
@@ -24,8 +34,19 @@ LEAN_EXPORT lean_obj_res leanswe_stdio_read_stdin(b_lean_obj_arg max_obj) {
   lean_obj_res buf_obj = lean_alloc_sarray(1, cap, cap);
   uint8_t *buf = lean_sarray_cptr(buf_obj);
   ssize_t got;
-  do { got = read(STDIN_FILENO, buf, cap); } while (got < 0 && errno == EINTR);
-  if (got < 0) { int err = errno; lean_dec_ref(buf_obj); return mk_err(err); }
+  for (;;) {
+    got = read(STDIN_FILENO, buf, cap);
+    if (got >= 0) break;
+    int err = errno;
+    if (err == EINTR) continue;
+    if (err == EAGAIN || err == EWOULDBLOCK) {
+      int werr = wait_fd(STDIN_FILENO, POLLIN);
+      if (werr == 0) continue;
+      err = werr;
+    }
+    lean_dec_ref(buf_obj);
+    return mk_err(err);
+  }
   size_t n = (size_t)got;
   if (n > cap) { lean_dec_ref(buf_obj); return mk_err(EIO); }
   if (n == cap) return lean_io_result_mk_ok(buf_obj);
@@ -54,7 +75,17 @@ LEAN_EXPORT lean_obj_res leanswe_stdio_write_fd(uint8_t is_stderr, b_lean_obj_ar
   while (off < len) {
     size_t chunk = len - off > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : len - off;
     ssize_t put = write(fd, buf + off, chunk);
-    if (put < 0) { if (errno == EINTR) continue; err = errno; break; }
+    if (put < 0) {
+      int e = errno;
+      if (e == EINTR) continue;
+      if (e == EAGAIN || e == EWOULDBLOCK) {
+        int werr = wait_fd(fd, POLLOUT);
+        if (werr == 0) continue;
+        e = werr;
+      }
+      err = e;
+      break;
+    }
     if (put == 0 || (size_t)put > chunk) { err = EIO; break; }
     if ((size_t)put < chunk) short_write = 1;
     off += (size_t)put;

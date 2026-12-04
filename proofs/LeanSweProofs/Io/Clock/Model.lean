@@ -1,14 +1,20 @@
 /-!
 Logical behavior model for `LeanSwe.Io.Clock` (`nowWall`, `nowMono`, `sleep`).
 - `nowMono` never decreases (`ns >= state.minMono`).
-- `sleep nanos` advances `nowMono` by at least `nanos` nanoseconds.
+- `sleep nanos` declines `nanos >= maxSleepNanos` (`2^62` ns, ~146 years) with `.invalidInput`
+  (preserving `minMono`), and otherwise succeeds and advances `nowMono` by at least `nanos`.
 - `nowWall` returns signed nanoseconds since `1970-01-01T00:00:00Z` and may jump arbitrarily.
-- Calls return `.osError` iff an OS fault fails the call (`fault = true`), preserving `minMono`.
-Alignment of `nowWall` with external UTC and physical sleep rate are left unmodeled here and
-sanity-checked in the fuzz suite.
+
+OS assumption: a healthy machine with monotonic uptime below `maxSleepNanos` (`2^62` ns). Reading
+wall or monotonic time takes no caller input and never fails under this assumption. Alignment of
+`nowWall` with external UTC and physical sleep rate are left unmodeled here and sanity-checked in
+the fuzz suite.
 -/
 
 namespace LeanSweProofs.Io.Clock
+
+/-- Exclusive upper bound (`2^62` ns, ~146 years) on accepted `sleep` durations. -/
+def maxSleepNanos : Nat := 1 <<< 62
 
 /-- Callable operations on `LeanSwe.Io.Clock`. -/
 inductive Op where
@@ -22,7 +28,7 @@ inductive Outcome where
   | wall (ns : Int)
   | mono (ns : Nat)
   | slept
-  | osError
+  | invalidInput
   deriving Repr, BEq
 
 /-- Standalone model state tracking the tightest proven lower bound on `nowMono`. -/
@@ -31,12 +37,13 @@ structure State where
   deriving Repr, BEq, Inhabited
 
 /-- Validate one observed transition; returns `none` when `out` violates the contract. -/
-def step (s : State) (fault : Bool) (op : Op) (out : Outcome) : Option State :=
-  match fault, op, out with
-  | true, _, .osError => some s
-  | false, .nowWall, .wall _ => some s
-  | false, .nowMono, .mono ns => if ns >= s.minMono then some { minMono := ns } else none
-  | false, .sleep nanos, .slept => some { minMono := s.minMono + nanos.toNat }
-  | _, _, _ => none
+def step (s : State) (op : Op) (out : Outcome) : Option State :=
+  match op, out with
+  | .nowWall, .wall _ => some s
+  | .nowMono, .mono ns => if ns >= s.minMono then some { minMono := ns } else none
+  | .sleep nanos, .invalidInput => if nanos.toNat >= maxSleepNanos then some s else none
+  | .sleep nanos, .slept =>
+    if nanos.toNat < maxSleepNanos then some { minMono := s.minMono + nanos.toNat } else none
+  | _, _ => none
 
 end LeanSweProofs.Io.Clock

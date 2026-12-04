@@ -9,11 +9,16 @@ namespace Fuzz.Stdio
 
 open Fuzz.Common LeanSwe.Io.Stdio LeanSweProofs LeanSweProofs.World LeanSweProofs.Io.Stdio.Model
 
-@[extern "leanswe_fuzz_stdio_init_sigpipe"] private opaque initSigpipe : IO Unit
-@[extern "leanswe_fuzz_stdio_sigpipe_clean"] private opaque sigpipeClean : IO Bool
+@[extern "leanswe_fuzz_stdio_init_sigpipe"] private opaque initSigpipe (mode : UInt32) : IO Unit
+@[extern "leanswe_fuzz_stdio_sigpipe_state"] private opaque sigpipeState : IO UInt32
+@[extern "leanswe_fuzz_stdio_alrm_start"] private opaque alrmStart : IO Unit
+@[extern "leanswe_fuzz_stdio_alrm_stop"] private opaque alrmStop : IO UInt32
 @[extern "leanswe_fuzz_stdio_run"]
 private opaque runProbe (exe seed idx : @& String) (stdin : @& ByteArray)
     (chunkCap flags cutOut cutErr : UInt32) : IO (UInt32 × ByteArray × ByteArray)
+@[extern "leanswe_fuzz_stdio_run_fifo"]
+private opaque runFifo (exe seed : @& String) (cutBytes : UInt32) :
+    IO (UInt32 × ByteArray × ByteArray)
 
 private structure Case where
   stdin : ByteArray := ByteArray.empty
@@ -30,6 +35,9 @@ private def repPat (pat : ByteArray) (n : Nat) : ByteArray :=
 --   1, 2, 4:     close fd 0, 1, 2 at spawn (Lean 4.37 remaps closed slots to `/dev/null`).
 --   8, 16:       close parent read end of stdout/stderr pipe (`EPIPE`).
 --   32, 64, 128: open `/dev/null` wrong-mode on fd 0 (`O_WRONLY`) or 1/2 (`O_RDONLY`) (`EBADF`).
+--   256:         set inherited `O_NONBLOCK` on child pipe fds 0, 1, 2 with paced parent I/O.
+--   512:         send `SIGALRM` (`SA_RESTART` off) during paced blocking child read/write.
+--   1024, 2048:  pre-block `SIGPIPE` (1024: clear pending; 2048: raise thread-pending `SIGPIPE`).
 private def hasFlag (flags mask : UInt32) : Bool := (flags &&& mask) != 0
 private def isRemappedNull (flags bit : UInt32) : Bool := hasFlag flags bit
 private def isWrongMode (flags nullBit badBit : UInt32) : Bool :=
@@ -110,7 +118,23 @@ private def buildCase (seed : UInt64) (idx : Nat) : Case :=
   | 4 => { cutErr := 2048, ops := #[.writeStderr (repPat pat 2097152), .writeStdout "ok".toUTF8] }
   | 5 => { flags := 32 ||| 64 ||| 128, ops := #[.readStdin 0, .readStdin 1, .readStdin (1 <<< 64),
       .writeStdout e, .writeStdout "x".toUTF8, .writeStderr e, .writeStderr "x".toUTF8] }
+  | 6 =>
+    let big := repPat pat 131072
+    { stdin := repPat pat 8192, chunkCap := 513, flags := 256
+      ops := #[.readStdin 4096, .writeStdout big, .writeStderr big] }
+  | 7 =>
+    let big := repPat pat 131072
+    { stdin := repPat pat 8192, chunkCap := 513, flags := 512
+      ops := #[.readStdin 4096, .writeStdout big, .writeStderr big] }
+  | 8 => { flags := 8 ||| 16 ||| 1024
+           ops := #[.writeStdout "boom".toUTF8, .writeStderr "boom".toUTF8] }
+  | 9 => { flags := 8 ||| 16 ||| 2048
+           ops := #[.writeStdout "boom".toUTF8, .writeStderr "boom".toUTF8] }
   | _ => (genRandom.run (Rng.seed (seed ^^^ (idx.toUInt64 * 0x9e3779b97f4a7c15)))).1
+
+private def fifoPayload (seed : UInt64) : ByteArray :=
+  let (pat, _) := (Rng.seed (seed ^^^ 0x4649464f)).nextBytes 251
+  repPat pat 262144
 
 -- Linux `asm-generic/errno-base.h` values (`x86_64` and `aarch64`).
 private def ebadfCode : UInt32 := 9
@@ -158,28 +182,54 @@ private def execOp (c : Case) (op : Op) : IO (Option Outcome) := do
 
 /-- Child entrypoint invoked by `leanswe-stdio-probe` for case `(seed, idx)`. -/
 def probeMain (args : List String) : IO UInt32 := do
-  initSigpipe
   let [sStr, iStr] := args | return 2
-  let (some sNat, some idx) := (sStr.toNat?, iStr.toNat?) | return 3
+  let some sNat := sStr.toNat? | return 3
   if sNat >= UInt64.size then return 4
+  if iStr == "fifo" then
+    initSigpipe 0
+    let payload := fifoPayload sNat.toUInt64
+    try
+      writeStdout payload
+      return if (← sigpipeState) == 0 then 0 else 5
+    catch e =>
+      if !matchesClosedErrno .epipe e then return 11
+      return if (← sigpipeState) == 0 then 1 else 5
+  let some idx := iStr.toNat? | return 3
   let c := buildCase sNat.toUInt64 idx
-  let mut w := mkWorld c
-  for op in c.ops do
-    let some out ← execOp c op | return 11
-    if !(← sigpipeClean) then return 5
-    let some p := w.procs.selfProc? | return 6
-    let some w' := step w op out ((writeSpec c p 0 0 op).bind (·.2)) | return 7
-    if !w'.isValid then return 8
-    w := w'
-  if !isClosedIn c.flags && c.cutOut == 0 && c.cutErr == 0 then
-    while !(w.procs.selfProc?.map (·.stdin.unread.isEmpty)).getD true do
-      let some out ← execOp c (.readStdin 4096) | return 11
-      match step w (.readStdin 4096) out with
-      | some w' => w := w' | none => return 9
-    for n in #[1, 64, 1 <<< 64] do
-      let some out ← execOp c (.readStdin n) | return 11
-      if (step w (.readStdin n) out).isNone then return 10
-  return 0
+  let sigMode : UInt32 :=
+    if hasFlag c.flags 2048 then 2 else if hasFlag c.flags 1024 then 1 else 0
+  let wantSig : UInt32 :=
+    if hasFlag c.flags 2048 then 3 else if hasFlag c.flags 1024 then 1 else 0
+  initSigpipe sigMode
+  let useAlrm := hasFlag c.flags 512
+  if useAlrm then alrmStart
+  let runBody : IO UInt32 := do
+    let mut w := mkWorld c
+    for op in c.ops do
+      let some out ← execOp c op | return 11
+      if (← sigpipeState) != wantSig then return 5
+      let some p := w.procs.selfProc? | return 6
+      let some w' := step w op out ((writeSpec c p 0 0 op).bind (·.2)) | return 7
+      if !w'.isValid then return 8
+      w := w'
+    if !isClosedIn c.flags && c.cutOut == 0 && c.cutErr == 0 then
+      while !(w.procs.selfProc?.map (·.stdin.unread.isEmpty)).getD true do
+        let some out ← execOp c (.readStdin 4096) | return 11
+        match step w (.readStdin 4096) out with
+        | some w' => w := w' | none => return 9
+      for n in #[1, 64, 1 <<< 64] do
+        let some out ← execOp c (.readStdin n) | return 11
+        if (step w (.readStdin n) out).isNone then return 10
+    return 0
+  let code ←
+    try runBody
+    catch e =>
+      if useAlrm then discard alrmStop
+      throw e
+  if useAlrm then
+    let hits ← alrmStop
+    if code == 0 && hits == 0 then return 12
+  return code
 
 private def checkParent (label : String) (c : Case) (gotOut gotErr : ByteArray) : IO Unit := do
   let mut w := mkWorld c
@@ -197,14 +247,32 @@ private def checkParent (label : String) (c : Case) (gotOut gotErr : ByteArray) 
   if (cutErrHit && gotErr.size != c.cutErr.toNat) || gotErr != expErr then
     throw (IO.userError s!"{label}: stderr mismatch got={gotErr.size} exp={expErr.size}")
 
+private def checkFifo (exe : String) (seed : UInt64) : IO Unit := do
+  let payload := fifoPayload seed
+  let w0 : World := { procs := ProcsState.single 0 {} }
+  for trial in [:4] do
+    let (code, r1, r2) ← runFifo exe (toString seed) 4096
+    let got := r1 ++ r2
+    let tag := s!"seed={seed} fifo[{trial}]"
+    if code == 0 then
+      if got != payload || (step w0 (.writeStdout payload) .written).isNone then
+        throw (IO.userError s!"{tag}: .written mismatch r1={r1.size} r2={r2.size}")
+    else if code == 1 then
+      if got.size >= payload.size || payload.extract 0 got.size != got ||
+          (step w0 (.writeStdout payload) .closed (some got.size)).isNone then
+        throw (IO.userError s!"{tag}: .closed mismatch r1={r1.size} r2={r2.size}")
+    else
+      throw (IO.userError s!"{tag}: probe exit {code}")
+
 private def runStdio (seed : UInt64) (steps : Nat) : IO Unit := do
   let exe := ((← IO.appDir) / "leanswe-stdio-probe").toString
-  for idx in [:6 + (steps + 9) / 10] do
+  for idx in [:10 + (steps + 9) / 10] do
     let c := buildCase seed idx
     let (code, gotOut, gotErr) ←
       runProbe exe (toString seed) (toString idx) c.stdin c.chunkCap c.flags c.cutOut c.cutErr
     if code != 0 then throw (IO.userError s!"seed={seed} case={idx}: probe exit {code}")
     checkParent s!"seed={seed} case={idx}" c gotOut gotErr
+  checkFifo exe seed
 /-- Registered fuzz suite for `LeanSwe.Io.Stdio`. -/
 def suite : FuzzSuite := { name := "stdio", run := runStdio }
 end Fuzz.Stdio

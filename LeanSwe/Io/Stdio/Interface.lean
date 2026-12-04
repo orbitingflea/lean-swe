@@ -1,8 +1,11 @@
 /-!
-Unbuffered Linux standard I/O over raw blocking descriptors `0` (`stdin`), `1` (`stdout`), and `2`
+Unbuffered Linux standard I/O over raw descriptors `0` (`stdin`), `1` (`stdout`), and `2`
 (`stderr`). Flush Lean's buffered `IO.getStdin`/`IO.print`/`IO.eprint` before mixing. `EINTR` is
-retried internally; writes block and drain thread-local `SIGPIPE` per call without changing
-process-wide signal handlers.
+retried internally, inherited `O_NONBLOCK` descriptors are waited with `poll(2)` until ready, and
+writes block and drain thread-local `SIGPIPE` per call without changing process-wide signal
+handlers. Under Lean `4.37`, descriptors closed at process launch are mapped to `/dev/null` before
+user code runs. Any closed or unusable stream (disconnected peer, wrong-direction descriptor,
+directory input, or reset socket) throws an `IO.Error`.
 -/
 
 namespace LeanSwe.Io.Stdio

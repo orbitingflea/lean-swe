@@ -86,13 +86,20 @@ private def buildCase (seed : UInt64) (idx : Nat) : Array ByteArray × Array Byt
     (raw, raw ++ #[b "orphan", b "a", b "X"])
   | 2 =>
     let bk : ByteArray := ⟨#[0x80, 0xff, 0x01]⟩
-    let big := ByteArray.mk (Array.ofFn fun (i : Fin 32768) => ((i.val % 255) + 1).toUInt8)
+    let longKey := b "LONG_ENV_KEY_EXCEEDING_TWENTY_FOUR_BYTES"
+    let big := ByteArray.mk (Array.ofFn fun (i : Fin 100000) => ((i.val % 255) + 1).toUInt8)
     let raw := #[b "EMPTY=", b "EQ=a=b=c", b "EQ2==", b "JUNK", b "DUP=first", b "=EMPTYKEY",
-      b "DUP=second", b "DUP=", b "K=short", b "KEY=longer", b "=", b "",
-      mkEntry bk ⟨#[0xfe, 0xc0, 0xaf, 0x7f]⟩, mkEntry bk (b "2"), mkEntry (b "BIG") big]
-    let qs := #[b "EMPTY", b "EQ", b "EQ2", b "DUP", b "K", b "KEY", b "KE", b "KEYX", bk,
-      b "BIG", b "JUNK", b "=EMPTYKEY", b "", b "=", b "DUP=first",
-      b "DUP" ++ ⟨#[0, 0x78]⟩, b "K" ++ ⟨#[0]⟩, b "MISS"]
+      b "DUP=second", b "DUP=", b "K=short", b "KEY=longer", b "LD_FOO=bar", b "=", b "",
+      mkEntry longKey (b "longval"), mkEntry bk ⟨#[0xfe, 0xc0, 0xaf, 0x7f]⟩,
+      mkEntry bk (b "2"), mkEntry (b "BIG") big]
+    let qs := #[b "EMPTY", b "EQ", b "EQ2", b "DUP", b "K", b "KEY", b "KE", b "KEYX",
+      b "LD_FOO", longKey, bk, b "BIG", b "JUNK", b "=EMPTYKEY", b "", b "=", b "DUP=first",
+      ⟨#[0]⟩, ⟨#[0, 0x4b]⟩, b "DUP" ++ ⟨#[0, 0x78]⟩, b "K" ++ ⟨#[0]⟩, b "MISS"]
+    (raw, qs)
+  | 3 =>
+    let raw := Array.ofFn fun (i : Fin 72) => b s!"MANY_KEY_{i.val}=val_{i.val}"
+    let qs := #[b "MANY_KEY_0", b "MANY_KEY_63", b "MANY_KEY_64", b "MANY_KEY_71",
+      b "MANY_KEY_72", ⟨#[0]⟩, ⟨#[0, 0x4d]⟩]
     (raw, qs)
   | _ => (genRandomCase.run (Rng.seed (seed ^^^ (idx.toUInt64 * 0x9e3779b97f4a7c15)))).1
 
@@ -123,10 +130,10 @@ private def runEnvVars (seed : UInt64) (steps : Nat) : IO Unit := do
   pw ← check "parent list" pw .listEnv (.list inh)
   for (k, _) in inh do
     pw ← check "parent get" pw (.getEnv k) (.get (← getEnv k))
-  for bad in #[b "", b "=", ⟨#[0x41, 0, 0x42]⟩] do
+  for bad in #[b "", b "=", ⟨#[0]⟩, ⟨#[0, 0x4b]⟩, ⟨#[0x41, 0, 0x42]⟩] do
     pw ← check "parent invalid" pw (.getEnv bad) (.get (← getEnv bad))
   let probe := ((← IO.appDir) / "leanswe-envvars-probe").toString
-  for idx in [:3 + (steps + 9) / 10] do
+  for idx in [:4 + (steps + 9) / 10] do
     let code ← rawExecEnv probe (toString seed) (toString idx) (buildCase seed idx).1
     if code != 0 then
       throw (IO.userError s!"seed={seed} case={idx}: probe exit {code}")
