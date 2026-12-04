@@ -7,6 +7,7 @@ if [[ $# -ne 0 ]]; then
 fi
 
 dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd -- "$dir/.."
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
