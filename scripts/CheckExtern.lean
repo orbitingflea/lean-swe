@@ -5,7 +5,8 @@ Verify `@[extern]` boundary placement, per-package symbol prefixes, and pure-pac
 isolation across compiled `LeanSwe` and `LeanSweProofs` modules. Every `@[extern]` declaration
 must be a module-private `opaque` (without `_unsafe_rec`) in `<Pkg>.Interface` for a manifest
 package with `external_boundary == true`, use only `all`/`c` standard ASCII symbols prefixed with
-`leanswe_<pkg_lower>_` plus a non-empty suffix, and return `IO` or `BaseIO` (final parameter
+`leanswe_<pkg_lower>_` plus a non-empty suffix (with pairwise non-overlapping prefixes across
+`external_boundary == true` packages), and return `IO` or `BaseIO` (final parameter
 `ST.Internal.Void IO.RealWorld`). Declarations inside `LeanSwe.*` modules of packages with
 `external_boundary == false` must not transitively reference `IO.RealWorld`.
 -/
@@ -16,6 +17,23 @@ private def externPrefixFor (pkg : Name) : Option String :=
   match pkg with
   | .str _ seg => if seg.isEmpty then none else some s!"leanswe_{seg.toLower}_"
   | _ => none
+
+private def checkPrefixOverlaps (manifest : Std.HashMap Name AuditCommon.PkgEntry)
+    (manifestPkgs : Array Name) : Array String := Id.run do
+  let mut pfxs : Array (Name × String) := #[]
+  let mut errs : Array String := #[]
+  for pkg in manifestPkgs do
+    if (manifest.getD pkg {}).extBoundary then
+      match externPrefixFor pkg with
+      | some pfx => pfxs := pfxs.push (pkg, pfx)
+      | none => errs := errs.push s!"EXTERN_BAD_PREFIX: {pkg} (cannot derive extern prefix)"
+  for h1 : i in [0 : pfxs.size] do
+    let (p1, x1) := pfxs[i]
+    for h2 : j in [i + 1 : pfxs.size] do
+      let (p2, x2) := pfxs[j]
+      if x1.startsWith x2 || x2.startsWith x1 then
+        errs := errs.push s!"OVERLAPPING_EXTERN_PREFIX: {p1} ('{x1}') and {p2} ('{x2}')"
+  return errs
 
 private def checkExternSyms (m name : Name) (pfx : String) (ed : ExternAttrData) : Option String :=
   if ed.entries.isEmpty then some s!"INVALID_EXTERN: {name} in {m} (invalid extern symbol)"
@@ -98,7 +116,7 @@ private def checkEnv (env : Environment) (manifest : Std.HashMap Name AuditCommo
     fileName := "<CheckExtern>", fileMap := default, maxHeartbeats := 0, maxRecDepth := 8192
   }
   let (res, _) ← (MetaM.run' do
-    let mut errs : Array String := #[]
+    let mut errs : Array String := checkPrefixOverlaps manifest manifestPkgs
     let mut rwCache : Std.HashSet Name × Std.HashSet Name := ({}, {})
     let mut modsN : Nat := 0
     let mut extN : Nat := 0

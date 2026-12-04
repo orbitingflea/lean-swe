@@ -5,8 +5,8 @@ Verify module-layer isolation and cross-package import boundaries across compile
 and `LeanSweProofs` modules. Enforces one-way Layer 1 / Layer 2 separation, no non-root
 umbrella imports, no cross-package `import all`, declared package membership (allowing the
 package-independent `LeanSweProofs.World` namespace for Layer 2 only), within-package import DAG,
-manifest-declared cross-package imports, no `LeanSwe.Pure.*` dependencies on or imports of
-`LeanSwe.Io.*`, and no cross-package `Model` leaks.
+manifest-declared cross-package imports, no `external_boundary == false` dependencies on or imports
+of `external_boundary == true` packages, and no cross-package `Model` leaks.
 -/
 
 open Lean
@@ -97,7 +97,7 @@ private def checkDirectImport (pkgs : Array Name)
     else match pkgM?, pkgT? with
       | some pkgM, some pkgT =>
         if pkgM == pkgT then none
-        else if AuditCommon.isPurePkg pkgM && AuditCommon.isIoPkg pkgT then
+        else if !(manifest.getD pkgM {}).extBoundary && (manifest.getD pkgT {}).extBoundary then
           some s!"FORBIDDEN_PURE_TO_IO_IMPORT: {m} -> {t}"
         else if !(transDeps.get? pkgM |>.map (·.contains pkgT)).getD false then
           some s!"UNDECLARED_CROSS_DEP: {m} -> {t} ({pkgT} not in {pkgM} deps)"
@@ -120,7 +120,9 @@ private def checkDirectImport (pkgs : Array Name)
           some s!"FORBIDDEN_CROSS_IMPORT: {m} -> {t}"
         else none
 
-private def checkTransImport (pkgs : Array Name) (isDirect : Bool) (m t : Name) : Option String :=
+private def checkTransImport (pkgs : Array Name)
+    (manifest : Std.HashMap Name AuditCommon.PkgEntry) (isDirect : Bool) (m t : Name) :
+    Option String :=
   if m == t then none
   else
     let base? := if isDirect then none else checkBaseEdge m t "LAYER1_TRANS_LAYER2"
@@ -131,6 +133,9 @@ private def checkTransImport (pkgs : Array Name) (isDirect : Bool) (m t : Name) 
         let roleT := roleOf pkgs t
         if pkgM == pkgT then
           if withinForbidden roleM roleT then some s!"WITHIN_DAG_VIOLATION: {m} -> {t}" else none
+        else if !isDirect &&
+            !(manifest.getD pkgM {}).extBoundary && (manifest.getD pkgT {}).extBoundary then
+          some s!"FORBIDDEN_PURE_TO_IO_TRANS_IMPORT: {m} -> {t}"
         else if roleM == .model && !isAllowedCrossModelTarget t roleT then
           some s!"CROSS_MODEL_TRANS_LEAK: {m} -> {t}"
         else none
@@ -146,9 +151,9 @@ private def checkEnv (env : Environment) (manifest : Std.HashMap Name AuditCommo
     idxMap := idxMap.insert env.header.moduleNames[i] i
   let mut errors : Array String := #[]
   for p in pkgs do
-    if AuditCommon.isPurePkg p then
+    if !(manifest.getD p {}).extBoundary then
       for d in (manifest.getD p {}).deps do
-        if AuditCommon.isIoPkg d then
+        if (manifest.getD d {}).extBoundary then
           errors := errors.push s!"FORBIDDEN_PURE_TO_IO_DEP: {p} -> {d}"
   let mut modCount : Nat := 0
   for h : i in [0 : n] do
@@ -174,7 +179,7 @@ private def checkEnv (env : Environment) (manifest : Std.HashMap Name AuditCommo
       if seen.contains j then continue
       seen := seen.insert j
       let t := env.header.moduleNames[j]!
-      if let some err := checkTransImport pkgs (directSet.contains j) m t then
+      if let some err := checkTransImport pkgs manifest (directSet.contains j) m t then
         errors := errors.push err
       if !isStdlibRoot t.getRoot then
         if let some tmd := env.header.moduleData[j]? then

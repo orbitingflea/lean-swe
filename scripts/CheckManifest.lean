@@ -4,7 +4,8 @@ import AuditCommon
 Validate `scripts/package_manifest.json` and `harness/Fuzz/suites.json` against compiled
 `LeanSwe` and `LeanSweProofs` modules. Enforces package discovery parity, module ownership
 (exempting the package-independent `LeanSweProofs.World` namespace and reserving `LeanSwe.World`),
-`Io`/`Pure` `external_boundary` alignment, acyclic unique dependencies, 1-to-1 `fuzz_suite`
+strict `LeanSwe.Io.*` (`external_boundary == true`) and `LeanSwe.Pure.*`
+(`external_boundary == false`) partitioning, acyclic unique dependencies, 1-to-1 `fuzz_suite`
 ownership (no duplicates or unreferenced suites), and a compiled `Model` module for every
 `external_boundary == true` package.
 -/
@@ -71,6 +72,9 @@ private def checkParityAndGraph (knownPkgs : Std.HashSet Name) (projMods : Array
   for p in manifestPkgs do
     if p.components.take 2 == [`LeanSwe, `World] then
       errs := errs.push s!"RESERVED_WORLD_PKG: {p}"
+    else if !AuditCommon.isPurePkg p && !AuditCommon.isIoPkg p then
+      errs := errs.push
+        s!"INVALID_BOUNDARY_NAMESPACE: {p} (must be under LeanSwe.Pure or LeanSwe.Io)"
     if !knownPkgs.contains p then errs := errs.push s!"ORPHAN_MANIFEST_PKG: {p}"
     let entry := manifest.getD p {}
     if AuditCommon.isPurePkg p && entry.extBoundary then

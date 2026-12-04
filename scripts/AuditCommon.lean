@@ -30,13 +30,17 @@ def isSharedWorldMod (m : Name) : Bool :=
   | `LeanSweProofs :: `World :: _ => true
   | _ => false
 
-/-- Return whether `p` is under the `LeanSwe.Io` namespace. -/
+/-- Return whether `p` is a package under the `LeanSwe.Io` namespace (`LeanSwe.Io.<...>`). -/
 def isIoPkg (p : Name) : Bool :=
-  p.components.take 2 == [`LeanSwe, `Io]
+  match p.components with
+  | `LeanSwe :: `Io :: _ :: _ => true
+  | _ => false
 
-/-- Return whether `p` is under the `LeanSwe.Pure` namespace. -/
+/-- Return whether `p` is a package under the `LeanSwe.Pure` namespace (`LeanSwe.Pure.<...>`). -/
 def isPurePkg (p : Name) : Bool :=
-  p.components.take 2 == [`LeanSwe, `Pure]
+  match p.components with
+  | `LeanSwe :: `Pure :: _ :: _ => true
+  | _ => false
 
 /-- Return direct constant references in a declaration's type, value, and inductive family. -/
 def constRefs (ci : ConstantInfo) : Array Name :=
