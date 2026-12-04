@@ -1,4 +1,5 @@
 import Fuzz.Common.Rng
+import Fuzz.Common.SigPump
 import Fuzz.Common.Suite
 import LeanSwe.Io.Stdio.Interface
 import LeanSweProofs.Io.Stdio.Model
@@ -11,8 +12,6 @@ open Fuzz.Common LeanSwe.Io.Stdio LeanSweProofs LeanSweProofs.World LeanSweProof
 
 @[extern "leanswe_fuzz_stdio_init_sigpipe"] private opaque initSigpipe (mode : UInt32) : IO Unit
 @[extern "leanswe_fuzz_stdio_sigpipe_state"] private opaque sigpipeState : IO UInt32
-@[extern "leanswe_fuzz_stdio_alrm_start"] private opaque alrmStart : IO Unit
-@[extern "leanswe_fuzz_stdio_alrm_stop"] private opaque alrmStop : IO UInt32
 @[extern "leanswe_fuzz_stdio_run"]
 private opaque runProbe (exe seed idx : @& String) (stdin : @& ByteArray)
     (chunkCap flags cutOut cutErr : UInt32) : IO (UInt32 × ByteArray × ByteArray)
@@ -119,22 +118,23 @@ private def buildCase (seed : UInt64) (idx : Nat) : Case :=
   | 5 => { flags := 32 ||| 64 ||| 128, ops := #[.readStdin 0, .readStdin 1, .readStdin (1 <<< 64),
       .writeStdout e, .writeStdout "x".toUTF8, .writeStderr e, .writeStderr "x".toUTF8] }
   | 6 =>
-    let big := repPat pat 131072
+    let big := repPat pat 2097152
     { stdin := repPat pat 8192, chunkCap := 513, flags := 256
-      ops := #[.readStdin 4096, .writeStdout big, .writeStderr big] }
+      ops := #[.writeStdout "R".toUTF8, .readStdin 4096, .writeStdout big, .writeStderr big] }
   | 7 =>
-    let big := repPat pat 131072
+    let big := repPat pat 2097152
     { stdin := repPat pat 8192, chunkCap := 513, flags := 512
-      ops := #[.readStdin 4096, .writeStdout big, .writeStderr big] }
+      ops := #[.writeStdout "R".toUTF8, .readStdin 4096, .writeStdout big, .writeStderr big] }
   | 8 => { flags := 8 ||| 16 ||| 1024
            ops := #[.writeStdout "boom".toUTF8, .writeStderr "boom".toUTF8] }
   | 9 => { flags := 8 ||| 16 ||| 2048
            ops := #[.writeStdout "boom".toUTF8, .writeStderr "boom".toUTF8] }
   | _ => (genRandom.run (Rng.seed (seed ^^^ (idx.toUInt64 * 0x9e3779b97f4a7c15)))).1
 
+-- Exceeds Linux default pipe/FIFO capacity (`16 * PAGE_SIZE`) even on 64 KiB-page `aarch64`.
 private def fifoPayload (seed : UInt64) : ByteArray :=
   let (pat, _) := (Rng.seed (seed ^^^ 0x4649464f)).nextBytes 251
-  repPat pat 262144
+  repPat pat 2097152
 
 -- Linux `asm-generic/errno-base.h` values (`x86_64` and `aarch64`).
 private def ebadfCode : UInt32 := 9
@@ -201,8 +201,6 @@ def probeMain (args : List String) : IO UInt32 := do
   let wantSig : UInt32 :=
     if hasFlag c.flags 2048 then 3 else if hasFlag c.flags 1024 then 1 else 0
   initSigpipe sigMode
-  let useAlrm := hasFlag c.flags 512
-  if useAlrm then alrmStart
   let runBody : IO UInt32 := do
     let mut w := mkWorld c
     for op in c.ops do
@@ -221,15 +219,10 @@ def probeMain (args : List String) : IO UInt32 := do
         let some out ← execOp c (.readStdin n) | return 11
         if (step w (.readStdin n) out).isNone then return 10
     return 0
-  let code ←
-    try runBody
-    catch e =>
-      if useAlrm then discard alrmStop
-      throw e
-  if useAlrm then
-    let hits ← alrmStop
-    if code == 0 && hits == 0 then return 12
-  return code
+  if hasFlag c.flags 512 then
+    let (code, hits) ← withSigalrm 200_000 runBody
+    return if code == 0 && hits == 0 then 12 else code
+  runBody
 
 private def checkParent (label : String) (c : Case) (gotOut gotErr : ByteArray) : IO Unit := do
   let mut w := mkWorld c
@@ -250,19 +243,24 @@ private def checkParent (label : String) (c : Case) (gotOut gotErr : ByteArray) 
 private def checkFifo (exe : String) (seed : UInt64) : IO Unit := do
   let payload := fifoPayload seed
   let w0 : World := { procs := ProcsState.single 0 {} }
-  for trial in [:4] do
+  let mut sawWritten := false
+  for trial in [:24] do
     let (code, r1, r2) ← runFifo exe (toString seed) 4096
     let got := r1 ++ r2
     let tag := s!"seed={seed} fifo[{trial}]"
     if code == 0 then
       if got != payload || (step w0 (.writeStdout payload) .written).isNone then
         throw (IO.userError s!"{tag}: .written mismatch r1={r1.size} r2={r2.size}")
+      sawWritten := true
     else if code == 1 then
       if got.size >= payload.size || payload.extract 0 got.size != got ||
           (step w0 (.writeStdout payload) .closed (some got.size)).isNone then
         throw (IO.userError s!"{tag}: .closed mismatch r1={r1.size} r2={r2.size}")
     else
       throw (IO.userError s!"{tag}: probe exit {code}")
+    if trial + 1 >= 4 && sawWritten then break
+  if !sawWritten then
+    throw (IO.userError s!"seed={seed} fifo: 0 of 24 trials hit mid-write reopen (.written)")
 
 private def runStdio (seed : UInt64) (steps : Nat) : IO Unit := do
   let exe := ((← IO.appDir) / "leanswe-stdio-probe").toString

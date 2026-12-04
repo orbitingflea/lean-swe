@@ -6,7 +6,6 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,13 +15,6 @@
 #include <unistd.h>
 
 typedef struct { uint8_t *data; size_t len, cap; } buf_t;
-
-static volatile sig_atomic_t g_alrm_hits;
-static atomic_int g_alrm_stop;
-static pthread_t g_alrm_thr, g_alrm_target;
-static struct sigaction g_alrm_old_sa;
-static sigset_t g_alrm_old_mask;
-static int g_alrm_active;
 
 static lean_obj_res mk_err(int e) {
   return lean_io_result_mk_error(lean_decode_io_error(e ? e : EIO, NULL));
@@ -73,63 +65,6 @@ static int drain_pipe(int *fd, buf_t *b, size_t cut) {
   b->len += n;
   if (cut > 0 && b->len >= cut) close_fd(fd);
   return 0;
-}
-
-static void on_alrm(int sig) { (void)sig; g_alrm_hits++; }
-
-static void *alrm_pump(void *arg) {
-  (void)arg;
-  while (!atomic_load_explicit(&g_alrm_stop, memory_order_relaxed)) {
-    sleep_ns(200000L);
-    if (!atomic_load_explicit(&g_alrm_stop, memory_order_relaxed)) {
-      (void)pthread_kill(g_alrm_target, SIGALRM);
-    }
-  }
-  return NULL;
-}
-
-LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_alrm_start(void) {
-  if (g_alrm_active) return mk_err(EBUSY);
-  sigset_t s, pend; sigemptyset(&s); sigaddset(&s, SIGALRM);
-  int rc = pthread_sigmask(SIG_BLOCK, &s, &g_alrm_old_mask), sa_set = 0, thr_set = 0;
-  if (rc != 0) return mk_err(rc);
-  if (sigpending(&pend) != 0 || sigismember(&pend, SIGALRM) == 1) { rc = EBUSY; goto fail; }
-  struct sigaction sa = { 0 };
-  sa.sa_handler = on_alrm;
-  sigemptyset(&sa.sa_mask);
-  if (sigaction(SIGALRM, &sa, &g_alrm_old_sa) != 0) { rc = errno; goto fail; }
-  sa_set = 1;
-  g_alrm_hits = 0; atomic_store(&g_alrm_stop, 0); g_alrm_target = pthread_self();
-  if ((rc = pthread_create(&g_alrm_thr, NULL, alrm_pump, NULL)) != 0) goto fail;
-  thr_set = 1;
-  if ((rc = pthread_sigmask(SIG_UNBLOCK, &s, NULL)) != 0) goto fail;
-  g_alrm_active = 1;
-  return lean_io_result_mk_ok(lean_box(0));
-fail:
-  if (thr_set) {
-    atomic_store(&g_alrm_stop, 1);
-    (void)pthread_join(g_alrm_thr, NULL);
-    struct timespec z = { 0, 0 };
-    while (sigtimedwait(&s, NULL, &z) < 0 && errno == EINTR) {}
-  }
-  if (sa_set) (void)sigaction(SIGALRM, &g_alrm_old_sa, NULL);
-  (void)pthread_sigmask(SIG_SETMASK, &g_alrm_old_mask, NULL);
-  return mk_err(rc);
-}
-
-LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_alrm_stop(void) {
-  if (!g_alrm_active) return mk_err(EINVAL);
-  sigset_t s; sigemptyset(&s); sigaddset(&s, SIGALRM);
-  atomic_store(&g_alrm_stop, 1);
-  (void)pthread_sigmask(SIG_BLOCK, &s, NULL);
-  (void)pthread_join(g_alrm_thr, NULL);
-  struct timespec z = { 0, 0 };
-  while (sigtimedwait(&s, NULL, &z) < 0 && errno == EINTR) {}
-  (void)sigaction(SIGALRM, &g_alrm_old_sa, NULL);
-  (void)pthread_sigmask(SIG_SETMASK, &g_alrm_old_mask, NULL);
-  g_alrm_active = 0;
-  uint32_t hits = g_alrm_hits > 0 ? (uint32_t)g_alrm_hits : 0u;
-  return lean_io_result_mk_ok(lean_box_uint32(hits));
 }
 
 LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_init_sigpipe(uint32_t mode) {
@@ -210,20 +145,25 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run(
     masked = 1; wb = sigismember(&old, SIGPIPE) == 1;
     if (wb) { sigset_t pe; wp = sigpending(&pe) != 0 || sigismember(&pe, SIGPIPE) == 1; }
   }
-  int slow_in = (flags & (256u | 512u)) ? 4 : 0;
-  int slow_out = (flags & (256u | 512u)) ? 4 : 0;
+  int paced = (flags & (256u | 512u)) != 0;
+  int wait_ready = paced && pfd[0] >= 0 && pfd[1] >= 0;
+  int slow_in = paced ? 4 : 0;
+  int slow_out[2] = { paced ? 4 : 0, paced ? 4 : 0 };
   buf_t ob[2] = {{0}, {0}};
   while (err == 0 && (pfd[0] >= 0 || pfd[1] >= 0 || pfd[2] >= 0)) {
+    if (wait_ready && pfd[1] < 0) { close_fd(&pfd[0]); wait_ready = 0; continue; }
     struct pollfd pf[3]; int kd[3]; nfds_t nf = 0;
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < 3; k++) {
+      if (k == 0 && wait_ready) continue;
       if (pfd[k] >= 0) { pf[nf] = (struct pollfd){pfd[k], k ? POLLIN : POLLOUT, 0}; kd[nf++] = k; }
+    }
     if (poll(pf, nf, -1) < 0) { if (errno != EINTR) err = errno; continue; }
     for (nfds_t i = 0; i < nf && err == 0; i++) {
       short re = pf[i].revents; int k = kd[i];
       if (re & POLLNVAL) { err = EBADF; break; }
       if (k == 0 && (re & (POLLOUT | POLLERR | POLLHUP))) {
         if (re & (POLLERR | POLLHUP)) { close_fd(&pfd[0]); continue; }
-        if (slow_in > 0) { slow_in--; sleep_ns(2000000L); }
+        if (slow_in > 0) { slow_in--; sleep_ns(4000000L); }
         size_t w = in_len - in_off;
         if (chunk_cap > 0 && w > chunk_cap) w = chunk_cap;
         if (w > (size_t)SSIZE_MAX) w = (size_t)SSIZE_MAX;
@@ -234,8 +174,12 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run(
           if (e != EINTR && e != EAGAIN && e != EWOULDBLOCK) close_fd(&pfd[0]);
         } else if (put == 0 || (in_off += (size_t)put) == in_len) close_fd(&pfd[0]);
       } else if (k > 0 && (re & (POLLIN | POLLHUP | POLLERR))) {
-        if (slow_out > 0) { slow_out--; sleep_ns(2000000L); }
+        if (!wait_ready && slow_out[k - 1] > 0) { slow_out[k - 1]--; sleep_ns(2000000L); }
         err = drain_pipe(&pfd[k], &ob[k - 1], cuts[k - 1]);
+        if (wait_ready && k == 1 && ob[0].len > 0) {
+          wait_ready = 0;
+          sleep_ns(20000000L);
+        }
       }
     }
   }

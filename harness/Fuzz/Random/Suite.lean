@@ -1,4 +1,5 @@
 import Fuzz.Common.Rng
+import Fuzz.Common.SigPump
 import Fuzz.Common.Suite
 import LeanSwe.Io.Random.Interface
 import LeanSweProofs.Io.Random.Model
@@ -24,7 +25,8 @@ private def edgeLengths : Array Nat :=
 private def invalidLengths : Array Nat :=
   #[1 <<< 62, (1 <<< 62) + 1, (1 <<< 63) - 24, (1 <<< 63) - 1, 1 <<< 63, 1 <<< 64]
 
-private def multiChunkLen : Nat := 33_554_433
+-- `2^25 + 32` so the final 32 bytes have zero overlap with chunk 1 even on `< 5.18` kernels.
+private def multiChunkLen : Nat := 33_554_464
 
 private def hasNonZero (bs : ByteArray) (start stop : Nat) : Bool :=
   (bs.extract start stop).data.any (· != 0)
@@ -70,11 +72,6 @@ private def runSuite (seed : UInt64) (steps : Nat) : IO Unit := do
     if n == 65536 && !hasNonZero bs (bs.size - 32) bs.size then
       throw (IO.userError s!"edge[{i}] seed={seed}: final 32 bytes of 65536-byte read were zero")
     state := next
-  let (nextBig, big?) ← checkCall "multi_chunk" seed state multiChunkLen
-  let big := big?.getD ByteArray.empty
-  if !hasNonZero big 0 32 || !hasNonZero big (big.size - 32) big.size then
-    throw (IO.userError s!"multi_chunk seed={seed}: first or last 32 bytes were all zeros")
-  state := nextBig
   for huge in invalidLengths do
     let (next, _) ← checkCall "invalid" seed state huge
     state := next
@@ -84,6 +81,21 @@ private def runSuite (seed : UInt64) (steps : Nat) : IO Unit := do
     rng := nextRng
     let (next, _) ← checkCall s!"step[{i}]" seed state n
     state := next
+  -- Run at the end so the 32 MiB buffer is not retained in `State.seen` across the loop.
+  -- `rawGetrandom` routes through `SYS_getrandom` so `SIGALRM` triggers real kernel short reads.
+  let mut sawSig := false
+  for attempt in [:4] do
+    let ((nextBig, big?), hits) ← withSigalrm 50_000 (rawGetrandom := true) do
+      checkCall s!"multi_chunk[{attempt}]" seed state multiChunkLen
+    let big := big?.getD ByteArray.empty
+    if !hasNonZero big 0 32 || !hasNonZero big (big.size - 32) big.size then
+      throw (IO.userError s!"multi_chunk[{attempt}] seed={seed}: first or last 32 bytes were zero")
+    state := nextBig
+    if hits > 0 then
+      sawSig := true
+      break
+  if !sawSig then
+    throw (IO.userError s!"multi_chunk seed={seed}: 0 SIGALRM deliveries across 4 attempts")
 
 /-- Registered fuzz suite for `LeanSwe.Io.Random`. -/
 def suite : FuzzSuite := { name := "random", run := runSuite }

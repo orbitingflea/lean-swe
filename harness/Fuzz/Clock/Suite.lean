@@ -1,4 +1,5 @@
 import Fuzz.Common.Rng
+import Fuzz.Common.SigPump
 import Fuzz.Common.Suite
 import LeanSwe.Io.Clock.Interface
 import LeanSweProofs.Io.Clock.Model
@@ -9,9 +10,6 @@ import Std.Time
 namespace Fuzz.Clock
 
 open Fuzz.Common LeanSwe.Io.Clock LeanSweProofs.Io.Clock
-
-@[extern "leanswe_fuzz_clock_alrm_start"] private opaque alrmStart : IO Unit
-@[extern "leanswe_fuzz_clock_alrm_stop"] private opaque alrmStop : IO UInt32
 
 -- Linux `asm-generic/errno-base.h` value (`x86_64` and `aarch64`).
 private def einvalCode : UInt32 := 22
@@ -103,24 +101,18 @@ private def runClock (seed : UInt64) (steps : Nat) : IO Unit := do
     if dm * 2 < lo || dm > hi * 2 then
       throw <| IO.userError s!"seed={seed}: mono delta mismatch dm={dm} ref=[{lo}, {hi}]"
   | _, _ => throw <| IO.userError s!"seed={seed}: unexpected mono outcome"
-  -- Verify `TIMER_ABSTIME` sleep finishes promptly under rapid `SIGALRM` (`50` us) interruption.
+  -- Verify `TIMER_ABSTIME` sleep finishes promptly under rapid `SIGALRM` (`20` us) interruption.
   let eintrReq : UInt64 := 20_000_000
-  alrmStart
-  let (eintrRes, hits) ←
-    try
-      let t0 ← IO.monoNanosNow
-      let (rsE, _) ← execStep rs seed "edge_eintr" (.sleep eintrReq)
-      let t1 ← IO.monoNanosNow
-      let h ← alrmStop
-      pure ((rsE, t1 - t0), h)
-    catch e =>
-      let _ ← alrmStop
-      throw e
-  rs := eintrRes.1
+  let ((rsE, elapsed), hits) ← withSigalrm 20_000 do
+    let t0 ← IO.monoNanosNow
+    let (rs', _) ← execStep rs seed "edge_eintr" (.sleep eintrReq)
+    let t1 ← IO.monoNanosNow
+    pure (rs', t1 - t0)
+  rs := rsE
   if hits == 0 then
     throw <| IO.userError s!"seed={seed}: edge_eintr recorded 0 SIGALRM deliveries"
-  if eintrRes.2 > 1_000_000_000 then
-    throw <| IO.userError s!"seed={seed}: edge_eintr livelock elapsed={eintrRes.2}ns hits={hits}"
+  if elapsed > 1_000_000_000 then
+    throw <| IO.userError s!"seed={seed}: edge_eintr livelock elapsed={elapsed}ns hits={hits}"
   let mut r := Rng.seed seed
   for idx in [:steps] do
     let (op, r') := pickOp r
