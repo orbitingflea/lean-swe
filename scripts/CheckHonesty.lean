@@ -43,23 +43,10 @@ private def isCompilerCtorIdx (env : Environment) (modIdx : Nat) (c : ConstantIn
     !c.isUnsafe && (Lean.declRangeExt.find? env c.name).isNone && isSameModInduct env modIdx p
   | _, _ => false
 
-private def constRefs (ci : ConstantInfo) : Array Name :=
-  let valUsed := match ci with
-    | .defnInfo v => v.value.getUsedConstants
-    | .thmInfo v => v.value.getUsedConstants
-    | .opaqueInfo v => v.value.getUsedConstants
-    | _ => #[]
-  let extra : Array Name := match ci with
-    | .ctorInfo v => #[v.induct]
-    | .recInfo v => v.all.toArray
-    | .inductInfo v => (v.all ++ v.ctors).toArray
-    | _ => #[]
-  ci.type.getUsedConstants ++ valUsed ++ extra
-
 private def findBadAxiom (env : Environment) (root : ConstantInfo) :
     StateM (Std.HashSet Name) (Option Name) := do
   let safe ← get
-  let mut work := constRefs root
+  let mut work := AuditCommon.constRefs root
   let mut seen : Std.HashSet Name := {}
   let mut bad? : Option Name := none
   while !work.isEmpty && bad?.isNone do
@@ -73,7 +60,7 @@ private def findBadAxiom (env : Environment) (root : ConstantInfo) :
     if ci matches .axiomInfo _ then
       bad? := some cur
       break
-    for u in constRefs ci do
+    for u in AuditCommon.constRefs ci do
       if !seen.contains u && !safe.contains u then work := work.push u
   if bad?.isSome then return bad?
   modify fun s => seen.fold (init := s) fun acc n => acc.insert n

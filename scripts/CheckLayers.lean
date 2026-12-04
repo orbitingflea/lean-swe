@@ -5,7 +5,8 @@ Verify module-layer isolation and cross-package import boundaries across compile
 and `LeanSweProofs` modules. Enforces one-way Layer 1 / Layer 2 separation, no non-root
 umbrella imports, no cross-package `import all`, declared package membership (allowing the
 package-independent `LeanSweProofs.World` namespace for Layer 2 only), within-package import DAG,
-manifest-declared cross-package imports, and no cross-package `Model` leaks.
+manifest-declared cross-package imports, no `LeanSwe.Pure.*` dependencies on or imports of
+`LeanSwe.Io.*`, and no cross-package `Model` leaks.
 -/
 
 open Lean
@@ -96,6 +97,8 @@ private def checkDirectImport (pkgs : Array Name)
     else match pkgM?, pkgT? with
       | some pkgM, some pkgT =>
         if pkgM == pkgT then none
+        else if AuditCommon.isPurePkg pkgM && AuditCommon.isIoPkg pkgT then
+          some s!"FORBIDDEN_PURE_TO_IO_IMPORT: {m} -> {t}"
         else if !(transDeps.get? pkgM |>.map (·.contains pkgT)).getD false then
           some s!"UNDECLARED_CROSS_DEP: {m} -> {t} ({pkgT} not in {pkgM} deps)"
         else
@@ -142,6 +145,11 @@ private def checkEnv (env : Environment) (manifest : Std.HashMap Name AuditCommo
   for h : i in [0 : n] do
     idxMap := idxMap.insert env.header.moduleNames[i] i
   let mut errors : Array String := #[]
+  for p in pkgs do
+    if AuditCommon.isPurePkg p then
+      for d in (manifest.getD p {}).deps do
+        if AuditCommon.isIoPkg d then
+          errors := errors.push s!"FORBIDDEN_PURE_TO_IO_DEP: {p} -> {d}"
   let mut modCount : Nat := 0
   for h : i in [0 : n] do
     let m := env.header.moduleNames[i]
