@@ -17,7 +17,7 @@ private opaque runProbe (exe seed idx : @& String) (stdin : @& ByteArray)
 private opaque runFifo (exe seed : @& String) (cutBytes : UInt32) :
     IO (UInt32 × ByteArray × ByteArray)
 @[extern "leanswe_fuzz_stdio_run_pty"]
-private opaque runPty (exe seed : @& String) (wantLen stallMs : UInt32) :
+private opaque runPty (exe seed : @& String) (stallMs : UInt32) :
     IO (UInt32 × Bool × UInt32 × UInt32 × ByteArray)
 @[extern "leanswe_fuzz_stdio_run_tcp_errq"]
 private opaque runTcpErrq (exe seed : @& String) (isWrite : Bool) (input : @& ByteArray)
@@ -320,7 +320,7 @@ private def checkBackoff (exe : String) (seed : UInt64) : IO Unit := do
   let wPayload := backoffPayload seed 0x5354414c stallWriteSize
   let rPayload := backoffPayload seed 0x54435052 stallReadSize
   let w0 : World := { procs := ProcsState.single 0 {} }
-  let ptyRes ← runPty exe (toString seed) stallWriteSize.toUInt32 backoffStallMs
+  let ptyRes ← runPty exe (toString seed) backoffStallMs
   checkBackoffRes s!"seed={seed} pty_write" wPayload none ptyRes
   if (step w0 (.writeStdout wPayload) .written).isNone then
     throw (IO.userError s!"seed={seed} pty_write: model mismatch")
@@ -328,8 +328,6 @@ private def checkBackoff (exe : String) (seed : UInt64) : IO Unit := do
   checkBackoffRes s!"seed={seed} tcp_errq_read" rPayload (some 1) tcpReadRes
   let tcpWriteRes ← runTcpErrq exe (toString seed) true ByteArray.empty backoffStallMs
   checkBackoffRes s!"seed={seed} tcp_errq_write" wPayload (some 1) tcpWriteRes
-  if (step w0 (.writeStdout wPayload) .written).isNone then
-    throw (IO.userError s!"seed={seed} tcp_errq_write: model mismatch")
 
 private def runStdio (seed : UInt64) (steps : Nat) : IO Unit := do
   let exe := ((← IO.appDir) / "leanswe-stdio-probe").toString
