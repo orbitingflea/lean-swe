@@ -34,6 +34,10 @@
       "deps": [],
       "external_boundary": false
     },
+    "LeanSwe.Pure.NumParse": {
+      "deps": [],
+      "external_boundary": false
+    },
     "LeanSwe.Pure.Uuid": {
       "deps": [],
       "external_boundary": false
