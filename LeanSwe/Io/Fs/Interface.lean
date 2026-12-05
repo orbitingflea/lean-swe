@@ -9,8 +9,10 @@ no `"//"`, no `"."` or `".."` segment, and every segment between `1` and `255` b
 operations (`mkdir`, `unlink`, `rmdir`, `symlink` on `linkPath`, and both arguments of `rename`)
 also reject `"/"`. The `target` argument of `symlink` stores opaque raw bytes and must be `1` to
 `4095` bytes long with no NUL byte; relative paths, trailing `'/'`, `"//"`, `"."`, `".."`, and
-segments longer than `255` bytes are accepted. Invalid paths or targets return
-`.error .invalidInput` with unchanged filesystem state.
+segments longer than `255` bytes are accepted. `chmod` requires `mode <= 0o7777` (higher bits
+return `.error .invalidInput` with unchanged state before calling `chmod(2)`), accepts `"/"` as a
+valid path subject to ownership or privilege, and follows symlinks including the final component.
+Invalid paths or targets return `.error .invalidInput` with unchanged filesystem state.
 
 Modeled outcomes return `Except FsError`. Fatal host, quota, mount, and link-limit errors
 (`ENOMEM`, `ENOSPC`, `EDQUOT`, `EIO`, `EMFILE`, `ENFILE`, `EFAULT`, `EROFS`, `ETXTBSY`, `EFBIG`,
@@ -70,6 +72,9 @@ private opaque rawSymlink (target : @& ByteArray) (linkPath : @& ByteArray) :
 @[extern "leanswe_fs_read_link"]
 private opaque rawReadLink (path : @& ByteArray) : IO (Except FsError ByteArray)
 
+@[extern "leanswe_fs_chmod"]
+private opaque rawChmod (path : @& ByteArray) (mode : UInt32) : IO (Except FsError Unit)
+
 /-- Return the process working directory as raw absolute path bytes. -/
 def cwd : IO (Except FsError ByteArray) := rawCwd
 
@@ -108,5 +113,9 @@ def symlink (target linkPath : ByteArray) : IO (Except FsError Unit) :=
 /-- Read the raw target bytes stored in the symbolic link at canonical absolute `path`. -/
 def readLink (path : ByteArray) : IO (Except FsError ByteArray) :=
   rawReadLink path
+
+/-- Set the 12-bit permission and special mode bits (`mode <= 0o7777`) of `path`, following symlinks. -/
+def chmod (path : ByteArray) (mode : UInt32) : IO (Except FsError Unit) :=
+  rawChmod path mode
 
 end LeanSwe.Io.Fs

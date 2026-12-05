@@ -449,3 +449,10 @@ LEAN_EXPORT lean_obj_res leanswe_fs_read_link(b_lean_obj_arg path_obj) {
     cap = next_cap;
   }
 }
+
+LEAN_EXPORT lean_obj_res leanswe_fs_chmod(b_lean_obj_arg path_obj, uint32_t mode) {
+  char pbuf[FS_PATH_LIMIT];
+  if (mode > 07777u || !validate_abs_path(path_obj, pbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  if (chmod(pbuf, (mode_t)mode) != 0) return map_errno(errno, MAP_NONE);
+  return mk_ok(lean_box(0));
+}
