@@ -1,18 +1,25 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <lean/lean.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/net_tstamp.h>
+#endif
 
 typedef struct { uint8_t *data; size_t len, cap; } buf_t;
 
@@ -45,14 +52,8 @@ static lean_obj_res mk_run_res(int err, int st, const buf_t *b0, const buf_t *b1
   return lean_io_result_mk_ok(ret);
 }
 
-static int drain_pipe(int *fd, buf_t *b, size_t cut) {
-  uint8_t tmp[8192];
-  size_t want = (cut > 0 && cut > b->len && cut - b->len < sizeof tmp) ? cut - b->len : sizeof tmp;
-  ssize_t got;
-  do { got = read(*fd, tmp, want); } while (got < 0 && errno == EINTR);
-  if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
-  if (got <= 0) { int e = got < 0 ? errno : 0; close_fd(fd); return e; }
-  size_t n = (size_t)got;
+static int buf_append(buf_t *b, const uint8_t *src, size_t n) {
+  if (n == 0) return 0;
   if (n > SIZE_MAX - b->len) return ENOMEM;
   if (b->len + n > b->cap) {
     size_t cap = b->cap ? b->cap : 4096;
@@ -61,8 +62,20 @@ static int drain_pipe(int *fd, buf_t *b, size_t cut) {
     if (!p) return ENOMEM;
     b->data = p; b->cap = cap;
   }
-  memcpy(b->data + b->len, tmp, n);
+  memcpy(b->data + b->len, src, n);
   b->len += n;
+  return 0;
+}
+
+static int drain_pipe(int *fd, buf_t *b, size_t cut) {
+  uint8_t tmp[8192];
+  size_t want = (cut > 0 && cut > b->len && cut - b->len < sizeof tmp) ? cut - b->len : sizeof tmp;
+  ssize_t got;
+  do { got = read(*fd, tmp, want); } while (got < 0 && errno == EINTR);
+  if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+  if (got <= 0) { int e = got < 0 ? errno : 0; close_fd(fd); return e; }
+  int err = buf_append(b, tmp, (size_t)got);
+  if (err != 0) return err;
   if (cut > 0 && b->len >= cut) close_fd(fd);
   return 0;
 }
@@ -277,3 +290,391 @@ cleanup:
   free(ob[0].data); free(ob[1].data);
   return ret;
 }
+
+static int64_t mono_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void sleep_ms(uint32_t ms) {
+  struct timespec dl;
+  if (clock_gettime(CLOCK_MONOTONIC, &dl) != 0) return;
+  dl.tv_sec += (time_t)(ms / 1000u);
+  long nsec = dl.tv_nsec + (long)(ms % 1000u) * 1000000L;
+  if (nsec >= 1000000000L) { dl.tv_sec += 1; nsec -= 1000000000L; }
+  dl.tv_nsec = nsec;
+  while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &dl, NULL) == EINTR) {}
+}
+
+static int set_nonblock(int fd) {
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) return errno;
+  return 0;
+}
+
+static uint32_t rusage_cpu_ms(const struct rusage *ru) {
+  uint64_t us = (uint64_t)ru->ru_utime.tv_sec * 1000000ULL + (uint64_t)ru->ru_utime.tv_usec +
+                (uint64_t)ru->ru_stime.tv_sec * 1000000ULL + (uint64_t)ru->ru_stime.tv_usec;
+  uint64_t ms = (us + 999ULL) / 1000ULL;
+  return ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
+}
+
+static lean_obj_res mk_wait_res(
+    int err, int st, int stalled, uint32_t cpu_ms, uint32_t errq, const buf_t *b) {
+  if (err) return mk_err(err);
+  lean_obj_res p4 = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(p4, 0, lean_box_uint32(errq));
+  lean_ctor_set(p4, 1, to_bytes(b));
+  lean_obj_res p3 = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(p3, 0, lean_box_uint32(cpu_ms));
+  lean_ctor_set(p3, 1, p4);
+  lean_obj_res p2 = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(p2, 0, lean_box(stalled ? 1u : 0u));
+  lean_ctor_set(p2, 1, p3);
+  lean_obj_res ret = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(ret, 0, lean_box_uint32(exit_code(st)));
+  lean_ctor_set(ret, 1, p2);
+  return lean_io_result_mk_ok(ret);
+}
+
+static int wait_ready_byte(int fd, int64_t timeout_ms) {
+  int64_t end = mono_ms() + timeout_ms;
+  for (;;) {
+    int64_t rem = end - mono_ms();
+    if (rem <= 0) return ETIMEDOUT;
+    struct pollfd pf = { fd, POLLIN, 0 };
+    int rc = poll(&pf, 1, (int)(rem > INT_MAX ? INT_MAX : rem));
+    if (rc < 0) { if (errno == EINTR) continue; return errno; }
+    if (rc == 0) return ETIMEDOUT;
+    uint8_t ch = 0;
+    ssize_t got;
+    do { got = read(fd, &ch, 1); } while (got < 0 && errno == EINTR);
+    if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+    return (got == 1 && ch == (uint8_t)'R') ? 0 : (got < 0 ? errno : EIO);
+  }
+}
+
+static int drain_skip(int *fd, buf_t *b, size_t *skip, uint8_t fill) {
+  uint8_t tmp[8192];
+  for (;;) {
+    ssize_t got;
+    do { got = read(*fd, tmp, sizeof tmp); } while (got < 0 && errno == EINTR);
+    if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    if (got <= 0) { int e = got < 0 ? errno : 0; close_fd(fd); return e; }
+    size_t n = (size_t)got, off = 0;
+    if (*skip > 0) {
+      size_t take = n < *skip ? n : *skip;
+      for (size_t i = 0; i < take; i++) if (tmp[i] != fill) return EPROTO;
+      *skip -= take;
+      off = take;
+    }
+    int err = buf_append(b, tmp + off, n - off);
+    if (err != 0) return err;
+  }
+}
+
+static int prefill_fd(int fd, int is_sock, uint8_t fill_byte, size_t *written) {
+  uint8_t fill[4096];
+  memset(fill, fill_byte, sizeof fill);
+  for (int round = 0; round < 8; round++) {
+    size_t added = 0;
+    for (;;) {
+      ssize_t n = is_sock ? send(fd, fill, sizeof fill, MSG_NOSIGNAL)
+                          : write(fd, fill, sizeof fill);
+      if (n > 0) { added += (size_t)n; *written += (size_t)n; continue; }
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+      return n < 0 ? errno : EIO;
+    }
+    sleep_ms(10);
+    if (added == 0 && round > 0) break;
+  }
+  return 0;
+}
+
+static pid_t spawn_stdio_child(
+    const char *exe, const char *seed_s, const char *mode, int in_fd, int out_fd, int err_fd) {
+  pid_t pid = fork();
+  if (pid != 0) return pid;
+  int want[3] = { in_fd, out_fd, err_fd }, tmp[3] = { -1, -1, -1 };
+  for (int i = 0; i < 3; i++) {
+    if (want[i] < 0) {
+      int fd;
+      do { fd = open("/dev/null", i == 0 ? O_RDONLY : O_WRONLY); } while (fd < 0 && errno == EINTR);
+      if (fd < 0) _exit(126);
+      tmp[i] = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+      close(fd);
+    } else {
+      tmp[i] = fcntl(want[i], F_DUPFD_CLOEXEC, 3);
+    }
+    if (tmp[i] < 0) _exit(126);
+  }
+  for (int i = 0; i < 3; i++) if (dup2(tmp[i], i) != i) _exit(126);
+  char *argv[4] = { (char *)exe, (char *)seed_s, (char *)mode, NULL };
+  execv(exe, argv);
+  _exit(127);
+}
+
+static void reap_child(pid_t pid, int *reaped, int *st, struct rusage *ru, int *err) {
+  if (pid <= 0 || *reaped) return;
+  if (*err != 0) (void)kill(pid, SIGKILL);
+  while (wait4(pid, st, 0, ru) < 0) {
+    if (errno != EINTR) { if (*err == 0) *err = errno; return; }
+  }
+  *reaped = 1;
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_pty(
+    b_lean_obj_arg exe_o, b_lean_obj_arg seed_o, uint32_t want_len, uint32_t stall_ms) {
+  const char *exe = lean_string_cstr(exe_o), *seed_s = lean_string_cstr(seed_o);
+  if (bad_str(exe_o, exe) || bad_str(seed_o, seed_s)) return mk_err(EINVAL);
+  int m = -1, s = -1, rdy[2] = { -1, -1 }, err = 0, st = 0, reaped = 0, stalled = 0;
+  pid_t pid = -1;
+  struct rusage ru;
+  memset(&ru, 0, sizeof ru);
+  buf_t ob = { 0 };
+  char slave_path[128];
+  m = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+  if (m < 0 || grantpt(m) != 0 || unlockpt(m) != 0 ||
+      ptsname_r(m, slave_path, sizeof slave_path) != 0) {
+    err = errno ? errno : EIO; goto cleanup;
+  }
+  do { s = open(slave_path, O_RDWR | O_NOCTTY | O_CLOEXEC); } while (s < 0 && errno == EINTR);
+  if (s < 0) { err = errno; goto cleanup; }
+  struct termios tio;
+  if (tcgetattr(s, &tio) != 0) { err = errno; goto cleanup; }
+  cfmakeraw(&tio);
+  if (tcsetattr(s, TCSANOW, &tio) != 0) { err = errno; goto cleanup; }
+  close_fd(&s);
+  if ((err = set_nonblock(m)) != 0) goto cleanup;
+  size_t skip = 0;
+  if ((err = prefill_fd(m, 0, 0x55u, &skip)) != 0) goto cleanup;
+  if (pipe(rdy) != 0 || fcntl(rdy[0], F_SETFD, FD_CLOEXEC) != 0 ||
+      fcntl(rdy[1], F_SETFD, FD_CLOEXEC) != 0) {
+    err = errno; goto cleanup;
+  }
+  pid = spawn_stdio_child(exe, seed_s, "stall_write", -1, m, rdy[1]);
+  if (pid < 0) { err = errno; goto cleanup; }
+  close_fd(&rdy[1]);
+  err = wait_ready_byte(rdy[0], 5000);
+  close_fd(&rdy[0]);
+  if (err != 0) goto cleanup;
+  sleep_ms(stall_ms);
+  pid_t w = wait4(pid, &st, WNOHANG, &ru);
+  if (w == 0) stalled = 1;
+  else if (w == pid) reaped = 1;
+  else { err = errno; goto cleanup; }
+  do {
+    s = open(slave_path, O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+  } while (s < 0 && errno == EINTR);
+  if (s < 0) { err = errno; goto cleanup; }
+  int64_t deadline = mono_ms() + 5000;
+  while (err == 0 && s >= 0) {
+    err = drain_skip(&s, &ob, &skip, 0x55u);
+    if (err != 0 || s < 0) break;
+    if (!reaped) {
+      w = wait4(pid, &st, WNOHANG, &ru);
+      if (w == pid) reaped = 1;
+      else if (w < 0 && errno != EINTR) { err = errno; break; }
+    }
+    if (reaped && skip == 0 && ob.len >= (size_t)want_len) {
+      err = drain_skip(&s, &ob, &skip, 0x55u);
+      break;
+    }
+    if (mono_ms() >= deadline) { err = ETIMEDOUT; break; }
+    struct pollfd pf = { s, POLLIN, 0 };
+    if (poll(&pf, 1, 10) < 0 && errno != EINTR) { err = errno; break; }
+  }
+cleanup:
+  reap_child(pid, &reaped, &st, &ru, &err);
+  close_fd(&rdy[0]); close_fd(&rdy[1]); close_fd(&s); close_fd(&m);
+  lean_obj_res ret = mk_wait_res(err, st, stalled, rusage_cpu_ms(&ru), 0u, &ob);
+  free(ob.data);
+  return ret;
+}
+
+#if defined(__linux__) && defined(SO_TIMESTAMPING)
+static int tcp_loopback_pair(int small_buf, int *c_out, int *a_out) {
+  int ls = -1, c = -1, a = -1, err = 0, one = 1, sz = 4096;
+  ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (ls < 0) return errno;
+  if (setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0) { err = errno; goto fail; }
+  if (small_buf && setsockopt(ls, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz) != 0) {
+    err = errno; goto fail;
+  }
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof addr);
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t alen = sizeof addr;
+  if (bind(ls, (struct sockaddr *)&addr, alen) != 0 || listen(ls, 1) != 0 ||
+      getsockname(ls, (struct sockaddr *)&addr, &alen) != 0) {
+    err = errno; goto fail;
+  }
+  c = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (c < 0) { err = errno; goto fail; }
+  if (small_buf && setsockopt(c, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz) != 0) {
+    err = errno; goto fail;
+  }
+  while (connect(c, (struct sockaddr *)&addr, alen) != 0) {
+    if (errno != EINTR) { err = errno; goto fail; }
+  }
+  do { a = accept4(ls, NULL, NULL, SOCK_CLOEXEC); } while (a < 0 && errno == EINTR);
+  if (a < 0) { err = errno; goto fail; }
+  if (small_buf && setsockopt(a, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz) != 0) {
+    err = errno; goto fail;
+  }
+  close(ls);
+  *c_out = c; *a_out = a;
+  return 0;
+fail:
+  close_fd(&ls); close_fd(&c); close_fd(&a);
+  return err;
+}
+
+static int queue_tx_timestamp(int c, int a, int clear_opt) {
+  int ts = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_OPT_TSONLY;
+  if (setsockopt(c, SOL_SOCKET, SO_TIMESTAMPING, &ts, sizeof ts) != 0) return errno;
+  uint8_t tag = 0x54u, got = 0;
+  ssize_t n;
+  do { n = send(c, &tag, 1, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+  if (n != 1) return n < 0 ? errno : EIO;
+  do { n = recv(a, &got, 1, 0); } while (n < 0 && errno == EINTR);
+  if (n != 1 || got != tag) return n < 0 ? errno : EIO;
+  int64_t end = mono_ms() + 1000;
+  for (;;) {
+    int64_t rem = end - mono_ms();
+    if (rem <= 0) return ETIMEDOUT;
+    struct pollfd pf = { c, 0, 0 };
+    int rc = poll(&pf, 1, (int)(rem > INT_MAX ? INT_MAX : rem));
+    if (rc < 0) { if (errno == EINTR) continue; return errno; }
+    if (rc > 0 && (pf.revents & POLLERR)) break;
+  }
+  if (clear_opt) {
+    int zero = 0;
+    if (setsockopt(c, SOL_SOCKET, SO_TIMESTAMPING, &zero, sizeof zero) != 0) return errno;
+  }
+  return 0;
+}
+
+static uint32_t count_errqueue(int fd) {
+  uint32_t cnt = 0;
+  for (;;) {
+    uint8_t data[64], ctrl[512];
+    struct iovec iov = { data, sizeof data };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl;
+    msg.msg_controllen = sizeof ctrl;
+    ssize_t n = recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT);
+    if (n < 0) { if (errno == EINTR) continue; break; }
+    cnt++;
+  }
+  return cnt;
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_tcp_errq(
+    b_lean_obj_arg exe_o, b_lean_obj_arg seed_o, uint8_t is_write,
+    b_lean_obj_arg in_obj, uint32_t stall_ms) {
+  const char *exe = lean_string_cstr(exe_o), *seed_s = lean_string_cstr(seed_o);
+  if (bad_str(exe_o, exe) || bad_str(seed_o, seed_s)) return mk_err(EINVAL);
+  int c = -1, a = -1, rdy[2] = { -1, -1 }, outp[2] = { -1, -1 };
+  int err = 0, st = 0, reaped = 0, stalled = 0;
+  uint32_t errq = 0;
+  pid_t pid = -1;
+  struct rusage ru;
+  memset(&ru, 0, sizeof ru);
+  buf_t ob = { 0 };
+  size_t skip = 0;
+  if ((err = tcp_loopback_pair(is_write != 0, &c, &a)) != 0) goto cleanup;
+  if ((err = queue_tx_timestamp(c, a, is_write != 0)) != 0) goto cleanup;
+  if ((err = set_nonblock(c)) != 0) goto cleanup;
+  if (is_write && (err = prefill_fd(c, 1, 0x55u, &skip)) != 0) goto cleanup;
+  if (pipe(rdy) != 0 || fcntl(rdy[0], F_SETFD, FD_CLOEXEC) != 0 ||
+      fcntl(rdy[1], F_SETFD, FD_CLOEXEC) != 0) {
+    err = errno; goto cleanup;
+  }
+  if (!is_write && (pipe(outp) != 0 || fcntl(outp[0], F_SETFD, FD_CLOEXEC) != 0 ||
+      fcntl(outp[1], F_SETFD, FD_CLOEXEC) != 0)) {
+    err = errno; goto cleanup;
+  }
+  pid = spawn_stdio_child(exe, seed_s, is_write ? "stall_write" : "stall_read",
+      is_write ? -1 : c, is_write ? c : outp[1], rdy[1]);
+  if (pid < 0) { err = errno; goto cleanup; }
+  close_fd(&rdy[1]);
+  close_fd(&outp[1]);
+  err = wait_ready_byte(rdy[0], 5000);
+  close_fd(&rdy[0]);
+  if (err != 0) goto cleanup;
+  sleep_ms(stall_ms);
+  pid_t w = wait4(pid, &st, WNOHANG, &ru);
+  if (w == 0) stalled = 1;
+  else if (w == pid) reaped = 1;
+  else { err = errno; goto cleanup; }
+  if ((err = set_nonblock(a)) != 0) goto cleanup;
+  int64_t deadline = mono_ms() + 5000;
+  if (is_write) {
+    int shut = 0;
+    if (reaped) { (void)shutdown(c, SHUT_WR); shut = 1; }
+    while (err == 0 && a >= 0) {
+      err = drain_skip(&a, &ob, &skip, 0x55u);
+      if (err != 0 || a < 0) break;
+      if (!reaped) {
+        w = wait4(pid, &st, WNOHANG, &ru);
+        if (w == pid) { reaped = 1; if (!shut) { (void)shutdown(c, SHUT_WR); shut = 1; } }
+        else if (w < 0 && errno != EINTR) { err = errno; break; }
+      }
+      if (mono_ms() >= deadline) { err = ETIMEDOUT; break; }
+      struct pollfd pf = { a, POLLIN, 0 };
+      if (poll(&pf, 1, 10) < 0 && errno != EINTR) { err = errno; break; }
+    }
+  } else {
+    if ((err = set_nonblock(outp[0])) != 0) goto cleanup;
+    const uint8_t *in_ptr = lean_sarray_cptr(in_obj);
+    size_t in_len = lean_sarray_size(in_obj), in_off = 0;
+    if (in_len == 0) { (void)shutdown(a, SHUT_WR); close_fd(&a); }
+    while (err == 0 && (a >= 0 || outp[0] >= 0)) {
+      if (mono_ms() >= deadline) { err = ETIMEDOUT; break; }
+      struct pollfd pf[2];
+      nfds_t nf = 0;
+      if (a >= 0) pf[nf++] = (struct pollfd){ a, POLLOUT, 0 };
+      if (outp[0] >= 0) pf[nf++] = (struct pollfd){ outp[0], POLLIN, 0 };
+      if (poll(pf, nf, 10) < 0) { if (errno != EINTR) err = errno; continue; }
+      for (nfds_t i = 0; i < nf && err == 0; i++) {
+        if (pf[i].fd == a && (pf[i].revents & (POLLOUT | POLLERR | POLLHUP))) {
+          ssize_t put;
+          do {
+            put = send(a, in_ptr + in_off, in_len - in_off, MSG_NOSIGNAL);
+          } while (put < 0 && errno == EINTR);
+          if (put < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) err = errno;
+          } else if ((in_off += (size_t)put) == in_len) {
+            (void)shutdown(a, SHUT_WR);
+            close_fd(&a);
+          }
+        } else if (pf[i].fd == outp[0] && (pf[i].revents & (POLLIN | POLLERR | POLLHUP))) {
+          err = drain_pipe(&outp[0], &ob, 0);
+        }
+      }
+    }
+  }
+cleanup:
+  reap_child(pid, &reaped, &st, &ru, &err);
+  if (err == 0 && c >= 0) errq = count_errqueue(c);
+  close_fd(&rdy[0]); close_fd(&rdy[1]); close_fd(&outp[0]); close_fd(&outp[1]);
+  close_fd(&a); close_fd(&c);
+  lean_obj_res ret = mk_wait_res(err, st, stalled, rusage_cpu_ms(&ru), errq, &ob);
+  free(ob.data);
+  return ret;
+}
+#else
+LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_tcp_errq(
+    b_lean_obj_arg exe_o, b_lean_obj_arg seed_o, uint8_t is_write,
+    b_lean_obj_arg in_obj, uint32_t stall_ms) {
+  (void)exe_o; (void)seed_o; (void)is_write; (void)in_obj; (void)stall_ms;
+  return mk_err(ENOTSUP);
+}
+#endif

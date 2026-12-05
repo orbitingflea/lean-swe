@@ -10,17 +10,46 @@
 #include <unistd.h>
 
 #define LEANSWE_STDIO_READ_CAP 65536u
+#define LEANSWE_NSEC_PER_SEC 1000000000L
+#define LEANSWE_WAIT_INIT_NS 100000L
+#define LEANSWE_WAIT_CAP_NS 16000000L
+
+_Static_assert(sizeof(time_t) == sizeof(int64_t) && (time_t)-1 < 0, "64-bit signed time_t");
 
 static lean_obj_res mk_err(int err) {
   return lean_io_result_mk_error(lean_decode_io_error(err != 0 ? err : EIO, NULL));
 }
 
-static int wait_fd(int fd, short events) {
+static int wait_fd(int fd, short events, long *backoff_ns) {
+  if (*backoff_ns > 0) {
+    struct timespec dl;
+    if (clock_gettime(CLOCK_MONOTONIC, &dl) == 0 && dl.tv_sec >= 0 &&
+        dl.tv_nsec >= 0 && dl.tv_nsec < LEANSWE_NSEC_PER_SEC) {
+      long nsec = dl.tv_nsec + *backoff_ns;
+      if (nsec >= LEANSWE_NSEC_PER_SEC) {
+        if (dl.tv_sec < (time_t)INT64_MAX) {
+          dl.tv_sec += 1;
+          dl.tv_nsec = nsec - LEANSWE_NSEC_PER_SEC;
+        } else {
+          dl.tv_nsec = LEANSWE_NSEC_PER_SEC - 1;
+        }
+      } else {
+        dl.tv_nsec = nsec;
+      }
+      while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &dl, NULL) == EINTR) {}
+    }
+  }
   struct pollfd pfd = { fd, events, 0 };
   int rc;
-  do { rc = poll(&pfd, 1, -1); } while (rc < 0 && errno == EINTR);
+  do {
+    pfd.revents = 0;
+    rc = poll(&pfd, 1, -1);
+  } while (rc < 0 && errno == EINTR);
   if (rc < 0) return errno != 0 ? errno : EIO;
+  if (rc == 0) return EIO;
   if (pfd.revents & POLLNVAL) return EBADF;
+  *backoff_ns = *backoff_ns == 0 ? LEANSWE_WAIT_INIT_NS
+    : (*backoff_ns < LEANSWE_WAIT_CAP_NS / 2 ? *backoff_ns * 2 : LEANSWE_WAIT_CAP_NS);
   return 0;
 }
 
@@ -34,13 +63,14 @@ LEAN_EXPORT lean_obj_res leanswe_stdio_read_stdin(b_lean_obj_arg max_obj) {
   lean_obj_res buf_obj = lean_alloc_sarray(1, cap, cap);
   uint8_t *buf = lean_sarray_cptr(buf_obj);
   ssize_t got;
+  long backoff_ns = 0;
   for (;;) {
     got = read(STDIN_FILENO, buf, cap);
     if (got >= 0) break;
     int err = errno;
     if (err == EINTR) continue;
     if (err == EAGAIN || err == EWOULDBLOCK) {
-      int werr = wait_fd(STDIN_FILENO, POLLIN);
+      int werr = wait_fd(STDIN_FILENO, POLLIN, &backoff_ns);
       if (werr == 0) continue;
       err = werr;
     }
@@ -72,6 +102,7 @@ LEAN_EXPORT lean_obj_res leanswe_stdio_write_fd(uint8_t is_stderr, b_lean_obj_ar
   }
   int err = 0, short_write = 0;
   size_t off = 0;
+  long backoff_ns = 0;
   while (off < len) {
     size_t chunk = len - off > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : len - off;
     ssize_t put = write(fd, buf + off, chunk);
@@ -79,7 +110,7 @@ LEAN_EXPORT lean_obj_res leanswe_stdio_write_fd(uint8_t is_stderr, b_lean_obj_ar
       int e = errno;
       if (e == EINTR) continue;
       if (e == EAGAIN || e == EWOULDBLOCK) {
-        int werr = wait_fd(fd, POLLOUT);
+        int werr = wait_fd(fd, POLLOUT, &backoff_ns);
         if (werr == 0) continue;
         e = werr;
       }
@@ -89,6 +120,7 @@ LEAN_EXPORT lean_obj_res leanswe_stdio_write_fd(uint8_t is_stderr, b_lean_obj_ar
     if (put == 0 || (size_t)put > chunk) { err = EIO; break; }
     if ((size_t)put < chunk) short_write = 1;
     off += (size_t)put;
+    backoff_ns = 0;
   }
   if ((err == EPIPE || short_write) && !was_pending) {
     struct timespec z = { 0, 0 };
