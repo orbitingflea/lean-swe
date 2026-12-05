@@ -16,6 +16,12 @@ private opaque runProbe (exe seed idx : @& String) (stdin : @& ByteArray)
 @[extern "leanswe_fuzz_stdio_run_fifo"]
 private opaque runFifo (exe seed : @& String) (cutBytes : UInt32) :
     IO (UInt32 × ByteArray × ByteArray)
+@[extern "leanswe_fuzz_stdio_run_pty"]
+private opaque runPty (exe seed : @& String) (wantLen stallMs : UInt32) :
+    IO (UInt32 × Bool × UInt32 × UInt32 × ByteArray)
+@[extern "leanswe_fuzz_stdio_run_tcp_errq"]
+private opaque runTcpErrq (exe seed : @& String) (isWrite : Bool) (input : @& ByteArray)
+    (stallMs : UInt32) : IO (UInt32 × Bool × UInt32 × UInt32 × ByteArray)
 
 private structure Case where
   stdin : ByteArray := ByteArray.empty
@@ -146,6 +152,15 @@ private def fifoPayload (seed : UInt64) : ByteArray :=
   let (pat, _) := (Rng.seed (seed ^^^ 0x4649464f)).nextBytes 251
   repPat pat 2097152
 
+private def backoffPayload (seed salt : UInt64) (n : Nat) : ByteArray :=
+  let (pat, _) := (Rng.seed (seed ^^^ salt)).nextBytes 251
+  repPat pat n
+
+private def stallWriteSize : Nat := 65536
+private def stallReadSize : Nat := 8192
+private def backoffStallMs : UInt32 := 200
+private def maxBackoffCpuMs : UInt32 := 50
+
 private def ebadfCode : UInt32 := 9
 private def epipeCode : UInt32 := 32
 
@@ -204,6 +219,19 @@ def probeMain (args : List String) : IO UInt32 := do
     catch e =>
       if !matchesClosedErrno .epipe e then return 11
       return if (← sigpipeState) == 0 then 1 else 5
+  if iStr == "stall_write" then
+    initSigpipe 0
+    writeStderr "R".toUTF8
+    writeStdout (backoffPayload sNat.toUInt64 0x5354414c stallWriteSize)
+    return if (← sigpipeState) == 0 then 0 else 5
+  if iStr == "stall_read" then
+    initSigpipe 0
+    writeStderr "R".toUTF8
+    repeat
+      let chunk ← readStdin 4096
+      if chunk.isEmpty then break
+      writeStdout chunk
+    return if (← sigpipeState) == 0 then 0 else 5
   let some idx := iStr.toNat? | return 3
   let c := buildCase sNat.toUInt64 idx
   let sigMode : UInt32 :=
@@ -276,6 +304,33 @@ private def checkFifo (exe : String) (seed : UInt64) : IO Unit := do
   if !sawWritten then
     throw (IO.userError s!"seed={seed} fifo: 0 of 24 trials hit mid-write reopen (.written)")
 
+private def checkBackoffRes (tag : String) (want : ByteArray) (wantErrq? : Option UInt32)
+    (res : UInt32 × Bool × UInt32 × UInt32 × ByteArray) : IO Unit := do
+  let (code, stalled, cpuMs, errq, got) := res
+  if code != 0 then throw (IO.userError s!"{tag}: probe exit {code}")
+  if !stalled then throw (IO.userError s!"{tag}: exited before {backoffStallMs}ms stall")
+  if cpuMs >= maxBackoffCpuMs then
+    throw (IO.userError s!"{tag}: cpu={cpuMs}ms >= {maxBackoffCpuMs}ms in {backoffStallMs}ms")
+  if let some exp := wantErrq? then
+    if errq != exp then throw (IO.userError s!"{tag}: errqueue count got={errq} exp={exp}")
+  if got != want then
+    throw (IO.userError s!"{tag}: byte mismatch got={got.size} exp={want.size}")
+
+private def checkBackoff (exe : String) (seed : UInt64) : IO Unit := do
+  let wPayload := backoffPayload seed 0x5354414c stallWriteSize
+  let rPayload := backoffPayload seed 0x54435052 stallReadSize
+  let w0 : World := { procs := ProcsState.single 0 {} }
+  let ptyRes ← runPty exe (toString seed) stallWriteSize.toUInt32 backoffStallMs
+  checkBackoffRes s!"seed={seed} pty_write" wPayload none ptyRes
+  if (step w0 (.writeStdout wPayload) .written).isNone then
+    throw (IO.userError s!"seed={seed} pty_write: model mismatch")
+  let tcpReadRes ← runTcpErrq exe (toString seed) false rPayload backoffStallMs
+  checkBackoffRes s!"seed={seed} tcp_errq_read" rPayload (some 1) tcpReadRes
+  let tcpWriteRes ← runTcpErrq exe (toString seed) true ByteArray.empty backoffStallMs
+  checkBackoffRes s!"seed={seed} tcp_errq_write" wPayload (some 1) tcpWriteRes
+  if (step w0 (.writeStdout wPayload) .written).isNone then
+    throw (IO.userError s!"seed={seed} tcp_errq_write: model mismatch")
+
 private def runStdio (seed : UInt64) (steps : Nat) : IO Unit := do
   let exe := ((← IO.appDir) / "leanswe-stdio-probe").toString
   for idx in [:10 + (steps + 9) / 10] do
@@ -285,5 +340,6 @@ private def runStdio (seed : UInt64) (steps : Nat) : IO Unit := do
     if code != 0 then throw (IO.userError s!"seed={seed} case={idx}: probe exit {code}")
     checkParent s!"seed={seed} case={idx}" c gotOut gotErr
   checkFifo exe seed
+  checkBackoff exe seed
 def suite : FuzzSuite := { name := "stdio", run := runStdio }
 end Fuzz.Stdio
