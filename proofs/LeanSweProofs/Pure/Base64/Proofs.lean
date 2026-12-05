@@ -1647,7 +1647,12 @@ theorem reject_cross_alphabet :
 
 theorem reject_whitespace :
     decode "Zm9v\n" = none ∧ decode " Zm9v" = none ∧
-    decodeUrl "Zm9v\n" = none ∧ decodeUrl " Zm9v" = none := by decide +kernel
+    decode "Zm 9" = none ∧ decode "Zm\nv" = none ∧
+    decode "Zm\r9" = none ∧ decode "Zm\t9" = none ∧
+    decodeUrl "Zm9v\n" = none ∧ decodeUrl " Zm9v" = none ∧
+    decodeUrl "Zm 9" = none ∧ decodeUrl "Zm\nv" = none ∧
+    decodeUrl "Zm\r9" = none ∧ decodeUrl "Zm\t9" = none ∧
+    decodeUrl "Z " = none ∧ decodeUrl "Zm " = none := by decide +kernel
 
 theorem reject_non_ascii :
     decode "é" = none ∧ decode "Zmé" = none ∧ decode "Zm9é" = none ∧
@@ -1658,7 +1663,11 @@ theorem reject_bad_len_standard :
     decode "AA" = none ∧ decode "AAA" = none := by decide +kernel
 
 theorem reject_bad_len_urlSafe :
-    decodeUrl "!" = none ∧ decodeUrl "!!" = none ∧
-    decodeUrl "A" = none ∧ decodeUrl "AAAAA" = none := by decide +kernel
+    decodeUrl "!" = none ∧ decodeUrl "A" = none ∧
+    decodeUrl "AAAAA" = none := by decide +kernel
+
+theorem reject_invalid_char_urlSafe :
+    decodeUrl "!!" = none ∧ decodeUrl "!!!" = none ∧
+    decodeUrl "!!!!" = none := by decide +kernel
 
 end LeanSweProofs.Pure.Base64
