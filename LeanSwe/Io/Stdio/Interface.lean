@@ -8,8 +8,10 @@ Calls retry `EINTR` internally. On inherited `O_NONBLOCK` descriptors, calls wai
 and back off up to a cap on repeated `EAGAIN`. Under Lean `4.37`, descriptors `0`, `1`, and `2`
 closed at launch are remapped to `/dev/null` before user code runs. Unusable streams throw
 `IO.Error`, including wrong-direction descriptors, directory input, broken-pipe writes, and reset
-sockets. Clean EOF on `readStdin` returns an empty `ByteArray`. Writes to a Linux PTY master
-whose slave side is closed wait for a slave to reopen instead of throwing `IO.Error`.
+sockets. Clean EOF on `readStdin` returns an empty `ByteArray`. On a Linux PTY master whose slave
+side is closed, writes that fit in the kernel PTY buffer succeed immediately without waiting. Once
+the PTY buffer is full, writes wait instead of throwing `IO.Error`. They block, or back off on
+`EAGAIN` under `O_NONBLOCK`, until a slave reopens and drains enough buffer space.
 -/
 
 namespace LeanSwe.Io.Stdio
@@ -30,9 +32,10 @@ def readStdin (maxBytes : Nat) : IO ByteArray := rawReadStdin maxBytes
 /--
 Write all `bytes` to descriptor `1`. Empty input is a no-op. Each call blocks and drains
 thread-local `SIGPIPE` without changing process-wide signal handlers. On a Linux PTY master whose
-slave side is closed, `writeStdout` waits for a slave to reopen instead of throwing `IO.Error`.
-It backs off on `EAGAIN` when `O_NONBLOCK` is set and blocks otherwise. If a write fails partway
-through, a prefix of `bytes` may already have been written.
+slave side is closed, writes that fit in the kernel PTY buffer succeed immediately without
+waiting. Once the PTY buffer is full, `writeStdout` waits instead of throwing `IO.Error`. It
+blocks, or backs off on `EAGAIN` when `O_NONBLOCK` is set, until a slave reopens and drains enough
+buffer space. If a write fails partway through, a prefix of `bytes` may already have been written.
 -/
 def writeStdout (bytes : ByteArray) : IO Unit := rawWriteFd false bytes
 

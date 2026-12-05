@@ -327,23 +327,42 @@ static int measure_stall(
   *cpu_ms = 0u;
   clockid_t clk;
   struct timespec t0, t1;
+  int have_t0 = 0, have_t1 = 0, clk_err = 0;
   int rc = clock_getcpuclockid(pid, &clk);
-  if (rc != 0 && rc != ESRCH) return rc;
-  int have_t0 = 0;
   if (rc == 0) {
-    if (clock_gettime(clk, &t0) == 0) have_t0 = 1;
-    else if (errno != ESRCH) return errno ? errno : EIO;
+    if (clock_gettime(clk, &t0) == 0) {
+      have_t0 = 1;
+    } else {
+      int e = errno ? errno : EIO;
+      if (e != ESRCH && e != EINVAL) return e;
+      clk_err = e;
+    }
+  } else if (rc == ESRCH) {
+    clk_err = rc;
+  } else {
+    return rc;
   }
   sleep_ms(stall_ms);
   if (have_t0) {
-    if (clock_gettime(clk, &t1) == 0) *cpu_ms = diff_ceil_ms(t0, t1);
-    else if (errno != ESRCH) return errno ? errno : EIO;
+    if (clock_gettime(clk, &t1) == 0) {
+      have_t1 = 1;
+      *cpu_ms = diff_ceil_ms(t0, t1);
+    } else {
+      int e = errno ? errno : EIO;
+      if (e != ESRCH && e != EINVAL) return e;
+      clk_err = e;
+    }
   }
   pid_t w;
   do { w = waitpid(pid, st, WNOHANG); } while (w < 0 && errno == EINTR);
-  if (w == 0) *stalled = 1;
-  else if (w == pid) *reaped = 1;
-  else return errno ? errno : EIO;
+  if (w == 0) {
+    if (!have_t0 || !have_t1) return clk_err ? clk_err : EIO;
+    *stalled = 1;
+  } else if (w == pid) {
+    *reaped = 1;
+  } else {
+    return errno ? errno : EIO;
+  }
   return 0;
 }
 
@@ -510,8 +529,9 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_pty(
     int64_t now = mono_ms();
     if (reaped) {
       if (exit_code(st) != 0) break;
-      if (quiet_end < 0 || skip != prev_skip || ob.len != prev_len) quiet_end = now + 50;
-      else if (now >= quiet_end) break;
+      int progress = skip != prev_skip || ob.len != prev_len;
+      if (quiet_end < 0 || progress) quiet_end = deadline - now < 50 ? deadline : now + 50;
+      if (!progress && now >= quiet_end) break;
     }
     if (now >= deadline) { err = ETIMEDOUT; break; }
     int64_t wait_ms = deadline - now;
