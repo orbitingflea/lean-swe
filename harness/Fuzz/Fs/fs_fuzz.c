@@ -108,21 +108,6 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_rmtree(b_lean_obj_arg path_obj) {
   return rc == 0 ? lean_io_result_mk_ok(lean_box(0)) : mk_err(rc);
 }
 
-LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_symlink(
-    b_lean_obj_arg target_obj, b_lean_obj_arg link_obj) {
-  char *target = to_cstr(target_obj);
-  char *linkp = to_cstr(link_obj);
-  if (target == NULL || linkp == NULL) {
-    free(target);
-    free(linkp);
-    return mk_err(EINVAL);
-  }
-  int ok = symlink(target, linkp) == 0 ? 1 : 0;
-  free(target);
-  free(linkp);
-  return lean_io_result_mk_ok(lean_box((size_t)ok));
-}
-
 LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_mkfifo(b_lean_obj_arg path_obj, uint32_t mode) {
   char *path = to_cstr(path_obj);
   if (path == NULL) return mk_err(EINVAL);

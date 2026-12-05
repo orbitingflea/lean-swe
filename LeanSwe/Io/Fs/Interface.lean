@@ -6,8 +6,11 @@ Core Linux filesystem operations over canonical absolute raw byte paths.
 Every path argument is validated before any syscall. A valid path is non-empty, starts with `'/'`,
 is shorter than `4096` bytes, contains no NUL byte, and is either `"/"` or has no trailing `'/'`,
 no `"//"`, no `"."` or `".."` segment, and every segment between `1` and `255` bytes. Mutating path
-operations (`mkdir`, `unlink`, `rmdir`, and both arguments of `rename`) also reject `"/"`. Invalid
-paths return `.error .invalidInput` with unchanged filesystem state.
+operations (`mkdir`, `unlink`, `rmdir`, `symlink` on `linkPath`, and both arguments of `rename`)
+also reject `"/"`. The `target` argument of `symlink` stores opaque raw bytes and must be `1` to
+`4095` bytes long with no NUL byte; relative paths, trailing `'/'`, `"//"`, `"."`, `".."`, and
+segments longer than `255` bytes are accepted. Invalid paths or targets return
+`.error .invalidInput` with unchanged filesystem state.
 
 Modeled outcomes return `Except FsError`. Fatal host, quota, mount, and link-limit errors
 (`ENOMEM`, `ENOSPC`, `EDQUOT`, `EIO`, `EMFILE`, `ENFILE`, `EFAULT`, `EROFS`, `ETXTBSY`, `EFBIG`,
@@ -16,7 +19,8 @@ Modeled outcomes return `Except FsError`. Fatal host, quota, mount, and link-lim
 
 Out of scope: hard-linked non-directory entries (`st_nlink > 1`), aliased bind mounts, split Linux
 capabilities and `fsuid != euid`, driver-specific character or block device `open` errors and side
-effects, non-POSIX or case-folded filesystems, synthetic virtual filesystems, active swapfiles,
+effects, non-POSIX or case-folded filesystems, synthetic virtual filesystems, filesystems with
+symlink target limits below `4095` bytes (such as XFS or `fscrypt` ext4), active swapfiles,
 POSIX ACLs, SELinux or LSM policies, unmapped user-namespace IDs, immutable or append-only flags,
 `RLIMIT_FSIZE`, mount flags (`nosuid`, `noexec`, `nodev`, `nosymfollow`, `ro`), advisory locks,
 recursive tree operations, atomic temp-rename writes, and streaming file descriptors.
@@ -59,6 +63,13 @@ private opaque rawStat (path : @& ByteArray) : IO (Except FsError EntryInfo)
 @[extern "leanswe_fs_lstat"]
 private opaque rawLstat (path : @& ByteArray) : IO (Except FsError EntryInfo)
 
+@[extern "leanswe_fs_symlink"]
+private opaque rawSymlink (target : @& ByteArray) (linkPath : @& ByteArray) :
+    IO (Except FsError Unit)
+
+@[extern "leanswe_fs_read_link"]
+private opaque rawReadLink (path : @& ByteArray) : IO (Except FsError ByteArray)
+
 /-- Return the process working directory as raw absolute path bytes. -/
 def cwd : IO (Except FsError ByteArray) := rawCwd
 
@@ -89,5 +100,13 @@ def stat (path : ByteArray) : IO (Except FsError EntryInfo) := rawStat path
 
 /-- Return metadata for `path`, without following a final symlink. -/
 def lstat (path : ByteArray) : IO (Except FsError EntryInfo) := rawLstat path
+
+/-- Create a symbolic link at non-root canonical absolute `linkPath` storing opaque `target`. -/
+def symlink (target linkPath : ByteArray) : IO (Except FsError Unit) :=
+  rawSymlink target linkPath
+
+/-- Read the raw target bytes stored in the symbolic link at canonical absolute `path`. -/
+def readLink (path : ByteArray) : IO (Except FsError ByteArray) :=
+  rawReadLink path
 
 end LeanSwe.Io.Fs

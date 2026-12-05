@@ -145,6 +145,16 @@ static int validate_mut_abs_path(b_lean_obj_arg path_obj, char out[FS_PATH_LIMIT
   return lean_sarray_size(path_obj) > 1 && validate_abs_path(path_obj, out);
 }
 
+static int validate_symlink_target(b_lean_obj_arg obj, char out[FS_PATH_LIMIT]) {
+  size_t len = lean_sarray_size(obj);
+  if (len == 0 || len >= FS_PATH_LIMIT) return 0;
+  const uint8_t *p = lean_sarray_cptr(obj);
+  if (memchr(p, '\0', len) != NULL) return 0;
+  memcpy(out, p, len);
+  out[len] = '\0';
+  return 1;
+}
+
 LEAN_EXPORT lean_obj_res leanswe_fs_cwd(void) {
   size_t cap = FS_PATH_LIMIT;
   char *buf = malloc(cap);
@@ -391,4 +401,51 @@ LEAN_EXPORT lean_obj_res leanswe_fs_stat(b_lean_obj_arg path_obj) {
 
 LEAN_EXPORT lean_obj_res leanswe_fs_lstat(b_lean_obj_arg path_obj) {
   return do_stat(path_obj, 0);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_symlink(
+    b_lean_obj_arg target_obj, b_lean_obj_arg link_obj) {
+  char tbuf[FS_PATH_LIMIT];
+  char lbuf[FS_PATH_LIMIT];
+  if (!validate_symlink_target(target_obj, tbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  if (!validate_mut_abs_path(link_obj, lbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  if (symlink(tbuf, lbuf) != 0) return map_errno(errno, MAP_NONE);
+  return mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_read_link(b_lean_obj_arg path_obj) {
+  char pbuf[FS_PATH_LIMIT];
+  if (!validate_abs_path(path_obj, pbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  size_t cap = FS_PATH_LIMIT;
+  char *buf = malloc(cap);
+  if (buf == NULL) return mk_io_err(ENOMEM);
+  for (;;) {
+    ssize_t n = readlink(pbuf, buf, cap);
+    if (n < 0) {
+      int e = errno;
+      free(buf);
+      return map_errno(e, MAP_NONE);
+    }
+    if ((size_t)n > cap) {
+      free(buf);
+      return mk_io_err(EIO);
+    }
+    if ((size_t)n < cap) {
+      lean_obj_res out = copy_bytes(buf, (size_t)n);
+      free(buf);
+      return mk_ok(out);
+    }
+    if (cap == (size_t)INT_MAX) {
+      free(buf);
+      return mk_io_err(ENOMEM);
+    }
+    size_t next_cap = (cap > (size_t)INT_MAX / 2) ? (size_t)INT_MAX : cap * 2;
+    char *next = realloc(buf, next_cap);
+    if (next == NULL) {
+      free(buf);
+      return mk_io_err(ENOMEM);
+    }
+    buf = next;
+    cap = next_cap;
+  }
 }

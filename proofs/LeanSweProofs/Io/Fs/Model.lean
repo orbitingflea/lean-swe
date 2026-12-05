@@ -25,6 +25,8 @@ inductive Op where
   | listDir (path : ByteArray)
   | stat (path : ByteArray)
   | lstat (path : ByteArray)
+  | symlink (target linkPath : ByteArray)
+  | readLink (path : ByteArray)
   deriving BEq, DecidableEq
 
 inductive Outcome where
@@ -64,6 +66,10 @@ def validateAbsPath (p : ByteArray) : Bool :=
 
 def validateMutAbsPath (p : ByteArray) : Bool :=
   validateAbsPath p && p.size > 1
+
+/-- Check that `t` is a valid opaque symlink target (`1..4095` bytes, no NUL byte). -/
+def validateSymlinkTarget (t : ByteArray) : Bool :=
+  !t.isEmpty && t.size < pathLimit && !t.data.contains 0
 
 def parseCanonical? (p : ByteArray) : Option AbsPath :=
   if !validateAbsPath p then none
@@ -592,5 +598,37 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
         | _ => failOnly w m req [.notDir] may out
   | .stat raw => stepStat w m raw true out
   | .lstat raw => stepStat w m raw false out
+  | .symlink target rawLink =>
+    if !validateSymlinkTarget target then failOnly w m {} [.invalidInput] [] out
+    else match parseCanonical? rawLink |>.bind splitParentBase? with
+    | none => failOnly w m {} [.invalidInput] [] out
+    | some (parSegs, base) =>
+      match resolveParent w m parSegs base with
+      | .err e req may => failOnly w m req [e] may out
+      | .ok par _ name req may =>
+        let child := childPath par name
+        if existsAt w m child then failOnly w m req [.alreadyExists] may out
+        else finish w m (addPerm req par 2) [] may out fun _ => do
+          guard (out == .unit)
+          let nodes' := w.fs.nodes.insert child (.symlink target)
+          let m' := { m with foreign := m.foreign.erase child }
+          some ({ w with fs := { w.fs with nodes := nodes' } }, m')
+  | .readLink raw =>
+    match parseCanonical? raw with
+    | none => failOnly w m {} [.invalidInput] [] out
+    | some p =>
+      match resolvePath w m p false with
+      | .err e _ req may => failOnly w m req [e] may out
+      | .missing _ _ _ _ req may => failOnly w m req [.notFound] may out
+      | .found child _ _ req may =>
+        match w.fs.nodes.get? child with
+        | some (.symlink target) =>
+          finish w m req [] may out fun _ =>
+            if out == .bytes target then some (w, m) else none
+        | some (.file _ _) | some (.dir _) =>
+          failOnly w m req [.invalidInput] may out
+        | none =>
+          if m.others.contains child then failOnly w m req [.invalidInput] may out
+          else failOnly w m req [.notFound] may out
 
 end LeanSweProofs.Io.Fs.Model
