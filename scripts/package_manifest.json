@@ -20,6 +20,10 @@
       "deps": [],
       "external_boundary": true,
       "fuzz_suite": "stdio"
+    },
+    "LeanSwe.Pure.Uuid": {
+      "deps": [],
+      "external_boundary": false
     }
   }
 }
