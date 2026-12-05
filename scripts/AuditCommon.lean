@@ -17,6 +17,52 @@ def requireFile (p : System.FilePath) : IO Unit := do
 def isProjectMod (m : Name) : Bool :=
   m.getRoot == `LeanSwe || m.getRoot == `LeanSweProofs
 
+def isAllowedImportRoot (r : Name) : Bool :=
+  r == `Init || r == `Std || r == `LeanSwe || r == `LeanSweProofs
+
+def reservedRoleSegs : Array String :=
+  #["Types", "Interface", "Impl", "Model", "Proofs", "Properties", "Internal"]
+
+private def isStrName : Name → Bool
+  | .str _ _ => true
+  | _ => false
+
+def splitRoleMod? (m : Name) : Option (Name × Name) :=
+  let rec go (pkg : Name) : List Name → Option (Name × Name)
+    | .str _ s :: rest =>
+      if s == "Types" || s == "Interface" || s == "Impl" then
+        if rest.all isStrName then some (pkg, Name.mkSimple s) else none
+      else if reservedRoleSegs.contains s then none
+      else go (Name.mkStr pkg s) rest
+    | _ => none
+  match m.components with
+  | `LeanSwe :: ns :: .str _ head :: rest =>
+    if (ns == `Pure || ns == `Io) && !reservedRoleSegs.contains head then
+      go (Name.mkStr (`LeanSwe ++ ns) head) rest
+    else none
+  | _ => none
+
+partial def whnfPeel (env : Environment) (lams : Bool) (lctx : LocalContext) (k : Nat)
+    (e : Expr) : Option (LocalContext × Expr) :=
+  let step n d b bi :=
+    let fv : FVarId := { name := .num `_l1p k }
+    whnfPeel env lams (lctx.mkLocalDecl fv n d bi .default) (k + 1) (b.instantiate1 (.fvar fv))
+  match Lean.Kernel.whnf env lctx e with
+  | .ok (.forallE n d b bi) => if lams then some (lctx, .forallE n d b bi) else step n d b bi
+  | .ok (.lam n d b bi) => if lams then step n d b bi else some (lctx, .lam n d b bi)
+  | .ok w => some (lctx, w)
+  | .error _ => none
+
+def dedupModulePairs (pairs : Array (Name × Name)) : Array (Name × Name) := Id.run do
+  let mut seen : Std.HashSet (Name × Name) := {}
+  let mut out : Array (Name × Name) := #[]
+  for p in pairs do
+    if !seen.contains p then
+      seen := seen.insert p
+      out := out.push p
+  return out.qsort fun a b =>
+    if a.1 != b.1 then a.1.toString < b.1.toString else a.2.toString < b.2.toString
+
 def isSharedWorldMod (m : Name) : Bool :=
   match m.components with
   | `LeanSweProofs :: `World :: _ => true
@@ -57,9 +103,11 @@ def isAsciiIdentChar (c : Char) : Bool :=
 private def isValidPkgKey (s : String) : Bool :=
   let segs := s.splitOn "."
   segs.length >= 2 && segs.head? == some "LeanSwe" &&
-    segs.all fun seg => match seg.toList with
-      | c :: rest => (isAsciiAlpha c || c == '_') && rest.all isAsciiIdentChar
-      | [] => false
+    segs.all fun seg =>
+      !reservedRoleSegs.contains seg &&
+        match seg.toList with
+        | c :: rest => (isAsciiAlpha c || c == '_') && rest.all isAsciiIdentChar
+        | [] => false
 
 def isValidSuiteKey (s : String) : Bool :=
   match s.toList with
@@ -126,19 +174,31 @@ def pkgOf (manifestPkgs : Array Name) (m : Name) : Option Name :=
       else acc
     best.map Prod.snd
 
-private unsafe def findProjectInitializers (roots : Array Import) : IO (Array String) :=
-  Lean.withImportModules roots {} fun env => do
-    let mut errs : Array String := #[]
-    for h : i in [0 : env.header.moduleNames.size] do
-      let m := env.header.moduleNames[i]
-      if !isProjectMod m then continue
-      let mut seen : Std.HashSet Name := {}
-      for ext in #[Lean.regularInitAttr.ext, Lean.builtinInitAttr.ext] do
-        for (decl, _) in ext.getModuleEntries env i ++ ext.getModuleIREntries env i do
-          if !seen.contains decl then
-            seen := seen.insert decl
-            errs := errs.push s!"FORBIDDEN_INITIALIZER: {m} {decl}"
-    return errs.qsort (· < ·)
+private def findProjectHooks (env : Environment) : Array String := Id.run do
+  let mut errs : Array String := #[]
+  let passExt := Lean.Compiler.LCNF.passManagerExt
+  let folderExt := Lean.Compiler.LCNF.Simp.ConstantFold.folderExt
+  for h : i in [0 : env.header.moduleNames.size] do
+    let m := env.header.moduleNames[i]
+    if !isProjectMod m then continue
+    let mut seenInit : Std.HashSet Name := {}
+    for ext in #[Lean.regularInitAttr.ext, Lean.builtinInitAttr.ext] do
+      for (decl, _) in ext.getModuleEntries env i ++ ext.getModuleIREntries env i do
+        if !seenInit.contains decl then
+          seenInit := seenInit.insert decl
+          errs := errs.push s!"FORBIDDEN_INITIALIZER: {m} {decl}"
+    let mut seenPass : Std.HashSet Name := {}
+    for decl in passExt.getModuleEntries env i ++ passExt.getModuleIREntries env i do
+      if !seenPass.contains decl then
+        seenPass := seenPass.insert decl
+        errs := errs.push s!"FORBIDDEN_COMPILER_HOOK: {m} cpass {decl}"
+    let mut seenFolder : Std.HashSet Name := {}
+    for entry in folderExt.getModuleEntries env i ++ folderExt.getModuleIREntries env i do
+      let decl := entry.folderDeclName
+      if !seenFolder.contains decl then
+        seenFolder := seenFolder.insert decl
+        errs := errs.push s!"FORBIDDEN_COMPILER_HOOK: {m} folder {decl}"
+  return errs.qsort (· < ·)
 
 unsafe def loadProjectEnv (args : List String) : IO (Option Environment) := do
   try
@@ -151,12 +211,11 @@ unsafe def loadProjectEnv (args : List String) : IO (Option Environment) := do
     let builtin ← Lean.getBuiltinSearchPath (← Lean.findSysroot)
     Lean.searchPathRef.set ([rootLib, proofsLib] ++ builtin)
     let roots : Array Import := #[{ module := `LeanSwe }, { module := `LeanSweProofs }]
-    let initErrs ← findProjectInitializers roots
-    if !initErrs.isEmpty then
-      for err in initErrs do IO.eprintln err
+    let env ← importModules roots {} (loadExts := false)
+    let hookErrs := findProjectHooks env
+    if !hookErrs.isEmpty then
+      for err in hookErrs do IO.eprintln err
       return none
-    Lean.enableInitializersExecution
-    let env ← importModules roots {} (loadExts := true)
     return some env
   catch e =>
     IO.eprintln e

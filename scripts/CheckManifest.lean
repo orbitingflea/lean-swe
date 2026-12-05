@@ -2,8 +2,6 @@ import AuditCommon
 
 open Lean
 
-private def roleMarkers : Array String := #["Types", "Interface", "Impl"]
-
 private def parseSuitesJson (raw : String) : Except String (Std.HashSet String) := do
   let j ← Lean.Json.parse raw |>.mapError (s!"MALFORMED_SUITES_JSON: {·}")
   let .obj rootObj := j | throw "MALFORMED_SUITES_JSON: root must be object"
@@ -28,15 +26,9 @@ private def loadSuites (path : System.FilePath := "harness/Fuzz/suites.json") :
 
 private def discoverKnownPkgs (leanSweMods : Array Name) : Std.HashSet Name :=
   leanSweMods.foldl (init := {}) fun pkgs m =>
-    match m with
-    | .str p seg =>
-      let hasRolePrefix := p.components.any fun
-        | .str _ s => roleMarkers.contains s
-        | _ => false
-      if p.getRoot == `LeanSwe && p != `LeanSwe && roleMarkers.contains seg && !hasRolePrefix then
-        pkgs.insert p
-      else pkgs
-    | _ => pkgs
+    match AuditCommon.splitRoleMod? m with
+    | some (pkg, _) => pkgs.insert pkg
+    | none => pkgs
 
 private partial def hasCycleFrom (manifest : Std.HashMap Name AuditCommon.PkgEntry) (node : Name)
     (colors : Std.HashMap Name UInt8) : Bool × Std.HashMap Name UInt8 :=

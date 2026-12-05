@@ -9,22 +9,11 @@ private inductive TyKind where
   | propType | proof | data
   deriving BEq, Inhabited
 
-private partial def whnfPeel (env : Environment) (lams : Bool) (lctx : LocalContext) (k : Nat)
-    (e : Expr) : Option (LocalContext × Expr) :=
-  let step n d b bi :=
-    let fv : FVarId := { name := .num `_l1p k }
-    whnfPeel env lams (lctx.mkLocalDecl fv n d bi .default) (k + 1) (b.instantiate1 (.fvar fv))
-  match Lean.Kernel.whnf env lctx e with
-  | .ok (.forallE n d b bi) => if lams then some (lctx, .forallE n d b bi) else step n d b bi
-  | .ok (.lam n d b bi) => if lams then step n d b bi else some (lctx, .lam n d b bi)
-  | .ok w => some (lctx, w)
-  | .error _ => none
-
 private def instOne (ps : List Name) (e : Expr) : Expr :=
   e.instantiateLevelParams ps (ps.map fun _ => .succ .zero)
 
 private def classifyConst (env : Environment) (c : ConstantInfo) : TyKind :=
-  match whnfPeel env false {} 0 (instOne c.levelParams c.type) with
+  match AuditCommon.whnfPeel env false {} 0 (instOne c.levelParams c.type) with
   | some (_, .sort .zero) => .propType
   | some (_, .sort (.succ _)) => .data
   | some (lctx, w) =>
@@ -41,14 +30,14 @@ private def isOpaqueNonemptyInst (env : Environment) (modIdx : Nat)
     guard (env.getModuleIdxFor? n == some modIdx)
     env.find? n
   let isPointed (dv : DefinitionVal) :=
-    match whnfPeel env true {} 0 (instOne dv.levelParams dv.value) with
+    match AuditCommon.whnfPeel env true {} 0 (instOne dv.levelParams dv.value) with
     | some (_, .proj ``Subtype 0 s) =>
       match localHead? s with
       | some (.opaqueInfo ov) => ov.type.getForallBody.consumeMData.isConstOf ``NonemptyType
       | _ => false
     | _ => false
   modInsts.contains c.name &&
-    match whnfPeel env false {} 0 c.type with
+    match AuditCommon.whnfPeel env false {} 0 c.type with
     | some (_, .app (.const ``Nonempty [u]) target) =>
       u.isNeverZero && match localHead? target with
         | some (.opaqueInfo _) => true
@@ -150,11 +139,17 @@ private def checkEnv (env : Environment) : Nat × Nat × Array String := Id.run 
     if m.getRoot != `LeanSwe then continue
     let some md := env.header.moduleData[i]? | continue
     modCount := modCount + 1
+    for imp in md.imports do
+      let r := imp.module.getRoot
+      if r != `Init && r != `Std && r != `LeanSwe then
+        errors := errors.push s!"FORBIDDEN_IMPORT_ROOT: {m} -> {imp.module}"
     let modInsts := moduleInstanceNames env i
     let parentProjs := moduleParentProjs env md
     let runtimeReach := sameModRuntimeReach env i m parentProjs md
     for c in md.constants do
       constCount := constCount + 1
+      if (constRefs c).any fun r => r == ``Lean.Macro || r == ``Lean.MacroM then
+        errors := errors.push s!"FORBIDDEN_LAYER1_MACRO: {c.name} in {m}"
       let isProof := match c with
         | .thmInfo _ => true
         | .defnInfo _ | .opaqueInfo _ => classifyConst env c == TyKind.proof

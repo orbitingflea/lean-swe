@@ -35,24 +35,38 @@ private def checkExternSyms (m name : Name) (pfx : String) (ed : ExternAttrData)
       else none
     | _ => some s!"INVALID_EXTERN: {name} in {m} (invalid extern symbol)"
 
-private def usesRealWorld (env : Environment) (root : ConstantInfo) :
-    StateM (Std.HashSet Name × Std.HashSet Name) Bool := do
+private def impurePrimitives : Std.HashSet Name :=
+  ({} : Std.HashSet Name)
+    |>.insert ``IO.RealWorld
+    |>.insert ``dbgTrace
+    |>.insert ``dbgSleep
+    |>.insert ``dbgStackTrace
+    |>.insert ``dbgTraceIfShared
+    |>.insert ``Task.spawn
+    |>.insert ``Task.map
+    |>.insert ``Task.bind
+    |>.insert ``System.Platform.Internal.getHardwareConcurrency
+
+private def findImpureRef (env : Environment) (root : ConstantInfo) :
+    StateM (Std.HashSet Name × Std.HashMap Name Name) (Option Name) := do
   let (safe, impure) ← get
+  if let some hit := impure.get? root.name then return some hit
   let mut work := AuditCommon.constRefs root
   let mut seen : Std.HashSet Name := {}
   while !work.isEmpty do
     let cur := work.back!
     work := work.pop
-    if cur == ``IO.RealWorld || impure.contains cur then
-      modify fun (s, imp) => (s, imp.insert root.name)
-      return true
+    let hit? := if impurePrimitives.contains cur then some cur else impure.get? cur
+    if let some hit := hit? then
+      modify fun (s, imp) => (s, imp.insert root.name hit)
+      return some hit
     if safe.contains cur || seen.contains cur then continue
     seen := seen.insert cur
     if let some ci := env.find? cur then
       for u in AuditCommon.constRefs ci do
         if !safe.contains u && !seen.contains u then work := work.push u
   modify fun (s, imp) => (seen.fold (init := s) fun acc n => acc.insert n, imp)
-  return false
+  return none
 
 private def isConstWhnf (e : Expr) (name : Name) : MetaM Bool := do
   let e := e.consumeMData
@@ -106,7 +120,7 @@ private def checkEnv (env : Environment) (manifest : Std.HashMap Name AuditCommo
   }
   let (res, _) ← (MetaM.run' do
     let mut errs : Array String := checkPrefixOverlaps manifest manifestPkgs
-    let mut rwCache : Std.HashSet Name × Std.HashSet Name := ({}, {})
+    let mut rwCache : Std.HashSet Name × Std.HashMap Name Name := ({}, {})
     let mut modsN : Nat := 0
     let mut extN : Nat := 0
     for h : i in [0 : env.header.moduleNames.size] do
@@ -115,13 +129,15 @@ private def checkEnv (env : Environment) (manifest : Std.HashMap Name AuditCommo
       modsN := modsN + 1
       let some md := env.header.moduleData[i]? | continue
       if m.getRoot == `LeanSwe then
-        if let some pkg := AuditCommon.pkgOf manifestPkgs m then
-          if (manifest.get? pkg).map (·.extBoundary) == some false then
-            for c in md.constants do
-              let (hit, nextCache) := (usesRealWorld env c).run rwCache
-              rwCache := nextCache
-              if hit then
-                errs := errs.push s!"FORBIDDEN_PURE_IO: {c.name} in {m} (uses IO.RealWorld)"
+        let isExtBoundary := match AuditCommon.pkgOf manifestPkgs m with
+          | some pkg => (manifest.get? pkg).map (·.extBoundary) == some true
+          | none => false
+        if !isExtBoundary then
+          for c in md.constants do
+            let (hit?, nextCache) := (findImpureRef env c).run rwCache
+            rwCache := nextCache
+            if let some hit := hit? then
+              errs := errs.push s!"FORBIDDEN_PURE_IO: {c.name} in {m} (uses {hit})"
       let entries :=
         (Lean.externAttr.ext.getModuleEntries env i).qsort (·.1.toString < ·.1.toString)
       if entries.isEmpty then continue
