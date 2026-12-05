@@ -17,30 +17,8 @@ def requireFile (p : System.FilePath) : IO Unit := do
 def isProjectMod (m : Name) : Bool :=
   m.getRoot == `LeanSwe || m.getRoot == `LeanSweProofs
 
-def isAllowedImportRoot (r : Name) : Bool :=
-  r == `Init || r == `Std || r == `LeanSwe || r == `LeanSweProofs
-
 def reservedRoleSegs : Array String :=
   #["Types", "Interface", "Impl", "Model", "Proofs", "Properties", "Internal"]
-
-private def isStrName : Name → Bool
-  | .str _ _ => true
-  | _ => false
-
-def splitRoleMod? (m : Name) : Option (Name × Name) :=
-  let rec go (pkg : Name) : List Name → Option (Name × Name)
-    | .str _ s :: rest =>
-      if s == "Types" || s == "Interface" || s == "Impl" then
-        if rest.all isStrName then some (pkg, Name.mkSimple s) else none
-      else if reservedRoleSegs.contains s then none
-      else go (Name.mkStr pkg s) rest
-    | _ => none
-  match m.components with
-  | `LeanSwe :: ns :: .str _ head :: rest =>
-    if (ns == `Pure || ns == `Io) && !reservedRoleSegs.contains head then
-      go (Name.mkStr (`LeanSwe ++ ns) head) rest
-    else none
-  | _ => none
 
 partial def whnfPeel (env : Environment) (lams : Bool) (lctx : LocalContext) (k : Nat)
     (e : Expr) : Option (LocalContext × Expr) :=
@@ -53,15 +31,9 @@ partial def whnfPeel (env : Environment) (lams : Bool) (lctx : LocalContext) (k 
   | .ok w => some (lctx, w)
   | .error _ => none
 
-def dedupModulePairs (pairs : Array (Name × Name)) : Array (Name × Name) := Id.run do
-  let mut seen : Std.HashSet (Name × Name) := {}
-  let mut out : Array (Name × Name) := #[]
-  for p in pairs do
-    if !seen.contains p then
-      seen := seen.insert p
-      out := out.push p
-  return out.qsort fun a b =>
-    if a.1 != b.1 then a.1.toString < b.1.toString else a.2.toString < b.2.toString
+def modExtEntries {α β σ : Type} [Inhabited σ] (ext : PersistentEnvExtension α β σ)
+    (env : Environment) (i : Nat) : Array α :=
+  ext.getModuleEntries env i ++ ext.getModuleIREntries env i
 
 def isSharedWorldMod (m : Name) : Bool :=
   match m.components with
@@ -174,30 +146,30 @@ def pkgOf (manifestPkgs : Array Name) (m : Name) : Option Name :=
       else acc
     best.map Prod.snd
 
+private def pushUniqueHooks (errs : Array String) (decls : Array Name)
+    (fmt : Name → String) : Array String := Id.run do
+  let mut seen : Std.HashSet Name := {}
+  let mut out := errs
+  for decl in decls do
+    if !seen.contains decl then
+      seen := seen.insert decl
+      out := out.push (fmt decl)
+  return out
+
 private def findProjectHooks (env : Environment) : Array String := Id.run do
   let mut errs : Array String := #[]
+  let initExts := #[Lean.regularInitAttr.ext, Lean.builtinInitAttr.ext]
   let passExt := Lean.Compiler.LCNF.passManagerExt
   let folderExt := Lean.Compiler.LCNF.Simp.ConstantFold.folderExt
   for h : i in [0 : env.header.moduleNames.size] do
     let m := env.header.moduleNames[i]
     if !isProjectMod m then continue
-    let mut seenInit : Std.HashSet Name := {}
-    for ext in #[Lean.regularInitAttr.ext, Lean.builtinInitAttr.ext] do
-      for (decl, _) in ext.getModuleEntries env i ++ ext.getModuleIREntries env i do
-        if !seenInit.contains decl then
-          seenInit := seenInit.insert decl
-          errs := errs.push s!"FORBIDDEN_INITIALIZER: {m} {decl}"
-    let mut seenPass : Std.HashSet Name := {}
-    for decl in passExt.getModuleEntries env i ++ passExt.getModuleIREntries env i do
-      if !seenPass.contains decl then
-        seenPass := seenPass.insert decl
-        errs := errs.push s!"FORBIDDEN_COMPILER_HOOK: {m} cpass {decl}"
-    let mut seenFolder : Std.HashSet Name := {}
-    for entry in folderExt.getModuleEntries env i ++ folderExt.getModuleIREntries env i do
-      let decl := entry.folderDeclName
-      if !seenFolder.contains decl then
-        seenFolder := seenFolder.insert decl
-        errs := errs.push s!"FORBIDDEN_COMPILER_HOOK: {m} folder {decl}"
+    let initDecls := initExts.flatMap fun ext => (modExtEntries ext env i).map Prod.fst
+    errs := pushUniqueHooks errs initDecls (s!"FORBIDDEN_INITIALIZER: {m} {·}")
+    errs := pushUniqueHooks errs (modExtEntries passExt env i)
+      (s!"FORBIDDEN_COMPILER_HOOK: {m} cpass {·}")
+    errs := pushUniqueHooks errs ((modExtEntries folderExt env i).map (·.folderDeclName))
+      (s!"FORBIDDEN_COMPILER_HOOK: {m} folder {·}")
   return errs.qsort (· < ·)
 
 unsafe def loadProjectEnv (args : List String) : IO (Option Environment) := do

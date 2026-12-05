@@ -70,8 +70,11 @@ private def withinForbidden : Role → Role → Bool
   | .impl, t | .iface, t => t != .types && t != .impl && t != .iface
   | _, _ => false
 
+private def isAllowedImportRoot (r : Name) : Bool :=
+  r == `Init || r == `Std || r == `LeanSwe || r == `LeanSweProofs
+
 private def checkBaseEdge (m t : Name) (layerTag : String) : Option String :=
-  if !AuditCommon.isAllowedImportRoot t.getRoot then some s!"FORBIDDEN_IMPORT_ROOT: {m} -> {t}"
+  if !isAllowedImportRoot t.getRoot then some s!"FORBIDDEN_IMPORT_ROOT: {m} -> {t}"
   else if m.getRoot == `LeanSwe && isLayer2Mod t then some s!"{layerTag}: {m} -> {t}"
   else if !isRootUmbrella m && isRootUmbrella t then some s!"FORBIDDEN_UMBRELLA_IMPORT: {m} -> {t}"
   else none
