@@ -529,17 +529,12 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_pty(
     int64_t now = mono_ms();
     if (reaped) {
       if (exit_code(st) != 0) break;
-      int progress = skip != prev_skip || ob.len != prev_len;
-      if (quiet_end < 0 || progress) quiet_end = deadline - now < 50 ? deadline : now + 50;
-      if (!progress && now >= quiet_end) break;
+      if (quiet_end < 0 || skip != prev_skip || ob.len != prev_len) quiet_end = now + 50;
+      else if (now >= quiet_end) break;
     }
-    if (now >= deadline) { err = ETIMEDOUT; break; }
-    int64_t wait_ms = deadline - now;
-    if (reaped) {
-      if (quiet_end - now < wait_ms) wait_ms = quiet_end - now;
-    } else if (wait_ms > 10) {
-      wait_ms = 10;
-    }
+    int64_t limit = reaped ? deadline + 50 : deadline;
+    if (now >= limit || (reaped && quiet_end > limit)) { err = ETIMEDOUT; break; }
+    int64_t wait_ms = reaped ? quiet_end - now : (deadline - now > 10 ? 10 : deadline - now);
     struct pollfd pf = { s, POLLIN, 0 };
     if (poll(&pf, 1, (int)(wait_ms > INT_MAX ? INT_MAX : wait_ms)) < 0 && errno != EINTR) {
       err = errno; break;
