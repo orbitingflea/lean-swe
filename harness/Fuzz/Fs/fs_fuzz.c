@@ -1,0 +1,216 @@
+#define _XOPEN_SOURCE 700
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <lean/lean.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static lean_obj_res mk_err(int err) {
+  return lean_io_result_mk_error(lean_decode_io_error(err != 0 ? err : EIO, NULL));
+}
+
+static lean_obj_res copy_bytes(const char *src, size_t len) {
+  lean_obj_res arr = lean_alloc_sarray(1, len, len);
+  if (len > 0) memcpy(lean_sarray_cptr(arr), src, len);
+  return arr;
+}
+
+static char *to_cstr(b_lean_obj_arg obj) {
+  size_t len = lean_sarray_size(obj);
+  const uint8_t *p = lean_sarray_cptr(obj);
+  if (len == 0 || memchr(p, '\0', len) != NULL) return NULL;
+  char *out = malloc(len + 1);
+  if (out == NULL) return NULL;
+  memcpy(out, p, len);
+  out[len] = '\0';
+  return out;
+}
+
+static int has_prefix(const char *s, const char *pfx) {
+  return strncmp(s, pfx, strlen(pfx)) == 0;
+}
+
+static int is_sandbox_root(const char *path) {
+  const char *tag = "/leanswe-fs-fuzz-";
+  if (has_prefix(path, "/tmp/leanswe-fs-fuzz-")) return 1;
+  char *real_tmp = realpath("/tmp", NULL);
+  if (real_tmp == NULL) return 0;
+  size_t tlen = strlen(real_tmp);
+  int ok = has_prefix(path, real_tmp) && has_prefix(path + tlen, tag);
+  free(real_tmp);
+  return ok;
+}
+
+static int rm_rec(const char *path) {
+  struct stat st;
+  if (lstat(path, &st) != 0) return errno == ENOENT ? 0 : errno;
+  if (!S_ISDIR(st.st_mode)) return unlink(path) == 0 ? 0 : errno;
+  (void)chmod(path, 0700);
+  DIR *dir = opendir(path);
+  if (dir == NULL) return errno;
+  size_t plen = strlen(path);
+  int first_err = 0;
+  for (;;) {
+    errno = 0;
+    struct dirent *ent = readdir(dir);
+    if (ent == NULL) {
+      if (errno != 0 && first_err == 0) first_err = errno;
+      break;
+    }
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+    size_t nlen = strlen(ent->d_name);
+    char *child = malloc(plen + 1 + nlen + 1);
+    if (child == NULL) {
+      first_err = ENOMEM;
+      break;
+    }
+    memcpy(child, path, plen);
+    child[plen] = '/';
+    memcpy(child + plen + 1, ent->d_name, nlen + 1);
+    int rc = rm_rec(child);
+    free(child);
+    if (rc != 0 && first_err == 0) first_err = rc;
+  }
+  (void)closedir(dir);
+  if (rmdir(path) != 0 && first_err == 0) first_err = errno;
+  return first_err;
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_mkdtemp(void) {
+  char tmpl[] = "/tmp/leanswe-fs-fuzz-XXXXXX";
+  if (mkdtemp(tmpl) == NULL) return mk_err(errno);
+  char *real = realpath(tmpl, NULL);
+  if (real == NULL) {
+    int e = errno;
+    (void)rmdir(tmpl);
+    return mk_err(e);
+  }
+  lean_obj_res out = copy_bytes(real, strlen(real));
+  free(real);
+  return lean_io_result_mk_ok(out);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_rmtree(b_lean_obj_arg path_obj) {
+  char *path = to_cstr(path_obj);
+  if (path == NULL) return mk_err(EINVAL);
+  if (!is_sandbox_root(path)) {
+    free(path);
+    return mk_err(EPERM);
+  }
+  int rc = rm_rec(path);
+  free(path);
+  return rc == 0 ? lean_io_result_mk_ok(lean_box(0)) : mk_err(rc);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_symlink(
+    b_lean_obj_arg target_obj, b_lean_obj_arg link_obj) {
+  char *target = to_cstr(target_obj);
+  char *linkp = to_cstr(link_obj);
+  if (target == NULL || linkp == NULL) {
+    free(target);
+    free(linkp);
+    return mk_err(EINVAL);
+  }
+  int ok = symlink(target, linkp) == 0 ? 1 : 0;
+  free(target);
+  free(linkp);
+  return lean_io_result_mk_ok(lean_box((size_t)ok));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_mkfifo(b_lean_obj_arg path_obj, uint32_t mode) {
+  char *path = to_cstr(path_obj);
+  if (path == NULL) return mk_err(EINVAL);
+  int ok = mkfifo(path, (mode_t)(mode & 0777u)) == 0 ? 1 : 0;
+  free(path);
+  return lean_io_result_mk_ok(lean_box((size_t)ok));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_chmod(b_lean_obj_arg path_obj, uint32_t mode) {
+  char *path = to_cstr(path_obj);
+  if (path == NULL) return mk_err(EINVAL);
+  int ok = chmod(path, (mode_t)(mode & 07777u)) == 0 ? 1 : 0;
+  free(path);
+  return lean_io_result_mk_ok(lean_box((size_t)ok));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_chdir(b_lean_obj_arg path_obj) {
+  char *path = to_cstr(path_obj);
+  if (path == NULL) return mk_err(EINVAL);
+  int ok = chdir(path) == 0 ? 1 : 0;
+  free(path);
+  return lean_io_result_mk_ok(lean_box((size_t)ok));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_set_umask(uint32_t mask) {
+  mode_t prev = umask((mode_t)(mask & 0777u));
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(prev & 0777)));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_geteuid(void) {
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)geteuid()));
+}
+
+static lean_obj_res stat_meta_impl(b_lean_obj_arg path_obj, int follow) {
+  char *path = to_cstr(path_obj);
+  if (path == NULL) return mk_err(EINVAL);
+  struct stat st;
+  int rc = follow ? stat(path, &st) : lstat(path, &st);
+  free(path);
+  if (rc != 0) {
+    int e = errno;
+    if (e == ENOENT || e == ENOTDIR || e == EACCES || e == ELOOP) {
+      return lean_io_result_mk_ok(lean_box(0));
+    }
+    return mk_err(e);
+  }
+  lean_obj_res pair = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(pair, 0, lean_box_uint32((uint32_t)(st.st_mode & 07777)));
+  lean_ctor_set(pair, 1, lean_box(st.st_uid != geteuid() ? 1 : 0));
+  lean_obj_res some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, pair);
+  return lean_io_result_mk_ok(some);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_stat_meta(b_lean_obj_arg path_obj) {
+  return stat_meta_impl(path_obj, 1);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_lstat_meta(b_lean_obj_arg path_obj) {
+  return stat_meta_impl(path_obj, 0);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_open_fifo(b_lean_obj_arg path_obj, uint8_t rdwr) {
+  char *path = to_cstr(path_obj);
+  if (path == NULL) return mk_err(EINVAL);
+  int flags = (rdwr ? O_RDWR : O_RDONLY) | O_NONBLOCK | O_CLOEXEC;
+  int fd;
+  do {
+    fd = open(path, flags);
+  } while (fd < 0 && errno == EINTR);
+  int e = errno;
+  free(path);
+  if (fd < 0) return mk_err(e);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_read_eof_close(uint32_t fd_u) {
+  int fd = (int)fd_u;
+  uint8_t b = 0;
+  ssize_t got;
+  do {
+    got = read(fd, &b, 1);
+  } while (got < 0 && errno == EINTR);
+  (void)close(fd);
+  return lean_io_result_mk_ok(lean_box(got == 0 ? 1 : 0));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_close_fd(uint32_t fd_u) {
+  (void)close((int)fd_u);
+  return lean_io_result_mk_ok(lean_box(0));
+}

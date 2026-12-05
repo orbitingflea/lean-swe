@@ -52,6 +52,19 @@ extern_lib libleanswe_fuzz_exec_env pkg := do
 lean_exe «leanswe-envvars-probe» where
   root := `Fuzz.EnvVars.Probe
 
+target fs_fuzz.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "fs_fuzz.o"
+  let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Fs" / "fs_fuzz.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  let traceArgs := #["-O2", "-fPIC", "-std=c11", "-Wall", "-Wextra", "-Werror"]
+  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
+
+@[default_target]
+extern_lib libleanswe_fs_fuzz pkg := do
+  let oJob ← fs_fuzz.o.fetch
+  let name := nameToStaticLib "leanswe_fs_fuzz"
+  buildStaticLib (pkg.staticLibDir / name) #[oJob]
+
 target stdio_fuzz.o pkg : System.FilePath := do
   let oFile := pkg.buildDir / "c" / "stdio_fuzz.o"
   let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Stdio" / "stdio_fuzz.c"
