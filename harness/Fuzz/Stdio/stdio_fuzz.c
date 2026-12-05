@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -313,11 +312,39 @@ static int set_nonblock(int fd) {
   return 0;
 }
 
-static uint32_t rusage_cpu_ms(const struct rusage *ru) {
-  uint64_t us = (uint64_t)ru->ru_utime.tv_sec * 1000000ULL + (uint64_t)ru->ru_utime.tv_usec +
-                (uint64_t)ru->ru_stime.tv_sec * 1000000ULL + (uint64_t)ru->ru_stime.tv_usec;
-  uint64_t ms = (us + 999ULL) / 1000ULL;
+static uint32_t diff_ceil_ms(struct timespec t0, struct timespec t1) {
+  if (t1.tv_sec < t0.tv_sec || (t1.tv_sec == t0.tv_sec && t1.tv_nsec <= t0.tv_nsec)) return 0u;
+  uint64_t ds = (uint64_t)t1.tv_sec - (uint64_t)t0.tv_sec;
+  long dn = t1.tv_nsec - t0.tv_nsec;
+  if (dn < 0) { ds -= 1ULL; dn += 1000000000L; }
+  if (ds > (uint64_t)UINT32_MAX / 1000ULL) return UINT32_MAX;
+  uint64_t ms = ds * 1000ULL + ((uint64_t)dn + 999999ULL) / 1000000ULL;
   return ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
+}
+
+static int measure_stall(
+    pid_t pid, uint32_t stall_ms, int *st, int *stalled, int *reaped, uint32_t *cpu_ms) {
+  *cpu_ms = 0u;
+  clockid_t clk;
+  struct timespec t0, t1;
+  int rc = clock_getcpuclockid(pid, &clk);
+  if (rc != 0 && rc != ESRCH) return rc;
+  int have_t0 = 0;
+  if (rc == 0) {
+    if (clock_gettime(clk, &t0) == 0) have_t0 = 1;
+    else if (errno != ESRCH) return errno ? errno : EIO;
+  }
+  sleep_ms(stall_ms);
+  if (have_t0) {
+    if (clock_gettime(clk, &t1) == 0) *cpu_ms = diff_ceil_ms(t0, t1);
+    else if (errno != ESRCH) return errno ? errno : EIO;
+  }
+  pid_t w;
+  do { w = waitpid(pid, st, WNOHANG); } while (w < 0 && errno == EINTR);
+  if (w == 0) *stalled = 1;
+  else if (w == pid) *reaped = 1;
+  else return errno ? errno : EIO;
+  return 0;
 }
 
 static lean_obj_res mk_wait_res(
@@ -416,23 +443,22 @@ static pid_t spawn_stdio_child(
   _exit(127);
 }
 
-static void reap_child(pid_t pid, int *reaped, int *st, struct rusage *ru, int *err) {
+static void reap_child(pid_t pid, int *reaped, int *st, int *err) {
   if (pid <= 0 || *reaped) return;
   if (*err != 0) (void)kill(pid, SIGKILL);
-  while (wait4(pid, st, 0, ru) < 0) {
+  while (waitpid(pid, st, 0) < 0) {
     if (errno != EINTR) { if (*err == 0) *err = errno; return; }
   }
   *reaped = 1;
 }
 
 LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_pty(
-    b_lean_obj_arg exe_o, b_lean_obj_arg seed_o, uint32_t want_len, uint32_t stall_ms) {
+    b_lean_obj_arg exe_o, b_lean_obj_arg seed_o, uint32_t stall_ms) {
   const char *exe = lean_string_cstr(exe_o), *seed_s = lean_string_cstr(seed_o);
   if (bad_str(exe_o, exe) || bad_str(seed_o, seed_s)) return mk_err(EINVAL);
   int m = -1, s = -1, rdy[2] = { -1, -1 }, err = 0, st = 0, reaped = 0, stalled = 0;
+  uint32_t cpu_ms = 0u;
   pid_t pid = -1;
-  struct rusage ru;
-  memset(&ru, 0, sizeof ru);
   buf_t ob = { 0 };
   char slave_path[128];
   m = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
@@ -460,36 +486,49 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_pty(
   err = wait_ready_byte(rdy[0], 5000);
   close_fd(&rdy[0]);
   if (err != 0) goto cleanup;
-  sleep_ms(stall_ms);
-  pid_t w = wait4(pid, &st, WNOHANG, &ru);
-  if (w == 0) stalled = 1;
-  else if (w == pid) reaped = 1;
-  else { err = errno; goto cleanup; }
+  if ((err = measure_stall(pid, stall_ms, &st, &stalled, &reaped, &cpu_ms)) != 0) goto cleanup;
   do {
     s = open(slave_path, O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
   } while (s < 0 && errno == EINTR);
   if (s < 0) { err = errno; goto cleanup; }
-  int64_t deadline = mono_ms() + 5000;
+  int64_t deadline = mono_ms() + 5000, quiet_end = -1;
   while (err == 0 && s >= 0) {
+    size_t prev_skip = skip, prev_len = ob.len;
     err = drain_skip(&s, &ob, &skip, 0x55u);
     if (err != 0 || s < 0) break;
     if (!reaped) {
-      w = wait4(pid, &st, WNOHANG, &ru);
-      if (w == pid) reaped = 1;
-      else if (w < 0 && errno != EINTR) { err = errno; break; }
+      pid_t w;
+      do { w = waitpid(pid, &st, WNOHANG); } while (w < 0 && errno == EINTR);
+      if (w == pid) {
+        reaped = 1;
+        err = drain_skip(&s, &ob, &skip, 0x55u);
+        if (err != 0 || s < 0) break;
+      } else if (w < 0) {
+        err = errno; break;
+      }
     }
-    if (reaped && skip == 0 && ob.len >= (size_t)want_len) {
-      err = drain_skip(&s, &ob, &skip, 0x55u);
-      break;
+    int64_t now = mono_ms();
+    if (reaped) {
+      if (exit_code(st) != 0) break;
+      if (quiet_end < 0 || skip != prev_skip || ob.len != prev_len) quiet_end = now + 50;
+      else if (now >= quiet_end) break;
     }
-    if (mono_ms() >= deadline) { err = ETIMEDOUT; break; }
+    if (now >= deadline) { err = ETIMEDOUT; break; }
+    int64_t wait_ms = deadline - now;
+    if (reaped) {
+      if (quiet_end - now < wait_ms) wait_ms = quiet_end - now;
+    } else if (wait_ms > 10) {
+      wait_ms = 10;
+    }
     struct pollfd pf = { s, POLLIN, 0 };
-    if (poll(&pf, 1, 10) < 0 && errno != EINTR) { err = errno; break; }
+    if (poll(&pf, 1, (int)(wait_ms > INT_MAX ? INT_MAX : wait_ms)) < 0 && errno != EINTR) {
+      err = errno; break;
+    }
   }
 cleanup:
-  reap_child(pid, &reaped, &st, &ru, &err);
+  reap_child(pid, &reaped, &st, &err);
   close_fd(&rdy[0]); close_fd(&rdy[1]); close_fd(&s); close_fd(&m);
-  lean_obj_res ret = mk_wait_res(err, st, stalled, rusage_cpu_ms(&ru), 0u, &ob);
+  lean_obj_res ret = mk_wait_res(err, st, stalled, cpu_ms, 0u, &ob);
   free(ob.data);
   return ret;
 }
@@ -583,10 +622,8 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_tcp_errq(
   if (bad_str(exe_o, exe) || bad_str(seed_o, seed_s)) return mk_err(EINVAL);
   int c = -1, a = -1, rdy[2] = { -1, -1 }, outp[2] = { -1, -1 };
   int err = 0, st = 0, reaped = 0, stalled = 0;
-  uint32_t errq = 0;
+  uint32_t cpu_ms = 0u, errq = 0;
   pid_t pid = -1;
-  struct rusage ru;
-  memset(&ru, 0, sizeof ru);
   buf_t ob = { 0 };
   size_t skip = 0;
   if ((err = tcp_loopback_pair(is_write != 0, &c, &a)) != 0) goto cleanup;
@@ -609,11 +646,7 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_tcp_errq(
   err = wait_ready_byte(rdy[0], 5000);
   close_fd(&rdy[0]);
   if (err != 0) goto cleanup;
-  sleep_ms(stall_ms);
-  pid_t w = wait4(pid, &st, WNOHANG, &ru);
-  if (w == 0) stalled = 1;
-  else if (w == pid) reaped = 1;
-  else { err = errno; goto cleanup; }
+  if ((err = measure_stall(pid, stall_ms, &st, &stalled, &reaped, &cpu_ms)) != 0) goto cleanup;
   if ((err = set_nonblock(a)) != 0) goto cleanup;
   int64_t deadline = mono_ms() + 5000;
   if (is_write) {
@@ -623,9 +656,10 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_tcp_errq(
       err = drain_skip(&a, &ob, &skip, 0x55u);
       if (err != 0 || a < 0) break;
       if (!reaped) {
-        w = wait4(pid, &st, WNOHANG, &ru);
+        pid_t w;
+        do { w = waitpid(pid, &st, WNOHANG); } while (w < 0 && errno == EINTR);
         if (w == pid) { reaped = 1; if (!shut) { (void)shutdown(c, SHUT_WR); shut = 1; } }
-        else if (w < 0 && errno != EINTR) { err = errno; break; }
+        else if (w < 0) { err = errno; break; }
       }
       if (mono_ms() >= deadline) { err = ETIMEDOUT; break; }
       struct pollfd pf = { a, POLLIN, 0 };
@@ -662,11 +696,11 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_tcp_errq(
     }
   }
 cleanup:
-  reap_child(pid, &reaped, &st, &ru, &err);
+  reap_child(pid, &reaped, &st, &err);
   if (err == 0 && c >= 0) errq = count_errqueue(c);
   close_fd(&rdy[0]); close_fd(&rdy[1]); close_fd(&outp[0]); close_fd(&outp[1]);
   close_fd(&a); close_fd(&c);
-  lean_obj_res ret = mk_wait_res(err, st, stalled, rusage_cpu_ms(&ru), errq, &ob);
+  lean_obj_res ret = mk_wait_res(err, st, stalled, cpu_ms, errq, &ob);
   free(ob.data);
   return ret;
 }
