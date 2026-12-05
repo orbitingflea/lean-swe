@@ -65,6 +65,18 @@ extern_lib libleanswe_fs_fuzz pkg := do
   let name := nameToStaticLib "leanswe_fs_fuzz"
   buildStaticLib (pkg.staticLibDir / name) #[oJob]
 
+@[default_target]
+target «leanswe-process-probe» pkg : System.FilePath := do
+  let binFile := pkg.binDir / "leanswe-process-probe"
+  let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Process" / "probe.c"
+  let flags := #["-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
+  buildFileAfterDep binFile srcJob fun srcFile => do
+    IO.FS.createDirAll pkg.binDir
+    proc {
+      cmd := "cc"
+      args := flags ++ #["-o", binFile.toString, srcFile.toString]
+    }
+
 target stdio_fuzz.o pkg : System.FilePath := do
   let oFile := pkg.buildDir / "c" / "stdio_fuzz.o"
   let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Stdio" / "stdio_fuzz.c"
@@ -85,4 +97,4 @@ lean_exe «leanswe-stdio-probe» where
 @[default_target]
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
-  needs := #[«leanswe-envvars-probe», «leanswe-stdio-probe»]
+  needs := #[«leanswe-envvars-probe», «leanswe-process-probe», «leanswe-stdio-probe»]

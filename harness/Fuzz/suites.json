@@ -3,6 +3,7 @@
     "clock": {},
     "envvars": {},
     "fs": {},
+    "process": {},
     "random": {},
     "stdio": {}
   }
