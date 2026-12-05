@@ -1,0 +1,394 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <lean/lean.h>
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define FS_PATH_LIMIT 4096u
+#define FS_SEG_LIMIT 255u
+
+enum fs_err {
+  FS_INVALID_INPUT = 0,
+  FS_NOT_FOUND = 1,
+  FS_ALREADY_EXISTS = 2,
+  FS_NOT_DIR = 3,
+  FS_IS_DIR = 4,
+  FS_NOT_EMPTY = 5,
+  FS_PERMISSION_DENIED = 6,
+  FS_SYMLINK_LOOP = 7,
+  FS_CROSS_DEVICE = 8,
+  FS_BUSY = 9,
+};
+
+enum fs_map_flags {
+  MAP_NONE = 0u,
+  MAP_EEXIST_NOT_EMPTY = 1u << 0,
+  MAP_ALLOW_BUSY = 1u << 1,
+  MAP_DEV_INVALID = 1u << 2,
+};
+
+static lean_obj_res mk_io_err(int err) {
+  return lean_io_result_mk_error(lean_decode_io_error(err != 0 ? err : EIO, NULL));
+}
+
+static lean_obj_res mk_fs_err(enum fs_err tag) {
+  lean_obj_res r = lean_alloc_ctor(0, 1, 0);
+  lean_ctor_set(r, 0, lean_box((size_t)tag));
+  return lean_io_result_mk_ok(r);
+}
+
+static lean_obj_res mk_ok(lean_obj_res val) {
+  lean_obj_res r = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(r, 0, val);
+  return lean_io_result_mk_ok(r);
+}
+
+static lean_obj_res copy_bytes(const void *src, size_t len) {
+  lean_obj_res arr = lean_alloc_sarray(1, len, len);
+  if (len > 0) memcpy(lean_sarray_cptr(arr), src, len);
+  return arr;
+}
+
+static void close_ignore(int fd) {
+  (void)close(fd);
+}
+
+static int close_checked(int fd) {
+  if (close(fd) != 0) {
+    int e = errno;
+    if (e != EINTR) return e != 0 ? e : EIO;
+  }
+  return 0;
+}
+
+static int open_retry(const char *path, int flags, mode_t mode) {
+  int fd;
+  do {
+    fd = (flags & O_CREAT) ? open(path, flags, mode) : open(path, flags);
+  } while (fd < 0 && errno == EINTR);
+  return fd;
+}
+
+static lean_obj_res map_errno(int err, unsigned flags) {
+  switch (err) {
+    case ENOENT:
+      return mk_fs_err(FS_NOT_FOUND);
+    case EEXIST:
+      return mk_fs_err((flags & MAP_EEXIST_NOT_EMPTY) ? FS_NOT_EMPTY : FS_ALREADY_EXISTS);
+    case ENOTDIR:
+      return mk_fs_err(FS_NOT_DIR);
+    case EISDIR:
+      return mk_fs_err(FS_IS_DIR);
+    case ENOTEMPTY:
+      return mk_fs_err(FS_NOT_EMPTY);
+    case EACCES:
+    case EPERM:
+      return mk_fs_err(FS_PERMISSION_DENIED);
+    case ELOOP:
+      return mk_fs_err(FS_SYMLINK_LOOP);
+    case EINVAL:
+    case ENAMETOOLONG:
+      return mk_fs_err(FS_INVALID_INPUT);
+    case EXDEV:
+      return mk_fs_err(FS_CROSS_DEVICE);
+    case EBUSY:
+      if (flags & MAP_ALLOW_BUSY) return mk_fs_err(FS_BUSY);
+      return mk_io_err(err);
+    case ENXIO:
+    case ENODEV:
+      if (flags & MAP_DEV_INVALID) return mk_fs_err(FS_INVALID_INPUT);
+      return mk_io_err(err);
+    default:
+      return mk_io_err(err);
+  }
+}
+
+static int validate_abs_path(b_lean_obj_arg path_obj, char out[FS_PATH_LIMIT]) {
+  size_t len = lean_sarray_size(path_obj);
+  if (len == 0 || len >= FS_PATH_LIMIT) return 0;
+  const uint8_t *p = lean_sarray_cptr(path_obj);
+  if (p[0] != '/') return 0;
+  if (len == 1) {
+    out[0] = '/';
+    out[1] = '\0';
+    return 1;
+  }
+  if (p[len - 1] == '/') return 0;
+  size_t i = 1;
+  while (i < len) {
+    size_t start = i;
+    while (i < len && p[i] != '/') {
+      if (p[i] == 0) return 0;
+      i++;
+    }
+    size_t slen = i - start;
+    if (slen == 0 || slen > FS_SEG_LIMIT) return 0;
+    if (slen == 1 && p[start] == '.') return 0;
+    if (slen == 2 && p[start] == '.' && p[start + 1] == '.') return 0;
+    if (i < len) i++;
+  }
+  memcpy(out, p, len);
+  out[len] = '\0';
+  return 1;
+}
+
+static int validate_mut_abs_path(b_lean_obj_arg path_obj, char out[FS_PATH_LIMIT]) {
+  return lean_sarray_size(path_obj) > 1 && validate_abs_path(path_obj, out);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_cwd(void) {
+  size_t cap = FS_PATH_LIMIT;
+  char *buf = malloc(cap);
+  if (buf == NULL) return mk_io_err(ENOMEM);
+  for (;;) {
+    if (getcwd(buf, cap) != NULL) {
+      lean_obj_res out = copy_bytes(buf, strlen(buf));
+      free(buf);
+      return mk_ok(out);
+    }
+    int e = errno;
+    if (e == ERANGE) {
+      if (cap > SIZE_MAX / 2) {
+        free(buf);
+        return mk_io_err(ENOMEM);
+      }
+      cap *= 2;
+      char *next = realloc(buf, cap);
+      if (next == NULL) {
+        free(buf);
+        return mk_io_err(ENOMEM);
+      }
+      buf = next;
+      continue;
+    }
+    free(buf);
+    if (e == ENOENT) return mk_fs_err(FS_NOT_FOUND);
+    if (e == EACCES) return mk_fs_err(FS_PERMISSION_DENIED);
+    if (e == ENAMETOOLONG) return mk_fs_err(FS_INVALID_INPUT);
+    return mk_io_err(e);
+  }
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_read_file(b_lean_obj_arg path_obj) {
+  char pbuf[FS_PATH_LIMIT];
+  if (!validate_abs_path(path_obj, pbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  int fd = open_retry(pbuf, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC, 0);
+  if (fd < 0) return map_errno(errno, MAP_DEV_INVALID);
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int e = errno;
+    close_ignore(fd);
+    return mk_io_err(e);
+  }
+  if (S_ISDIR(st.st_mode)) {
+    close_ignore(fd);
+    return mk_fs_err(FS_IS_DIR);
+  }
+  if (!S_ISREG(st.st_mode)) {
+    close_ignore(fd);
+    return mk_fs_err(FS_INVALID_INPUT);
+  }
+  size_t cap = FS_PATH_LIMIT;
+  size_t len = 0;
+  uint8_t *buf = malloc(cap);
+  if (buf == NULL) {
+    close_ignore(fd);
+    return mk_io_err(ENOMEM);
+  }
+  for (;;) {
+    if (len == cap) {
+      if (cap > SIZE_MAX / 2) {
+        free(buf);
+        close_ignore(fd);
+        return mk_io_err(ENOMEM);
+      }
+      cap *= 2;
+      uint8_t *next = realloc(buf, cap);
+      if (next == NULL) {
+        free(buf);
+        close_ignore(fd);
+        return mk_io_err(ENOMEM);
+      }
+      buf = next;
+    }
+    size_t avail = cap - len;
+    size_t chunk = avail > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : avail;
+    ssize_t got = read(fd, buf + len, chunk);
+    if (got < 0) {
+      int e = errno;
+      if (e == EINTR) continue;
+      free(buf);
+      close_ignore(fd);
+      return mk_io_err(e);
+    }
+    if (got == 0) break;
+    if ((size_t)got > chunk) {
+      free(buf);
+      close_ignore(fd);
+      return mk_io_err(EIO);
+    }
+    len += (size_t)got;
+  }
+  int cerr = close_checked(fd);
+  if (cerr != 0) {
+    free(buf);
+    return mk_io_err(cerr);
+  }
+  lean_obj_res out = copy_bytes(buf, len);
+  free(buf);
+  return mk_ok(out);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_write_file(b_lean_obj_arg path_obj, b_lean_obj_arg data_obj) {
+  char pbuf[FS_PATH_LIMIT];
+  if (!validate_abs_path(path_obj, pbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  int flags = O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
+  int fd = open_retry(pbuf, flags, 0666);
+  if (fd < 0) return map_errno(errno, MAP_DEV_INVALID);
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int e = errno;
+    close_ignore(fd);
+    return mk_io_err(e);
+  }
+  if (S_ISDIR(st.st_mode)) {
+    close_ignore(fd);
+    return mk_fs_err(FS_IS_DIR);
+  }
+  if (!S_ISREG(st.st_mode)) {
+    close_ignore(fd);
+    return mk_fs_err(FS_INVALID_INPUT);
+  }
+  size_t len = lean_sarray_size(data_obj);
+  const uint8_t *buf = lean_sarray_cptr(data_obj);
+  size_t off = 0;
+  while (off < len) {
+    size_t rem = len - off;
+    size_t chunk = rem > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : rem;
+    ssize_t put = write(fd, buf + off, chunk);
+    if (put < 0) {
+      int e = errno;
+      if (e == EINTR) continue;
+      close_ignore(fd);
+      return mk_io_err(e);
+    }
+    if (put == 0 || (size_t)put > chunk) {
+      close_ignore(fd);
+      return mk_io_err(EIO);
+    }
+    off += (size_t)put;
+  }
+  int cerr = close_checked(fd);
+  if (cerr != 0) return mk_io_err(cerr);
+  return mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_mkdir(b_lean_obj_arg path_obj) {
+  char pbuf[FS_PATH_LIMIT];
+  if (!validate_mut_abs_path(path_obj, pbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  if (mkdir(pbuf, 0777) != 0) return map_errno(errno, MAP_NONE);
+  return mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_unlink(b_lean_obj_arg path_obj) {
+  char pbuf[FS_PATH_LIMIT];
+  if (!validate_mut_abs_path(path_obj, pbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  if (unlink(pbuf) != 0) return map_errno(errno, MAP_ALLOW_BUSY);
+  return mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_rmdir(b_lean_obj_arg path_obj) {
+  char pbuf[FS_PATH_LIMIT];
+  if (!validate_mut_abs_path(path_obj, pbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  if (rmdir(pbuf) != 0) return map_errno(errno, MAP_EEXIST_NOT_EMPTY | MAP_ALLOW_BUSY);
+  return mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_rename(b_lean_obj_arg src_obj, b_lean_obj_arg dst_obj) {
+  char sbuf[FS_PATH_LIMIT];
+  char dbuf[FS_PATH_LIMIT];
+  if (!validate_mut_abs_path(src_obj, sbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  if (!validate_mut_abs_path(dst_obj, dbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  if (rename(sbuf, dbuf) != 0) return map_errno(errno, MAP_EEXIST_NOT_EMPTY | MAP_ALLOW_BUSY);
+  return mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_list_dir(b_lean_obj_arg path_obj) {
+  char pbuf[FS_PATH_LIMIT];
+  if (!validate_abs_path(path_obj, pbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  int fd = open_retry(pbuf, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+  if (fd < 0) return map_errno(errno, MAP_NONE);
+  DIR *dir = fdopendir(fd);
+  if (dir == NULL) {
+    int e = errno;
+    close_ignore(fd);
+    return mk_io_err(e);
+  }
+  lean_obj_res out = lean_mk_empty_array();
+  for (;;) {
+    errno = 0;
+    struct dirent *ent = readdir(dir);
+    if (ent == NULL) {
+      int e = errno;
+      if (e != 0) {
+        (void)closedir(dir);
+        lean_dec_ref(out);
+        return mk_io_err(e);
+      }
+      break;
+    }
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+    out = lean_array_push(out, copy_bytes(ent->d_name, strlen(ent->d_name)));
+  }
+  if (closedir(dir) != 0) {
+    int e = errno;
+    if (e != EINTR) {
+      lean_dec_ref(out);
+      return mk_io_err(e);
+    }
+  }
+  return mk_ok(out);
+}
+
+static lean_obj_res do_stat(b_lean_obj_arg path_obj, int follow) {
+  char pbuf[FS_PATH_LIMIT];
+  if (!validate_abs_path(path_obj, pbuf)) return mk_fs_err(FS_INVALID_INPUT);
+  struct stat st;
+  int rc = follow ? stat(pbuf, &st) : lstat(pbuf, &st);
+  if (rc != 0) return map_errno(errno, MAP_NONE);
+  uint32_t mode = (uint32_t)(st.st_mode & 07777);
+  uint64_t sz = st.st_size > 0 ? (uint64_t)st.st_size : 0u;
+  lean_obj_res info;
+  if (S_ISREG(st.st_mode)) {
+    info = lean_alloc_ctor(0, 1, sizeof(uint32_t));
+    lean_ctor_set(info, 0, lean_uint64_to_nat(sz));
+    lean_ctor_set_uint32(info, sizeof(void *), mode);
+  } else if (S_ISDIR(st.st_mode)) {
+    info = lean_alloc_ctor(1, 0, sizeof(uint32_t));
+    lean_ctor_set_uint32(info, 0, mode);
+  } else if (S_ISLNK(st.st_mode)) {
+    info = lean_alloc_ctor(2, 1, 0);
+    lean_ctor_set(info, 0, lean_uint64_to_nat(sz));
+  } else {
+    info = lean_alloc_ctor(3, 0, sizeof(uint32_t));
+    lean_ctor_set_uint32(info, 0, mode);
+  }
+  return mk_ok(info);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_stat(b_lean_obj_arg path_obj) {
+  return do_stat(path_obj, 1);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fs_lstat(b_lean_obj_arg path_obj) {
+  return do_stat(path_obj, 0);
+}
