@@ -29,7 +29,7 @@ def isV4 (u : Uuid) : Bool :=
   Impl.isV4 u
 
 /-- Format a UUID as the canonical 36-character lowercase hyphenated ASCII string. -/
-def toString (u : Uuid) : String :=
+protected def toString (u : Uuid) : String :=
   Impl.toString u
 
 /--

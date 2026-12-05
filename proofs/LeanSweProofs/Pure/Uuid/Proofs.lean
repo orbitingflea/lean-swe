@@ -1074,4 +1074,15 @@ theorem vec_neg_parse_non_ascii :
     ("919108f7-52d1-4320-9bac-f847db414０").utf8ByteSize = 36 ∧
     Uuid.parse "919108f7-52d1-4320-9bac-f847db414０" = none := by decide
 
+section
+open LeanSwe.Pure.Uuid.Uuid
+
+theorem toString_open_unambiguous :
+    toString (42 : Nat) = "42" ∧
+    toString nil = nil.toString ∧
+    Uuid.toString nil = nil.toString :=
+  ⟨rfl, rfl, rfl⟩
+
+end
+
 end LeanSweProofs.Pure.Uuid.Proofs
