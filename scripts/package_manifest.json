@@ -26,6 +26,10 @@
       "external_boundary": true,
       "fuzz_suite": "stdio"
     },
+    "LeanSwe.Pure.Base64": {
+      "deps": [],
+      "external_boundary": false
+    },
     "LeanSwe.Pure.CryptoHash": {
       "deps": [],
       "external_boundary": false
