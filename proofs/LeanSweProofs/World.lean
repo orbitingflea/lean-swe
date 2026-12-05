@@ -6,8 +6,11 @@ Shared two-part OS world model for public-state behavior models (`EnvVars`, `Std
 `Process`, and `Sqlite` via paths in `fs`; `Clock` and `Random` remain standalone).
 
 Between any two calls, outside processes may transition `World` to any other valid `World`
-preserving the active process ID `self` and `self`'s read-only environment `env`. Caller proofs
-add local exclusivity assumptions only where needed (for example, inside a private directory).
+preserving the active process ID `self`, `self`'s read-only environment `env`, and `self`'s emitted
+output logs (`stdout.written` and `stderr.written`). Input stream state (`stdin.unread`,
+`stdin.eof`, `stdin.closed`) and output `closed` flags remain changeable by outside processes;
+`cwd` stability is deferred until `Fs`. Caller proofs add local exclusivity assumptions only where
+needed (for example, inside a private directory).
 -/
 
 namespace LeanSweProofs
@@ -29,13 +32,18 @@ def isValid (w : World) : Bool :=
   w.fs.isValid && w.procs.isValid
 
 /--
-True iff `w'` is reachable from `w` via outside-process changes between two calls: both worlds
-are valid, the active process ID `self` is unchanged, and `self`'s read-only `env` is preserved.
+True iff `w'` is reachable from `w` via outside-process changes between two calls: both worlds are
+valid, and the active process keeps its `self` ID, read-only `env`, and emitted `stdout.written` /
+`stderr.written` logs.
 -/
 def externalStep (w w' : World) : Bool :=
-  w.isValid && w'.isValid &&
-    w'.procs.self == w.procs.self &&
-    w'.procs.selfEnv? == w.procs.selfEnv?
+  w.isValid && w'.isValid && w'.procs.self == w.procs.self &&
+    match w.procs.selfProc?, w'.procs.selfProc? with
+    | some p, some p' =>
+      p'.env == p.env &&
+        p'.stdout.written == p.stdout.written &&
+        p'.stderr.written == p.stderr.written
+    | _, _ => false
 
 end World
 

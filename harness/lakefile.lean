@@ -7,7 +7,7 @@ open Lake DSL
 
 package «lean-swe-harness» where
   packagesDir := "../.lake/packages"
-  moreLinkArgs := #["-Wl,-z,now"]
+  moreLinkArgs := #["-Wl,-z,now", "-Wl,--wrap=getrandom"]
   leanOptions := #[
     ⟨`autoImplicit, false⟩,
     ⟨`relaxedAutoImplicit, false⟩,
@@ -21,6 +21,19 @@ require «lean-swe» from ".."
 @[default_target]
 lean_lib Fuzz where
   globs := #[.submodules `Fuzz]
+
+target sig_pump.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "sig_pump.o"
+  let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Common" / "sig_pump.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
+  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
+
+@[default_target]
+extern_lib libleanswe_fuzz_sig pkg := do
+  let oJob ← sig_pump.o.fetch
+  let name := nameToStaticLib "leanswe_fuzz_sig"
+  buildStaticLib (pkg.staticLibDir / name) #[oJob]
 
 target exec_env.o pkg : System.FilePath := do
   let oFile := pkg.buildDir / "c" / "exec_env.o"

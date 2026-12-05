@@ -6,7 +6,11 @@ Process-table slice (`procs`) of the shared `LeanSweProofs.World` state.
 
 Tracks the active process ID `self` together with per-process working directory (`cwd`),
 read-only ordered `(key, value)` environment pairs, unread `stdin` bytes (with end-of-file and
-closed flags), and written `stdout`/`stderr` byte logs (with closed flags).
+closed flags), and per-channel `stdout`/`stderr` byte logs (with closed flags).
+
+`stdout.written` and `stderr.written` record the exact byte sequences emitted by the active process
+to output channel `1` and channel `2` respectively — not separate files on disk — so this model
+remains valid even when both channels point to a shared terminal, merged log, or discard stream.
 -/
 
 namespace LeanSweProofs.World

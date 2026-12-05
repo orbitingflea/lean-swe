@@ -9,8 +9,13 @@ Logical behavior model for `LeanSwe.Io.Stdio` (`readStdin`, `writeStdout`, `writ
   closed; appends all `bytes` when open (`midClosePrefix? = none`); or appends `bytes[0..k)`
   (`k < bytes.size`) and marks `closed := true` with `.closed` on mid-write peer close
   (`midClosePrefix? = some k`). Peer closure after all bytes land is `.written` + `externalStep`.
-Only closed/broken streams are modeled as failures; fatal host faults (`ENOMEM`, `ENOSPC`, `EIO`,
-`EFAULT`) and `O_NONBLOCK` (`EAGAIN`) are outside this model.
+Inherited `O_NONBLOCK` descriptors are waited and retried internally so callers see normal waiting
+streams. Under Lean `4.37`, detached launch streams (`0`, `1`, `2` closed at spawn) map to
+`/dev/null` (immediate EOF on read; writes succeed and discard bytes). `stdout.written` and
+`stderr.written` are per-channel emission logs (exact byte sequences sent to channels `1` and `2`,
+even when both share a terminal or merged stream). The single `.closed` outcome covers any closed
+or unusable stream (disconnected peer, wrong-direction descriptor, directory input, reset socket);
+fatal host faults (`ENOMEM`, `ENOSPC`, `EIO`, `EFAULT`) stay outside this model.
 -/
 
 namespace LeanSweProofs.Io.Stdio.Model
