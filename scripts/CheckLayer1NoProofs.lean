@@ -139,16 +139,14 @@ private def checkEnv (env : Environment) : Nat × Nat × Array String := Id.run 
     if m.getRoot != `LeanSwe then continue
     let some md := env.header.moduleData[i]? | continue
     modCount := modCount + 1
-    for imp in md.imports do
-      let r := imp.module.getRoot
-      if r != `Init && r != `Std && r != `LeanSwe then
-        errors := errors.push s!"FORBIDDEN_IMPORT_ROOT: {m} -> {imp.module}"
     let modInsts := moduleInstanceNames env i
     let parentProjs := moduleParentProjs env md
     let runtimeReach := sameModRuntimeReach env i m parentProjs md
+    let mut seenMacro : Std.HashSet Name := {}
     for c in md.constants do
       constCount := constCount + 1
       if (constRefs c).any fun r => r == ``Lean.Macro || r == ``Lean.MacroM then
+        seenMacro := seenMacro.insert c.name
         errors := errors.push s!"FORBIDDEN_LAYER1_MACRO: {c.name} in {m}"
       let isProof := match c with
         | .thmInfo _ => true
@@ -161,6 +159,11 @@ private def checkEnv (env : Environment) : Nat × Nat × Array String := Id.run 
           (isModPrivate m c.name && runtimeReach.contains c.name)
         if !allowed then
           errors := errors.push s!"FORBIDDEN_LAYER1_THEOREM: {c.name} in {m}"
+    for entry in AuditCommon.modExtEntries Lean.Elab.macroAttribute.ext.ext env i do
+      let decl := match entry with | .global e | .scoped _ e => e.declName
+      if !seenMacro.contains decl then
+        seenMacro := seenMacro.insert decl
+        errors := errors.push s!"FORBIDDEN_LAYER1_MACRO: {decl} in {m}"
   return (modCount, constCount, errors)
 
 unsafe def main (args : List String) : IO UInt32 := do

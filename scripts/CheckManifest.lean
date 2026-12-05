@@ -24,10 +24,29 @@ private def loadSuites (path : System.FilePath := "harness/Fuzz/suites.json") :
   catch e =>
     return .error e.toString
 
+private def isStrName : Name → Bool
+  | .str _ _ => true
+  | _ => false
+
+private def splitRoleMod? (m : Name) : Option Name :=
+  let rec go (pkg : Name) : List Name → Option Name
+    | .str _ s :: rest =>
+      if s == "Types" || s == "Interface" || s == "Impl" then
+        if rest.all isStrName then some pkg else none
+      else if AuditCommon.reservedRoleSegs.contains s then none
+      else go (Name.mkStr pkg s) rest
+    | _ => none
+  match m.components with
+  | `LeanSwe :: ns :: .str _ head :: rest =>
+    if (ns == `Pure || ns == `Io) && !AuditCommon.reservedRoleSegs.contains head then
+      go (Name.mkStr (`LeanSwe ++ ns) head) rest
+    else none
+  | _ => none
+
 private def discoverKnownPkgs (leanSweMods : Array Name) : Std.HashSet Name :=
   leanSweMods.foldl (init := {}) fun pkgs m =>
-    match AuditCommon.splitRoleMod? m with
-    | some (pkg, _) => pkgs.insert pkg
+    match splitRoleMod? m with
+    | some pkg => pkgs.insert pkg
     | none => pkgs
 
 private partial def hasCycleFrom (manifest : Std.HashMap Name AuditCommon.PkgEntry) (node : Name)
