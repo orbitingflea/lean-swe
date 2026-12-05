@@ -1,9 +1,3 @@
-/-!
-Linux wall-clock, monotonic-clock, and sleep bindings (`CLOCK_REALTIME`, `CLOCK_MONOTONIC`).
-Assumes a healthy kernel with monotonic uptime below `2^62` ns (~146 years); `nowWall` and
-`nowMono` abort via `lean_internal_panic` only on impossible fatal `clock_gettime` failures.
--/
-
 namespace LeanSwe.Io.Clock
 
 @[extern "leanswe_clock_now"]

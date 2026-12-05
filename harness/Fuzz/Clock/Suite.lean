@@ -5,13 +5,10 @@ import LeanSwe.Io.Clock.Interface
 import LeanSweProofs.Io.Clock.Model
 import Std.Time
 
-/-! Real-execution fuzz suite for `LeanSwe.Io.Clock` against `LeanSweProofs.Io.Clock.Model`. -/
-
 namespace Fuzz.Clock
 
 open Fuzz.Common LeanSwe.Io.Clock LeanSweProofs.Io.Clock
 
--- Linux `asm-generic/errno-base.h` value (`x86_64` and `aarch64`).
 private def einvalCode : UInt32 := 22
 
 private def isEinval : IO.Error → Bool
@@ -19,7 +16,7 @@ private def isEinval : IO.Error → Bool
   | _ => false
 
 private def invalidSleeps : Array UInt64 :=
-  #[maxSleepNanos.toUInt64, (maxSleepNanos + 1).toUInt64, (UInt64.size - 1).toUInt64]
+  #[sleepNanosLimit.toUInt64, (sleepNanosLimit + 1).toUInt64, (UInt64.size - 1).toUInt64]
 
 private structure RunState where
   model : State := {}
@@ -84,7 +81,6 @@ private def runClock (seed : UInt64) (steps : Nat) : IO Unit := do
   (rs, _) ← execStep rs seed "edge_wall" .nowWall
   for ns in invalidSleeps do
     (rs, _) ← execStep rs seed s!"invalid_{ns}" (.sleep ns)
-  -- Coarse `nowMono` unit cross-check wrapped around a 1 s (`tv_sec = 1`) sleep.
   let r0a ← IO.monoNanosNow
   let (rs1, o0) ← execStep rs seed "edge_mono0" .nowMono
   let r0b ← IO.monoNanosNow
@@ -101,7 +97,6 @@ private def runClock (seed : UInt64) (steps : Nat) : IO Unit := do
     if dm * 2 < lo || dm > hi * 2 then
       throw <| IO.userError s!"seed={seed}: mono delta mismatch dm={dm} ref=[{lo}, {hi}]"
   | _, _ => throw <| IO.userError s!"seed={seed}: unexpected mono outcome"
-  -- Verify `TIMER_ABSTIME` sleep finishes promptly under rapid `SIGALRM` (`20` us) interruption.
   let eintrReq : UInt64 := 20_000_000
   let ((rsE, elapsed), hits) ← withSigalrm 20_000 do
     let t0 ← IO.monoNanosNow
@@ -122,7 +117,6 @@ private def runClock (seed : UInt64) (steps : Nat) : IO Unit := do
   if rs.wallChecked == 0 then
     throw <| IO.userError s!"seed={seed}: all {rs.wallSkipped} wall-clock checks were skipped"
 
-/-- Fuzz suite entry for `LeanSwe.Io.Clock`. -/
 def suite : FuzzSuite := { name := "clock", run := runClock }
 
 end Fuzz.Clock

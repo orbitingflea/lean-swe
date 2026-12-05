@@ -1,16 +1,5 @@
 import AuditCommon
 
-/-!
-Verify `@[extern]` boundary placement, per-package symbol prefixes, and pure-package `IO`
-isolation across compiled `LeanSwe` and `LeanSweProofs` modules. Every `@[extern]` declaration
-must be a module-private `opaque` (without `_unsafe_rec`) in `<Pkg>.Interface` for a manifest
-package with `external_boundary == true`, use only `all`/`c` standard ASCII symbols prefixed with
-`leanswe_<pkg_lower>_` plus a non-empty suffix (with pairwise non-overlapping prefixes across
-`external_boundary == true` packages), and return `IO` or `BaseIO` (final parameter
-`ST.Internal.Void IO.RealWorld`). Declarations inside `LeanSwe.*` modules of packages with
-`external_boundary == false` must not transitively reference `IO.RealWorld`.
--/
-
 open Lean Meta
 
 private def externPrefixFor (pkg : Name) : Option String :=
@@ -150,7 +139,6 @@ private def checkEnv (env : Environment) (manifest : Std.HashMap Name AuditCommo
     return (modsN, extN, errs)).toIO ctx { env }
   return res
 
-/-- Entry point for `CheckExtern`. -/
 unsafe def main (args : List String) : IO UInt32 := do
   let some env ← AuditCommon.loadProjectEnv args | return 1
   let manifest ← match ← AuditCommon.loadManifest with

@@ -86,7 +86,6 @@ private def exitMsg (h : IO.FS.Stream) (code : UInt32) (msg : String) : IO UInt3
   writeLine h msg
   return code
 
-/-- Execute the fuzz runner CLI against an explicit suite list. -/
 def runWithSuites (reg : List FuzzSuite) (args : List String) : IO UInt32 := do
   let out ← IO.getStdout
   let err ← IO.getStderr
@@ -110,5 +109,4 @@ def runWithSuites (reg : List FuzzSuite) (args : List String) : IO UInt32 := do
     let names := ", ".intercalate failed
     exitMsg err 1 s!"FUZZ_RUN_FAILED failed={failed.length}/{sel.length}: {names}"
 
-/-- Entry point for `leanswe-fuzz`. -/
 def main (args : List String) : IO UInt32 := runWithSuites suites args

@@ -1,11 +1,5 @@
 import AuditCommon
 
-/-!
-Verify that every `.lean` source file under `LeanSwe/` is transitively imported by `LeanSwe`
-and every `.lean` source file under `proofs/LeanSweProofs/` is transitively imported by
-`LeanSweProofs`.
--/
-
 open Lean
 
 private def buildAdj (env : Environment) : Std.HashMap Name (Array Name) := Id.run do
@@ -53,7 +47,6 @@ private def checkImports (env : Environment) : IO (Nat × Array String) := do
           errors := errors.push s!"UNIMPORTED_MODULE: {entry} ({m})"
   return (checked, errors.qsort (· < ·))
 
-/-- Entry point for `CheckImportsComplete`. -/
 unsafe def main (args : List String) : IO UInt32 := do
   let some env ← AuditCommon.loadProjectEnv args | return 1
   try

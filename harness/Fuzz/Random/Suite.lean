@@ -4,15 +4,12 @@ import Fuzz.Common.Suite
 import LeanSwe.Io.Random.Interface
 import LeanSweProofs.Io.Random.Model
 
-/-! Real-execution fuzz suite checking `LeanSwe.Io.Random.randomBytes` against its model. -/
-
 namespace Fuzz.Random
 
 open Fuzz.Common
 open LeanSwe.Io.Random
 open LeanSweProofs.Io.Random.Model
 
--- Linux `asm-generic/errno-base.h` value (`x86_64` and `aarch64`).
 private def einvalCode : UInt32 := 22
 
 private def isEinval : IO.Error → Bool
@@ -56,7 +53,7 @@ private def checkCall (label : String) (seed : UInt64) (s : State) (n : Nat) :
     let detail := match out with
       | .invalidInput => s!"unexpected EINVAL: {errMsg}"
       | .ok bytes =>
-        if n >= maxRandomBytes then s!"expected EINVAL, got {bytes.size} bytes"
+        if n >= randomBytesLimit then s!"expected EINVAL, got {bytes.size} bytes"
         else if bytes.size != n then s!"got length {bytes.size}"
         else s!"duplicate output at length >= {uniqueThreshold}"
     throw (IO.userError s!"{label} seed={seed} n={n}: {detail}")
@@ -81,8 +78,6 @@ private def runSuite (seed : UInt64) (steps : Nat) : IO Unit := do
     rng := nextRng
     let (next, _) ← checkCall s!"step[{i}]" seed state n
     state := next
-  -- Run at the end so the 32 MiB buffer is not retained in `State.seen` across the loop.
-  -- `rawGetrandom` routes through `SYS_getrandom` so `SIGALRM` triggers real kernel short reads.
   let mut sawSig := false
   for attempt in [:4] do
     let ((nextBig, big?), hits) ← withSigalrm 50_000 (rawGetrandom := true) do
@@ -97,7 +92,6 @@ private def runSuite (seed : UInt64) (steps : Nat) : IO Unit := do
   if !sawSig then
     throw (IO.userError s!"multi_chunk seed={seed}: 0 SIGALRM deliveries across 4 attempts")
 
-/-- Registered fuzz suite for `LeanSwe.Io.Random`. -/
 def suite : FuzzSuite := { name := "random", run := runSuite }
 
 end Fuzz.Random

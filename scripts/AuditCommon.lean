@@ -1,48 +1,37 @@
 import Lean
 
-/-!
-Shared loader, project-module helpers, and strict manifest parser for audit scripts.
--/
-
 namespace AuditCommon
 
 open Lean
 
-/-- Manifest metadata for one `LeanSwe.*` package. -/
 structure PkgEntry where
   deps : Array Name := #[]
   extBoundary : Bool := false
   fuzzSuite? : Option String := none
   deriving Inhabited
 
-/-- Throw `MISSING_REQUIRED_FILE` when `p` does not exist or is a directory. -/
 def requireFile (p : System.FilePath) : IO Unit := do
   unless (← p.pathExists) && !(← p.isDir) do
     throw (IO.userError s!"MISSING_REQUIRED_FILE: {p}")
 
-/-- Return whether `m` belongs to `LeanSwe` or `LeanSweProofs`. -/
 def isProjectMod (m : Name) : Bool :=
   m.getRoot == `LeanSwe || m.getRoot == `LeanSweProofs
 
-/-- Return whether `m` is in the package-independent `LeanSweProofs.World` namespace. -/
 def isSharedWorldMod (m : Name) : Bool :=
   match m.components with
   | `LeanSweProofs :: `World :: _ => true
   | _ => false
 
-/-- Return whether `p` is a package under the `LeanSwe.Io` namespace (`LeanSwe.Io.<...>`). -/
 def isIoPkg (p : Name) : Bool :=
   match p.components with
   | `LeanSwe :: `Io :: _ :: _ => true
   | _ => false
 
-/-- Return whether `p` is a package under the `LeanSwe.Pure` namespace (`LeanSwe.Pure.<...>`). -/
 def isPurePkg (p : Name) : Bool :=
   match p.components with
   | `LeanSwe :: `Pure :: _ :: _ => true
   | _ => false
 
-/-- Return direct constant references in a declaration's type, value, and inductive family. -/
 def constRefs (ci : ConstantInfo) : Array Name :=
   let valUsed := match ci with
     | .defnInfo v => v.value.getUsedConstants
@@ -62,7 +51,6 @@ private def isAsciiAlpha (c : Char) : Bool :=
 private def isAsciiAlnum (c : Char) : Bool :=
   isAsciiAlpha c || ('0' <= c && c <= '9')
 
-/-- Return whether `c` is an ASCII identifier character (`[A-Za-z0-9_]`). -/
 def isAsciiIdentChar (c : Char) : Bool :=
   isAsciiAlnum c || c == '_'
 
@@ -73,7 +61,6 @@ private def isValidPkgKey (s : String) : Bool :=
       | c :: rest => (isAsciiAlpha c || c == '_') && rest.all isAsciiIdentChar
       | [] => false
 
-/-- Return whether `s` is a valid ASCII fuzz suite key (`[A-Za-z0-9][A-Za-z0-9_.-]*`). -/
 def isValidSuiteKey (s : String) : Bool :=
   match s.toList with
   | c :: rest =>
@@ -118,7 +105,6 @@ private def parseManifestJson (raw : String) : Except String (Std.HashMap Name P
         pure (some fs)
     return out.insert k.toName { deps, extBoundary := eb, fuzzSuite? }
 
-/-- Read and validate `package_manifest.json` (parsed via standard `Lean.Json.parse`). -/
 def loadManifest (path : System.FilePath := "scripts/package_manifest.json") :
     IO (Except String (Std.HashMap Name PkgEntry)) := do
   try
@@ -127,7 +113,6 @@ def loadManifest (path : System.FilePath := "scripts/package_manifest.json") :
   catch e =>
     return .error e.toString
 
-/-- Return the longest-prefix manifest package for a non-umbrella project module. -/
 def pkgOf (manifestPkgs : Array Name) (m : Name) : Option Name :=
   if !isProjectMod m || m == `LeanSwe || m == `LeanSweProofs || isSharedWorldMod m then none
   else
@@ -155,8 +140,6 @@ private unsafe def findProjectInitializers (roots : Array Import) : IO (Array St
             errs := errs.push s!"FORBIDDEN_INITIALIZER: {m} {decl}"
     return errs.qsort (· < ·)
 
-/-- Validate empty CLI args, reject project initializers before enabling execution, and load
-`LeanSwe` and `LeanSweProofs` with extensions. -/
 unsafe def loadProjectEnv (args : List String) : IO (Option Environment) := do
   try
     if let arg :: _ := args then
