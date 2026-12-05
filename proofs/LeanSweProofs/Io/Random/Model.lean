@@ -19,7 +19,7 @@ example, a deterministic counter satisfies non-repetition).
 namespace LeanSweProofs.Io.Random.Model
 
 /-- Exclusive upper bound (`2^62` bytes) on accepted `randomBytes` lengths. -/
-def maxRandomBytes : Nat := 1 <<< 62
+def randomBytesLimit : Nat := 1 <<< 62
 
 /-- Minimum byte length (`10` bytes, `80` bits) guaranteed not to repeat within a session. -/
 def uniqueThreshold : Nat := 10
@@ -44,9 +44,9 @@ Advance `s` for one `randomBytes n` call: `.invalidInput` iff `n >= maxRandomByt
 -/
 def step (s : State) (n : Nat) (out : Outcome) : Option State :=
   match out with
-  | .invalidInput => if n >= maxRandomBytes then some s else none
+  | .invalidInput => if n >= randomBytesLimit then some s else none
   | .ok bytes =>
-    if n >= maxRandomBytes || bytes.size != n then
+    if n >= randomBytesLimit || bytes.size != n then
       none
     else if n >= uniqueThreshold then
       if s.seen.contains bytes then none

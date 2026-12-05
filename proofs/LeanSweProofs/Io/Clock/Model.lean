@@ -14,7 +14,7 @@ the fuzz suite.
 namespace LeanSweProofs.Io.Clock
 
 /-- Exclusive upper bound (`2^62` ns, ~146 years) on accepted `sleep` durations. -/
-def maxSleepNanos : Nat := 1 <<< 62
+def sleepNanosLimit : Nat := 1 <<< 62
 
 /-- Callable operations on `LeanSwe.Io.Clock`. -/
 inductive Op where
@@ -41,9 +41,9 @@ def step (s : State) (op : Op) (out : Outcome) : Option State :=
   match op, out with
   | .nowWall, .wall _ => some s
   | .nowMono, .mono ns => if ns >= s.minMono then some { minMono := ns } else none
-  | .sleep nanos, .invalidInput => if nanos.toNat >= maxSleepNanos then some s else none
+  | .sleep nanos, .invalidInput => if nanos.toNat >= sleepNanosLimit then some s else none
   | .sleep nanos, .slept =>
-    if nanos.toNat < maxSleepNanos then some { minMono := s.minMono + nanos.toNat } else none
+    if nanos.toNat < sleepNanosLimit then some { minMono := s.minMono + nanos.toNat } else none
   | _, _ => none
 
 end LeanSweProofs.Io.Clock

@@ -56,7 +56,7 @@ private def checkCall (label : String) (seed : UInt64) (s : State) (n : Nat) :
     let detail := match out with
       | .invalidInput => s!"unexpected EINVAL: {errMsg}"
       | .ok bytes =>
-        if n >= maxRandomBytes then s!"expected EINVAL, got {bytes.size} bytes"
+        if n >= randomBytesLimit then s!"expected EINVAL, got {bytes.size} bytes"
         else if bytes.size != n then s!"got length {bytes.size}"
         else s!"duplicate output at length >= {uniqueThreshold}"
     throw (IO.userError s!"{label} seed={seed} n={n}: {detail}")

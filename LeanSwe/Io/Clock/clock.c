@@ -5,7 +5,7 @@
 #include <time.h>
 
 #define NSEC_PER_SEC 1000000000L
-#define MAX_SLEEP_NANOS (1ULL << 62)
+#define SLEEP_NANOS_LIMIT (1ULL << 62)
 
 _Static_assert(sizeof(time_t) == sizeof(int64_t) && (time_t)-1 < 0, "64-bit signed time_t");
 
@@ -34,7 +34,7 @@ LEAN_EXPORT lean_obj_res leanswe_clock_now(uint8_t mono) {
 }
 
 LEAN_EXPORT lean_obj_res leanswe_clock_sleep(uint64_t nanos) {
-  if (nanos >= MAX_SLEEP_NANOS) return mk_err(EINVAL);
+  if (nanos >= SLEEP_NANOS_LIMIT) return mk_err(EINVAL);
   if (nanos == 0) return lean_io_result_mk_ok(lean_box(0));
   struct timespec deadline;
   if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) return mk_err(errno);

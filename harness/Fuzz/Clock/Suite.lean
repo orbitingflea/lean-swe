@@ -19,7 +19,7 @@ private def isEinval : IO.Error → Bool
   | _ => false
 
 private def invalidSleeps : Array UInt64 :=
-  #[maxSleepNanos.toUInt64, (maxSleepNanos + 1).toUInt64, (UInt64.size - 1).toUInt64]
+  #[sleepNanosLimit.toUInt64, (sleepNanosLimit + 1).toUInt64, (UInt64.size - 1).toUInt64]
 
 private structure RunState where
   model : State := {}
