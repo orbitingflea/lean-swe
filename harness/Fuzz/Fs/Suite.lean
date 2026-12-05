@@ -194,7 +194,7 @@ private def initEnv (sandbox : ByteArray) (umask : UInt32)
   let m : HostMeta := {
     umask, euid, egid, groups, owners,
     protectedSymlinks, protectedRegular, protectedFifos,
-    cwdAlive := true
+    cwd := .alive
   }
   checkValid "init" (w, m)
   pure (w, m)
@@ -229,7 +229,7 @@ private def setupChdir (tag : String) (env : Env) (path : ByteArray) : IO Env :=
   let some proc := env.1.procs.selfProc? | throw (IO.userError s!"{tag}: missing self proc")
   let table' := env.1.procs.table.insert env.1.procs.self { proc with cwd := p }
   let env' := ({ env.1 with procs := { env.1.procs with table := table' } },
-    { env.2 with cwdAlive := true })
+    { env.2 with cwd := .alive })
   checkValid tag env'
   pure env'
 
@@ -527,12 +527,102 @@ private def checkModelRules : IO Unit := do
   assertTrue "model.short_cwd.priv"
     ((step wcwd { mcwd with euid := 0 } .cwd (.bytes (b "/anc/sub"))).isSome &&
       (step wcwd { mcwd with euid := 0 } .cwd (.err .permissionDenied)).isNone)
-  let mcwdDead := { mcwd with cwdAlive := false }
+  let mcwdDead := { mcwd with cwd := .dead 0o755 1000 1000 (.live (ap ["anc"])) }
+  checkValid "model.short_cwd.dead" (wcwd, mcwdDead)
   assertTrue "model.short_cwd.dead"
     ((step wcwd mcwdDead .cwd (.err .notFound)).isSome &&
+      (step wcwd mcwdDead .cwd (.err .permissionDenied)).isSome &&
       (step wcwd mcwdDead .cwd (.bytes (b "/anc/sub"))).isNone &&
-      (step wcwd mcwdDead .cwd (.err .permissionDenied)).isNone &&
-      (step wcwd mcwdDead .cwd (.err .invalidInput)).isNone)
+      (step wcwd mcwdDead .cwd (.err .invalidInput)).isNone &&
+      (step wcwd { mcwdDead with euid := 0 } .cwd (.err .notFound)).isSome &&
+      (step wcwd { mcwdDead with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let (wd1, md1) := mkBase [
+    (ap ["base"], .dir 0o755),
+    (ap ["base", "anc"], .dir 0o755),
+    (ap ["base", "anc", "sub"], .dir 0o755),
+    (ap ["base", "f"], .file (b "x") 0o644)
+  ] [] [] (cwdPath := ap ["base", "anc", "sub"])
+  let some (wd1a, md1a) := step wd1 md1 (.rmdir (b "/base/anc/sub")) .unit
+    | throw (IO.userError "model.dead_cwd.rm755")
+  checkValid "model.dead_cwd.rm755" (wd1a, md1a)
+  assertTrue "model.dead_cwd.755_strict"
+    (md1a.cwd == .dead 0o755 1000 1000 (.live (ap ["base", "anc"])) &&
+      (step wd1a md1a .cwd (.err .notFound)).isSome &&
+      (step wd1a md1a .cwd (.err .permissionDenied)).isNone)
+  let some (wd1b, md1b) := step wd1a md1a (.rename (b "/base/anc") (b "/base/other")) .unit
+    | throw (IO.userError "model.dead_cwd.ren_par")
+  checkValid "model.dead_cwd.ren_par" (wd1b, md1b)
+  let some (wd1c, md1c) := step wd1b md1b (.chmod (b "/base/other") 0o444) .unit
+    | throw (IO.userError "model.dead_cwd.ch_par")
+  checkValid "model.dead_cwd.ch_par" (wd1c, md1c)
+  assertTrue "model.dead_cwd.par_444"
+    (md1c.cwd == .dead 0o755 1000 1000 (.live (ap ["base", "other"])) &&
+      (step wd1c md1c .cwd (.err .permissionDenied)).isSome &&
+      (step wd1c { md1c with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let some (wd1d, md1d) := step wd1c md1c (.rmdir (b "/base/other")) .unit
+    | throw (IO.userError "model.dead_cwd.rm_par")
+  checkValid "model.dead_cwd.rm_par" (wd1d, md1d)
+  assertTrue "model.dead_cwd.par_dead"
+    (md1d.cwd == .dead 0o755 1000 1000 (.dead 0o444 1000 1000) &&
+      (step wd1d md1d .cwd (.err .permissionDenied)).isSome &&
+      (step wd1d { md1d with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let (wd2, md2) := mkBase [
+    (ap ["base"], .dir 0o755),
+    (ap ["base", "anc"], .dir 0o755),
+    (ap ["base", "anc", "sub"], .dir 0o000)
+  ] [] [] (cwdPath := ap ["base", "anc", "sub"])
+  let some (wd2a, md2a) := step wd2 md2 (.rmdir (b "/base/anc/sub")) .unit
+    | throw (IO.userError "model.dead_cwd.rm000")
+  checkValid "model.dead_cwd.rm000" (wd2a, md2a)
+  assertTrue "model.dead_cwd.000_deny"
+    ((step wd2a md2a .cwd (.err .permissionDenied)).isSome &&
+      (step wd2a { md2a with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let some (wd2b, md2b) := step wd2a md2a (.mkdir (b "/base/anc/sub")) .unit
+    | throw (IO.userError "model.dead_cwd.recreate")
+  checkValid "model.dead_cwd.recreate" (wd2b, md2b)
+  assertTrue "model.dead_cwd.recreate_deny"
+    ((step wd2b md2b .cwd (.err .permissionDenied)).isSome &&
+      (step wd2b { md2b with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let some (wd2c, md2c) := step wd2b md2b (.rmdir (b "/base/anc/sub")) .unit
+    | throw (IO.userError "model.dead_cwd.re_rm")
+  checkValid "model.dead_cwd.re_rm" (wd2c, md2c)
+  assertTrue "model.dead_cwd.re_rm_deny"
+    ((step wd2c md2c .cwd (.err .permissionDenied)).isSome &&
+      (step wd2c { md2c with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let (wd3, md3) := mkBase [
+    (ap ["base"], .dir 0o755),
+    (ap ["base", "src"], .dir 0o755),
+    (ap ["base", "dst"], .dir 0o000)
+  ] [] [] (cwdPath := ap ["base", "dst"])
+  let some (wd3a, md3a) := step wd3 md3 (.rename (b "/base/src") (b "/base/dst")) .unit
+    | throw (IO.userError "model.dead_cwd.ren_over_cwd")
+  checkValid "model.dead_cwd.ren_over_cwd" (wd3a, md3a)
+  assertTrue "model.dead_cwd.ren_over_cwd"
+    (md3a.cwd == .dead 0o000 1000 1000 (.live (ap ["base"])) &&
+      (step wd3a md3a .cwd (.err .permissionDenied)).isSome &&
+      (step wd3a { md3a with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let (wd4, md4) := mkBase [
+    (ap ["base"], .dir 0o755),
+    (ap ["base", "src"], .dir 0o755),
+    (ap ["base", "anc"], .dir 0o111)
+  ] [] [] (cwdPath := ap ["base", "anc", "sub"])
+  let md4Dead := { md4 with cwd := .dead 0o755 1000 1000 (.live (ap ["base", "anc"])) }
+  checkValid "model.dead_cwd.ren_over_par0" (wd4, md4Dead)
+  let some (wd4a, md4a) := step wd4 md4Dead (.rename (b "/base/src") (b "/base/anc")) .unit
+    | throw (IO.userError "model.dead_cwd.ren_over_par")
+  checkValid "model.dead_cwd.ren_over_par" (wd4a, md4a)
+  assertTrue "model.dead_cwd.ren_over_par"
+    (md4a.cwd == .dead 0o755 1000 1000 (.dead 0o111 1000 1000) &&
+      (step wd4a md4a .cwd (.err .permissionDenied)).isSome &&
+      (step wd4a { md4a with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let badPar : AbsPath := ⟨[b ""]⟩
+  assertTrue "model.dead_cwd.valid"
+    (!badPar.isValid &&
+      !({ md1 with cwd := .dead 0o10000 1000 1000 (.live (ap ["base"])) }).isValid wd1 &&
+      !({ md1 with cwd := .dead 0o755 1000 1000 (.dead 0o10000 1000 1000) }).isValid wd1 &&
+      !({ md1 with cwd := .dead 0o755 1000 1000 (.live (ap ["base", "missing"])) }).isValid wd1 &&
+      !({ md1 with cwd := .dead 0o755 1000 1000 (.live (ap ["base", "f"])) }).isValid wd1 &&
+      !({ md1 with cwd := .dead 0o755 1000 1000 (.live badPar) }).isValid wd1)
   let (wrn, mrn) := mkBase [
     (ap ["f"], .file (b "x") 0o644),
     (ap ["ro"], .dir 0o555),
@@ -1110,7 +1200,7 @@ private def runPerms (sandbox : ByteArray) (env0 : Env) : IO Env := do
   let wantMode := (0o777 &&& ~~~env.2.umask) ||| (sgAct &&& 0o2000)
   execExpect "perm.sgsub.s" env (.stat sgSub) (.info (.dir wantMode))
 
-private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) : IO Env := do
+private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env := do
   let mut env ← setupUmask env0 0o077
   let uFile := join sandbox (b "umask_f")
   let uDir := join sandbox (b "umask_d")
@@ -1163,7 +1253,90 @@ private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) : IO Env := do
   env ← setupChdir "cwd.cddst" env cdst
   env ← execExpect "cwd.ren_over" env (.rename csrc cdst) .unit
   env ← execExpect "cwd.dead2" env .cwd (.err .notFound)
-  setupChdir "cwd.restore2" env sandbox
+  env ← setupChdir "cwd.restore2" env sandbox
+  let c0 := join sandbox (b "cwd_000")
+  env ← execExpect "cwd.000.mk" env (.mkdir c0) .unit
+  env ← setupChdir "cwd.000.cd" env c0
+  try
+    env ← execExpect "cwd.000.chmod" env (.chmod c0 0o000) .unit
+    env ← execExpect "cwd.000.rm" env (.rmdir c0) .unit
+    env ← execExpect "cwd.000.dead" env .cwd (.err .notFound)
+    env ← setupChdir "cwd.000.restore" env sandbox
+  finally
+    discard <| rawChdir sandbox
+    discard <| chmod c0 0o700
+    discard <| rmdir c0
+  if sandbox.size < 128 then
+    let deepRoot := join sandbox (b "cwd_deep")
+    let some deepRootAbs := parseCanonical? deepRoot
+      | throw (IO.userError "cwd.deep: bad root path")
+    let seg200 := repByte 0x64 200
+    let s1 := join deepRoot (b "s1")
+    let lowerPaths : Array ByteArray := Id.run do
+      let mut ps : Array ByteArray := #[]
+      let mut cur := deepRoot
+      for _ in [:11] do
+        cur := join cur seg200
+        ps := ps.push cur
+      return ps
+    let upperPaths : Array ByteArray := Id.run do
+      let mut ps : Array ByteArray := #[]
+      let mut u := s1
+      for _ in [:11] do
+        u := join u seg200
+        ps := ps.push u
+      return ps
+    let deepParent := upperPaths[9]!
+    let deepLeaf := upperPaths[10]!
+    let deepAbs : AbsPath := ⟨deepRootAbs.segments ++ List.replicate 22 seg200⟩
+    let deepCanon := renderAbsPath deepAbs
+    assertTrue "cwd.deep.len" (deepCanon.size >= 4096)
+    try
+      env ← execExpect "cwd.deep.root" env (.mkdir deepRoot) .unit
+      for i in [:lowerPaths.size] do
+        env ← execExpect s!"cwd.deep.lo.{i}" env (.mkdir lowerPaths[i]!) .unit
+      env ← setupSymlink "cwd.deep.s1" env lowerPaths[10]! s1
+      for i in [:upperPaths.size] do
+        env ← execExpect s!"cwd.deep.hi.{i}" env (.mkdir upperPaths[i]!) .unit
+      assertTrue "cwd.deep.cd" (← rawChdir deepLeaf)
+      let some proc := env.1.procs.selfProc?
+        | throw (IO.userError "cwd.deep.cd: missing self proc")
+      let table' := env.1.procs.table.insert env.1.procs.self { proc with cwd := deepAbs }
+      env := ({ env.1 with procs := { env.1.procs with table := table' } },
+        { env.2 with cwd := .alive })
+      checkValid "cwd.deep.cd" env
+      let ancBlocked := (step env.1 env.2 .cwd (.err .permissionDenied)).isSome
+      if ancBlocked then
+        env ← execExpectAny "cwd.deep.live" env .cwd
+          [.bytes deepCanon, .err .permissionDenied, .err .invalidInput]
+      else
+        env ← execExpect "cwd.deep.live" env .cwd (.bytes deepCanon)
+      if !priv && !ancBlocked then
+        env ← execExpect "cwd.deep.p444" env (.chmod deepParent 0o444) .unit
+        assertTrue "cwd.deep.444.no_enoent" (step env.1 env.2 .cwd (.err .notFound)).isNone
+        env ← execExpect "cwd.deep.444" env .cwd (.err .permissionDenied)
+        env ← execExpect "cwd.deep.p755" env (.chmod deepParent 0o755) .unit
+      env ← execExpect "cwd.deep.rmleaf" env (.rmdir deepLeaf) .unit
+      env ← execExpect "cwd.deep.dead" env .cwd (.err .notFound)
+      env ← setupChdir "cwd.deep.restore" env sandbox
+      for i in [:10] do
+        let idx := 9 - i
+        env ← execExpect s!"cwd.deep.rmhi.{idx}" env (.rmdir upperPaths[idx]!) .unit
+      env ← execExpect "cwd.deep.rms1" env (.unlink s1) .unit
+      for i in [:lowerPaths.size] do
+        let idx := lowerPaths.size - 1 - i
+        env ← execExpect s!"cwd.deep.rmlo.{idx}" env (.rmdir lowerPaths[idx]!) .unit
+      env ← execExpect "cwd.deep.rmroot" env (.rmdir deepRoot) .unit
+    finally
+      discard <| rawChdir sandbox
+      discard <| chmod deepParent 0o755
+      for p in upperPaths.reverse do
+        discard <| rmdir p
+      discard <| unlink s1
+      for p in lowerPaths.reverse do
+        discard <| rmdir p
+      discard <| rmdir deepRoot
+  pure env
 
 private def runChmod (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env := do
   let mut env := env0
@@ -1281,7 +1454,7 @@ private def runDirected (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO En
   let env3 ← runSymlinks sandbox env2 priv
   let env4 ← if priv then pure env3 else runPerms sandbox env3
   let env5 ← runChmod sandbox env4 priv
-  runFifoAndCwd sandbox env5
+  runFifoAndCwd sandbox env5 priv
 
 private def fuzzNames : Array ByteArray := #[
   b "a", b "b", b "c", b "d", b "e", b "sub", b "lnk", b "fifo", b "...",
@@ -1463,7 +1636,7 @@ private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 
         if let some proc := env.1.procs.selfProc? then
           let tbl := env.1.procs.table.insert env.1.procs.self { proc with cwd := d }
           env := ({ env.1 with procs := { env.1.procs with table := tbl } },
-            { env.2 with cwdAlive := true })
+            { env.2 with cwd := .alive })
           checkValid s!"{tag}.setup_chdir" env
     else if act < 25 then
       let (um, r2) := rng.choose #[0o022, 0o077, 0o002] 0o022

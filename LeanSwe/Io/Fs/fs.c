@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #define FS_PATH_LIMIT 4096u
@@ -155,23 +156,56 @@ static int validate_symlink_target(b_lean_obj_arg obj, char out[FS_PATH_LIMIT]) 
   return 1;
 }
 
+static lean_obj_res probe_cwd_enoent(void) {
+  char p[1];
+  long r = syscall(SYS_getcwd, p, sizeof(p));
+  if (r < 0) {
+    int e = errno;
+    if (e == ENOENT) return mk_fs_err(FS_NOT_FOUND);
+    if (e == EACCES || e == ERANGE || e == ENAMETOOLONG) {
+      return mk_fs_err(FS_PERMISSION_DENIED);
+    }
+    return mk_io_err(e);
+  }
+  return mk_io_err(EIO);
+}
+
 LEAN_EXPORT lean_obj_res leanswe_fs_cwd(void) {
-  size_t cap = FS_PATH_LIMIT;
+  char sbuf[FS_PATH_LIMIT];
+  long n = syscall(SYS_getcwd, sbuf, sizeof(sbuf));
+  if (n >= 0) {
+    if (n < 2 || (size_t)n > sizeof(sbuf) || sbuf[n - 1] != '\0' ||
+        memchr(sbuf, '\0', (size_t)(n - 1)) != NULL) {
+      return mk_io_err(EIO);
+    }
+    if (sbuf[0] != '/') return mk_fs_err(FS_NOT_FOUND);
+    return mk_ok(copy_bytes(sbuf, (size_t)(n - 1)));
+  }
+  int se = errno;
+  if (se == ENOENT) return mk_fs_err(FS_NOT_FOUND);
+  if (se == EACCES) return mk_fs_err(FS_PERMISSION_DENIED);
+  if (se != ENAMETOOLONG && se != ERANGE) return mk_io_err(se);
+
+  size_t cap = (size_t)FS_PATH_LIMIT * 2u;
   char *buf = malloc(cap);
   if (buf == NULL) return mk_io_err(ENOMEM);
   for (;;) {
     if (getcwd(buf, cap) != NULL) {
+      if (buf[0] != '/') {
+        free(buf);
+        return mk_fs_err(FS_NOT_FOUND);
+      }
       lean_obj_res out = copy_bytes(buf, strlen(buf));
       free(buf);
       return mk_ok(out);
     }
     int e = errno;
     if (e == ERANGE) {
-      if (cap > SIZE_MAX / 2) {
+      if (cap > SIZE_MAX / 2u) {
         free(buf);
         return mk_io_err(ENOMEM);
       }
-      cap *= 2;
+      cap *= 2u;
       char *next = realloc(buf, cap);
       if (next == NULL) {
         free(buf);
@@ -181,14 +215,7 @@ LEAN_EXPORT lean_obj_res leanswe_fs_cwd(void) {
       continue;
     }
     free(buf);
-    if (e == ENOENT) {
-      struct stat st;
-      if (fstatat(AT_FDCWD, "", &st, AT_EMPTY_PATH) != 0) {
-        int fe = errno;
-        return fe == ENOENT ? mk_fs_err(FS_NOT_FOUND) : mk_io_err(fe);
-      }
-      return mk_fs_err(st.st_nlink > 0 ? FS_PERMISSION_DENIED : FS_NOT_FOUND);
-    }
+    if (e == ENOENT) return probe_cwd_enoent();
     if (e == EACCES) return mk_fs_err(FS_PERMISSION_DENIED);
     if (e == ENAMETOOLONG) return mk_fs_err(FS_INVALID_INPUT);
     return mk_io_err(e);
