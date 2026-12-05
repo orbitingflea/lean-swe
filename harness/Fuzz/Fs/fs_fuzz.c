@@ -11,8 +11,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+_Static_assert(sizeof(uid_t) == 4 && sizeof(gid_t) == 4, "uid_t and gid_t must be 32-bit");
+
 static lean_obj_res mk_err(int err) {
   return lean_io_result_mk_error(lean_decode_io_error(err != 0 ? err : EIO, NULL));
+}
+
+static lean_obj_res mk_pair(lean_obj_arg a, lean_obj_arg b) {
+  lean_obj_res p = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(p, 0, a);
+  lean_ctor_set(p, 1, b);
+  return p;
 }
 
 static lean_obj_res copy_bytes(const char *src, size_t len) {
@@ -160,8 +169,41 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_set_umask(uint32_t mask) {
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(prev & 0777)));
 }
 
-LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_geteuid(void) {
-  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)geteuid()));
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_get_creds(void) {
+  gid_t *buf = NULL;
+  int got = 0;
+  for (int attempt = 0; attempt < 16; attempt++) {
+    int n = getgroups(0, NULL);
+    if (n < 0) return mk_err(errno);
+    if (n == 0) {
+      got = 0;
+      break;
+    }
+    if ((size_t)n > SIZE_MAX / sizeof(gid_t)) return mk_err(ENOMEM);
+    buf = malloc((size_t)n * sizeof(gid_t));
+    if (buf == NULL) return mk_err(ENOMEM);
+    got = getgroups(n, buf);
+    if (got < 0) {
+      int e = errno;
+      free(buf);
+      buf = NULL;
+      if (e == EINVAL) continue;
+      return mk_err(e);
+    }
+    if (got > n) {
+      free(buf);
+      return mk_err(EIO);
+    }
+    break;
+  }
+  if (got < 0) return mk_err(EAGAIN);
+  lean_obj_res arr = got == 0 ? lean_mk_empty_array() : lean_alloc_array(0, (size_t)got);
+  for (int i = 0; i < got; i++) {
+    arr = lean_array_push(arr, lean_box_uint32((uint32_t)buf[i]));
+  }
+  free(buf);
+  lean_obj_res inner = mk_pair(lean_box_uint32((uint32_t)getegid()), arr);
+  return lean_io_result_mk_ok(mk_pair(lean_box_uint32((uint32_t)geteuid()), inner));
 }
 
 static lean_obj_res stat_meta_impl(b_lean_obj_arg path_obj, int follow) {
@@ -169,19 +211,19 @@ static lean_obj_res stat_meta_impl(b_lean_obj_arg path_obj, int follow) {
   if (path == NULL) return mk_err(EINVAL);
   struct stat st;
   int rc = follow ? stat(path, &st) : lstat(path, &st);
+  int e = errno;
   free(path);
   if (rc != 0) {
-    int e = errno;
     if (e == ENOENT || e == ENOTDIR || e == EACCES || e == ELOOP) {
       return lean_io_result_mk_ok(lean_box(0));
     }
     return mk_err(e);
   }
-  lean_obj_res pair = lean_alloc_ctor(0, 2, 0);
-  lean_ctor_set(pair, 0, lean_box_uint32((uint32_t)(st.st_mode & 07777)));
-  lean_ctor_set(pair, 1, lean_box(st.st_uid != geteuid() ? 1 : 0));
+  lean_obj_res owner = mk_pair(lean_box_uint32((uint32_t)st.st_uid),
+                               lean_box_uint32((uint32_t)st.st_gid));
+  lean_obj_res triple = mk_pair(lean_box_uint32((uint32_t)(st.st_mode & 07777)), owner);
   lean_obj_res some = lean_alloc_ctor(1, 1, 0);
-  lean_ctor_set(some, 0, pair);
+  lean_ctor_set(some, 0, triple);
   return lean_io_result_mk_ok(some);
 }
 
