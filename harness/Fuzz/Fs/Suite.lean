@@ -13,9 +13,6 @@ private opaque rawMkdtemp : IO ByteArray
 @[extern "leanswe_fuzz_fs_rmtree"]
 private opaque rawRmtree (path : @& ByteArray) : IO Unit
 
-@[extern "leanswe_fuzz_fs_symlink"]
-private opaque rawSymlink (target link : @& ByteArray) : IO Bool
-
 @[extern "leanswe_fuzz_fs_mkfifo"]
 private opaque rawMkfifo (path : @& ByteArray) (mode : UInt32) : IO Bool
 
@@ -106,6 +103,14 @@ private def runOp (op : Op) : IO (Outcome × Option UInt32) := do
     match ← lstat p with
     | .error e => pure (.err e, none)
     | .ok info => pure (.info info, none)
+  | .symlink target linkPath =>
+    match ← symlink target linkPath with
+    | .error e => pure (.err e, none)
+    | .ok () => pure (.unit, none)
+  | .readLink p =>
+    match ← readLink p with
+    | .error e => pure (.err e, none)
+    | .ok bs => pure (.bytes bs, none)
 
 private def fmtOut : Outcome → String
   | .err e => s!"err({repr e})"
@@ -156,15 +161,8 @@ private def initEnv (sandbox : ByteArray) (umask : UInt32) (priv : Bool) : IO En
   checkValid "init" (w, m)
   pure (w, m)
 
-private def setupSymlink (tag : String) (env : Env) (target link : ByteArray) : IO Env := do
-  let some lp := parseCanonical? link | throw (IO.userError s!"{tag}: bad link path")
-  let ok ← rawSymlink target link
-  assertTrue s!"{tag}: symlink syscall" ok
-  let nodes' := env.1.fs.nodes.insert lp (.symlink target)
-  let w' := { env.1 with fs := { env.1.fs with nodes := nodes' } }
-  let m' := { env.2 with foreign := env.2.foreign.erase lp }
-  checkValid tag (w', m')
-  pure (w', m')
+private def setupSymlink (tag : String) (env : Env) (target link : ByteArray) : IO Env :=
+  execExpect tag env (.symlink target link) .unit
 
 private def setupFifo (tag : String) (env : Env) (path : ByteArray) (mode : UInt32) : IO Env := do
   let some fp := parseCanonical? path | throw (IO.userError s!"{tag}: bad fifo path")
@@ -211,6 +209,57 @@ private def setupUmask (env : Env) (mask : UInt32) : IO Env := do
   let env' := (env.1, { env.2 with umask := mask })
   checkValid "setUmask" env'
   pure env'
+
+private def splitTarget (target : ByteArray) : Bool × List ByteArray := Id.run do
+  let isAbs := !target.isEmpty && target.get! 0 == 0x2f
+  let mut out : Array ByteArray := #[]
+  let mut i := 0
+  let mut segStart := 0
+  while i < target.size do
+    if target.get! i == 0x2f then
+      if i > segStart then out := out.push (target.extract segStart i)
+      i := i + 1
+      segStart := i
+    else
+      i := i + 1
+  if target.size > segStart then out := out.push (target.extract segStart target.size)
+  return (isAbs, out.toList)
+
+private def isModeledPath (sandbox p : AbsPath) : Bool :=
+  sandbox.segments.isPrefixOf p.segments || p.segments.isPrefixOf sandbox.segments
+
+private def staysInModeled (env : Env) (sandbox path : AbsPath) (followFinal : Bool) : Bool :=
+  go 40 .root path.segments
+where
+  go (fuel : Nat) (cur : AbsPath) (segs : List ByteArray) : Bool :=
+    match segs with
+    | [] => isModeledPath sandbox cur
+    | seg :: rest =>
+      if !isModeledPath sandbox cur then false
+      else match env.1.fs.nodes.get? cur with
+      | some (.dir _) =>
+        if seg == b "." then go fuel cur rest
+        else if seg == b ".." then go fuel (cur.parent?.getD .root) rest
+        else
+          let child : AbsPath := ⟨cur.segments ++ [seg]⟩
+          if !isModeledPath sandbox child then false
+          else if seg.size > 255 then true
+          else match env.1.fs.nodes.get? child with
+          | some (.symlink target) =>
+            if !rest.isEmpty || followFinal then
+              match fuel with
+              | 0 => true
+              | fuel' + 1 =>
+                let (tAbs, tSegs) := splitTarget target
+                let nextCur := if tAbs then .root else cur
+                go fuel' nextCur (tSegs ++ rest)
+            else true
+          | _ =>
+            if rest.isEmpty then true
+            else if !existsAt env.1 env.2 child then true
+            else go fuel child rest
+      | _ => true
+  termination_by (fuel, segs.length)
 
 private def checkModelRules : IO Unit := do
   let mkBase (nodes : List (AbsPath × Node)) (foreign mounts : List AbsPath)
@@ -300,6 +349,54 @@ private def checkModelRules : IO Unit := do
     (writeFileModeOk false 0o1644 0o1644 && !writeFileModeOk false 0o1644 0o0644)
   assertTrue "model.wmode.priv"
     (writeFileModeOk true 0o6755 0o6755 && writeFileModeOk true 0o6755 0o0755)
+  let (ws, ms) := mkBase [(ap ["d"], .dir 0o755), (ap ["d", "f"], .file (b "x") 0o644)]
+    [ap ["d", "f"]] []
+  let some (ws1, ms1) := step ws ms (.unlink (b "/d/f")) .unit
+    | throw (IO.userError "model.sym.unlink")
+  let some (ws2, ms2) := step ws1 ms1 (.symlink (b "tgt") (b "/d/f")) .unit
+    | throw (IO.userError "model.sym.recreate")
+  checkValid "model.sym.recreate" (ws2, ms2)
+  assertTrue "model.sym.clears_foreign" (!ms2.foreign.contains (ap ["d", "f"]))
+  assertTrue "model.sym.node" (ws2.fs.nodes.get? (ap ["d", "f"]) == some (.symlink (b "tgt")))
+  let (wm, mm) := mkBase [(ap ["ro"], .dir 0o555), (ap ["ro", "mp"], .dir 0o755)]
+    [ap ["ro", "mp"]] [ap ["ro", "mp"]]
+  assertTrue "model.sym.mp_eexist"
+    (step wm mm (.symlink (b "t") (b "/ro/mp")) (.err .alreadyExists)).isSome
+  assertTrue "model.sym.mp_no_eacces"
+    (step wm mm (.symlink (b "t") (b "/ro/mp")) (.err .permissionDenied)).isNone
+  assertTrue "model.sym.ro_unpriv_deny"
+    (step wm mm (.symlink (b "t") (b "/ro/new")) (.err .permissionDenied)).isSome
+  assertTrue "model.sym.ro_unpriv_no_ok"
+    (step wm mm (.symlink (b "t") (b "/ro/new")) .unit).isNone
+  let mmp := { mm with privileged := true }
+  assertTrue "model.sym.ro_priv_ok" (step wm mmp (.symlink (b "t") (b "/ro/new")) .unit).isSome
+  let (wr0, mr0) := mkBase [
+    (ap ["x"], .dir 0o111), (ap ["x", "sl"], .symlink (b "f")),
+    (ap ["x", "f"], .file (b "s") 0o000), (ap ["x", "d"], .dir 0o000)
+  ] [] []
+  let mr := { mr0 with others := mr0.others.insert (ap ["x", "o"]) 0o000 }
+  checkValid "model.readlink" (wr0, mr)
+  assertTrue "model.rl.noread" (step wr0 mr (.readLink (b "/x/sl")) (.bytes (b "f"))).isSome
+  assertTrue "model.rl.file" (step wr0 mr (.readLink (b "/x/f")) (.err .invalidInput)).isSome
+  assertTrue "model.rl.dir" (step wr0 mr (.readLink (b "/x/d")) (.err .invalidInput)).isSome
+  assertTrue "model.rl.other" (step wr0 mr (.readLink (b "/x/o")) (.err .invalidInput)).isSome
+  assertTrue "model.rl.root" (step wr0 mr (.readLink (b "/")) (.err .invalidInput)).isSome
+  assertTrue "model.rl.obsmode"
+    (step wr0 mr (.readLink (b "/x/sl")) (.bytes (b "f")) (some 0o777)).isNone
+  assertTrue "model.sym.obsmode"
+    (step wm mmp (.symlink (b "t") (b "/ro/new")) .unit (some 0o777)).isNone
+  let sb := ap ["tmp", "sb"]
+  let (we, me) := mkBase [
+    (ap ["tmp"], .dir 0o755), (sb, .dir 0o755),
+    (ap ["tmp", "sb", "a"], .symlink (b "/")),
+    (ap ["tmp", "sb", "b"], .symlink (b "./a/x"))
+  ] [ap ["tmp"]] []
+  checkValid "model.stays" (we, me)
+  assertTrue "model.stays.escape" (!staysInModeled (we, me) sb (ap ["tmp", "sb", "b"]) true)
+  assertTrue "model.stays.nofollow" (staysInModeled (we, me) sb (ap ["tmp", "sb", "b"]) false)
+  assertTrue "model.stays.parent" (!staysInModeled (we, me) sb (ap ["tmp", "sb", "b", "y"]) false)
+  assertTrue "model.stays.raw_utf8"
+    (splitTarget ⟨#[0x80, 0x2f, 0xff, 0x61]⟩ == (false, [⟨#[0x80]⟩, ⟨#[0xff, 0x61]⟩]))
 
 private def mkLong4096 : ByteArray := Id.run do
   let seg := repByte 0x61 255
@@ -327,11 +424,15 @@ private def runInvalidPaths (sandbox : ByteArray) (env0 : Env) : IO Env := do
     env ← execExpect "bad.list" env (.listDir bp) (.err .invalidInput)
     env ← execExpect "bad.stat" env (.stat bp) (.err .invalidInput)
     env ← execExpect "bad.lstat" env (.lstat bp) (.err .invalidInput)
+    env ← execExpect "bad.symlink" env (.symlink (b "t") bp) (.err .invalidInput)
+    env ← execExpect "bad.readlink" env (.readLink bp) (.err .invalidInput)
   env ← execExpect "root.mkdir" env (.mkdir (b "/")) (.err .invalidInput)
   env ← execExpect "root.unlink" env (.unlink (b "/")) (.err .invalidInput)
   env ← execExpect "root.rmdir" env (.rmdir (b "/")) (.err .invalidInput)
   env ← execExpect "root.ren.s" env (.rename (b "/") (join sandbox (b "z"))) (.err .invalidInput)
-  execExpect "root.ren.d" env (.rename (join sandbox (b "z")) (b "/")) (.err .invalidInput)
+  env ← execExpect "root.ren.d" env (.rename (join sandbox (b "z")) (b "/")) (.err .invalidInput)
+  env ← execExpect "root.symlink" env (.symlink (b "t") (b "/")) (.err .invalidInput)
+  execExpect "root.readlink" env (.readLink (b "/")) (.err .invalidInput)
 
 private def runCoreOps (sandbox : ByteArray) (env0 : Env) : IO Env := do
   let mut env := env0
@@ -377,7 +478,7 @@ private def runCoreOps (sandbox : ByteArray) (env0 : Env) : IO Env := do
   env ← execExpect "op.ren.f" env (.rename f1 f2) .unit
   execExpect "op.rf2" env (.readFile f2) (.bytes (b "hello"))
 
-private def runSymlinks (sandbox : ByteArray) (env0 : Env) : IO Env := do
+private def runSymlinks (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env := do
   let mut env := env0
   let sDir := join sandbox (b "sym")
   env ← execExpect "sym.mkdir" env (.mkdir sDir) .unit
@@ -430,6 +531,57 @@ private def runSymlinks (sandbox : ByteArray) (env0 : Env) : IO Env := do
   env ← execExpect "sym.dang.r" env (.readFile lDang) (.err .notFound)
   env ← execExpect "sym.dang.s" env (.stat lDang) (.err .notFound)
   env ← execExpect "sym.dang.ls" env (.lstat lDang) (.info (.symlink 16))
+  env ← execExpect "sym.rl.rel" env (.readLink lRel) (.bytes (b "./sub/../target"))
+  env ← execExpect "sym.rl.abs" env (.readLink lAbs) (.bytes sFile)
+  env ← execExpect "sym.rl.tf" env (.readLink lTrailF) (.bytes (b "target/"))
+  env ← execExpect "sym.rl.dang" env (.readLink lDang) (.bytes (b "created_via_link"))
+  env ← execExpect "sym.rl.self" env (.readLink lSelf) (.bytes (b "l_self"))
+  env ← execExpect "sym.rl.file" env (.readLink sFile) (.err .invalidInput)
+  env ← execExpect "sym.rl.dir" env (.readLink sSub) (.err .invalidInput)
+  env ← execExpect "sym.rl.missing" env (.readLink (join sDir (b "no_such"))) (.err .notFound)
+  env ← execExpect "sym.rl.notdir" env (.readLink (join sFile (b "x"))) (.err .notDir)
+  env ← execExpect "sym.rl.loop" env (.readLink (join lSelf (b "x"))) (.err .symlinkLoop)
+  let t300 := repByte 0x7a 300
+  let t4095 := repByte 0x61 4095
+  let tRaw : ByteArray := ⟨#[0x80, 0xff, 0x61]⟩
+  let l300 := join sDir (b "l_300")
+  let l4095 := join sDir (b "l_4095")
+  let lRaw := join sDir (b "l_raw")
+  let lBad := join sDir (b "l_bad")
+  env ← execExpect "sym.300.mk" env (.symlink t300 l300) .unit
+  env ← execExpect "sym.300.rl" env (.readLink l300) (.bytes t300)
+  env ← execExpect "sym.4095.mk" env (.symlink t4095 l4095) .unit
+  env ← execExpect "sym.4095.rl" env (.readLink l4095) (.bytes t4095)
+  env ← execExpect "sym.raw.mk" env (.symlink tRaw lRaw) .unit
+  env ← execExpect "sym.raw.rl" env (.readLink lRaw) (.bytes tRaw)
+  env ← execExpect "sym.bad.empty" env (.symlink (b "") lBad) (.err .invalidInput)
+  env ← execExpect "sym.bad.4096" env (.symlink (repByte 0x61 4096) lBad) (.err .invalidInput)
+  env ← execExpect "sym.bad.nul" env (.symlink ⟨#[0x61, 0, 0x62]⟩ lBad) (.err .invalidInput)
+  env ← execExpect "sym.err.notdir" env (.symlink (b "t") (join sFile (b "x"))) (.err .notDir)
+  env ← execExpect "sym.err.missing" env
+    (.symlink (b "t") (join (join sDir (b "no_par")) (b "x"))) (.err .notFound)
+  env ← execExpect "sym.err.loop" env (.symlink (b "t") (join lSelf (b "x"))) (.err .symlinkLoop)
+  let roSym := join sDir (b "ro555")
+  let roF := join roSym (b "f")
+  let roD := join roSym (b "d")
+  let roDang := join roSym (b "dang")
+  let roLoop := join roSym (b "loop")
+  let roFifo := join roSym (b "fifo")
+  env ← execExpect "sym.ro.mk" env (.mkdir roSym) .unit
+  env ← execExpect "sym.ro.f" env (.writeFile roF (b "x")) .unit
+  env ← execExpect "sym.ro.d" env (.mkdir roD) .unit
+  env ← execExpect "sym.ro.dang" env (.symlink (b "nope") roDang) .unit
+  env ← execExpect "sym.ro.loop" env (.symlink (b "loop") roLoop) .unit
+  env ← setupFifo "sym.ro.fifo" env roFifo 0o644
+  (env, _) ← setupChmod "sym.ro.555" env roSym 0o555
+  env ← execExpect "sym.ro.dup.f" env (.symlink (b "t") roF) (.err .alreadyExists)
+  env ← execExpect "sym.ro.dup.d" env (.symlink (b "t") roD) (.err .alreadyExists)
+  env ← execExpect "sym.ro.dup.dang" env (.symlink (b "t") roDang) (.err .alreadyExists)
+  env ← execExpect "sym.ro.dup.loop" env (.symlink (b "t") roLoop) (.err .alreadyExists)
+  env ← execExpect "sym.ro.dup.fifo" env (.symlink (b "t") roFifo) (.err .alreadyExists)
+  env ← execExpect "sym.ro.new" env (.symlink (b "t") (join roSym (b "new")))
+    (if priv then .unit else .err .permissionDenied)
+  (env, _) ← setupChmod "sym.ro.755" env roSym 0o755
   env ← execExpect "sym.dang.w" env (.writeFile lDang (b "born")) .unit
   env ← execExpect "sym.dang.r2" env
     (.readFile (join sDir (b "created_via_link"))) (.bytes (b "born"))
@@ -447,7 +599,10 @@ private def runSymlinks (sandbox : ByteArray) (env0 : Env) : IO Env := do
   env ← execExpect "chain.40.w" env (.writeFile (join cDir (b "h40")) (b "mut40")) .unit
   env ← execExpect "chain.41.r" env (.readFile (join cDir (b "h41"))) (.err .symlinkLoop)
   env ← execExpect "chain.41.s" env (.stat (join cDir (b "h41"))) (.err .symlinkLoop)
-  execExpect "chain.41.ls" env (.lstat (join cDir (b "h41"))) (.info (.symlink 3))
+  env ← execExpect "chain.41.ls" env (.lstat (join cDir (b "h41"))) (.info (.symlink 3))
+  env ← execExpect "chain.41.rl" env (.readLink (join cDir (b "h41"))) (.bytes (b "h40"))
+  execExpect "chain.41.rl_mid" env (.readLink (join (join cDir (b "h41")) (b "x")))
+    (.err .symlinkLoop)
 
 private def runPerms (sandbox : ByteArray) (env0 : Env) : IO Env := do
   let mut env := env0
@@ -459,6 +614,7 @@ private def runPerms (sandbox : ByteArray) (env0 : Env) : IO Env := do
   env ← execExpect "perm.f000.r" env (.readFile pf) (.err .permissionDenied)
   env ← execExpect "perm.f000.w" env (.writeFile pf (b "z")) (.err .permissionDenied)
   env ← execExpect "perm.f000.s" env (.stat pf) (.info (.file 6 0o000))
+  env ← execExpect "perm.f000.rl" env (.readLink pf) (.err .invalidInput)
   (env, _) ← setupChmod "perm.f444" env pf 0o444
   env ← execExpect "perm.f444.r" env (.readFile pf) (.bytes (b "secret"))
   env ← execExpect "perm.f444.w" env (.writeFile pf (b "z")) (.err .permissionDenied)
@@ -490,7 +646,16 @@ private def runPerms (sandbox : ByteArray) (env0 : Env) : IO Env := do
   (env, _) ← setupChmod "perm.ro.000" env roDir 0o000
   env ← execExpect "perm.000.ld" env (.listDir roDir) (.err .permissionDenied)
   env ← execExpect "perm.000.s" env (.stat roChild) (.err .permissionDenied)
+  env ← execExpect "perm.000.rl_dir" env (.readLink roDir) (.err .invalidInput)
+  env ← execExpect "perm.000.rl_child" env (.readLink roChild) (.err .permissionDenied)
   (env, _) ← setupChmod "perm.ro.755" env roDir 0o755
+  let roLink := join roDir (b "sl")
+  env ← execExpect "perm.ro.sl" env (.symlink (b "c") roLink) .unit
+  (env, _) ← setupChmod "perm.ro.sl111" env roDir 0o111
+  env ← execExpect "perm.111.rl" env (.readLink roLink) (.bytes (b "c"))
+  (env, _) ← setupChmod "perm.ro.sl444" env roDir 0o444
+  env ← execExpect "perm.444.rl" env (.readLink roLink) (.err .permissionDenied)
+  (env, _) ← setupChmod "perm.ro.sl755" env roDir 0o755
   let fSuid := join pDir (b "suid")
   let fSgidX := join pDir (b "sgidx")
   let fSgidN := join pDir (b "sgidn")
@@ -526,6 +691,7 @@ private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) : IO Env := do
   env ← setupFifo "fifo.mk" env fifo 0o644
   env ← execExpect "fifo.s" env (.stat fifo) (.info (.other 0o644))
   env ← execExpect "fifo.ls" env (.lstat fifo) (.info (.other 0o644))
+  env ← execExpect "fifo.rl" env (.readLink fifo) (.err .invalidInput)
   env ← execExpect "fifo.w.nr" env (.writeFile fifo (b "abc")) (.err .invalidInput)
   env ← execExpect "fifo.r.nw" env (.readFile fifo) (.err .invalidInput)
   env ← execExpect "fifo.ld" env (.listDir fifo) (.err .notDir)
@@ -569,7 +735,7 @@ private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) : IO Env := do
 private def runDirected (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env := do
   let env1 ← runInvalidPaths sandbox env0
   let env2 ← runCoreOps sandbox env1
-  let env3 ← runSymlinks sandbox env2
+  let env3 ← runSymlinks sandbox env2 priv
   let env4 ← if priv then pure env3 else runPerms sandbox env3
   runFifoAndCwd sandbox env4
 
@@ -635,30 +801,59 @@ private def pickPath (r : Rng) (env : Env) (root : AbsPath) (allowInvalid : Bool
     else
       (join (renderAbsPath base) nm, r4)
 
-private def isSafeMut (env : Env) (root : AbsPath) (raw : ByteArray) : Bool :=
+private def pickSymTarget (r : Rng) (fuzzDir : ByteArray) (allowInvalid : Bool) :
+    ByteArray × Rng :=
+  let (kind, r1) := r.nextNat 10
+  if allowInvalid && kind == 0 then
+    let bads : Array ByteArray := #[b "", repByte 0x61 4096, ⟨#[0x61, 0, 0x62]⟩]
+    r1.choose bads (b "")
+  else
+    let (tk, r2) := r1.nextNat 7
+    let (nm, r3) := r2.choose fuzzNames (b "a")
+    let target := match tk with
+      | 0 => nm
+      | 1 => nm.push 0x2f
+      | 2 => b "../" ++ nm
+      | 3 => join fuzzDir nm
+      | 4 => b "/"
+      | 5 => b "./" ++ nm ++ b "/x"
+      | _ => repByte 0x7a 300
+    (target, r3)
+
+private def isSafeRead (env : Env) (sandbox : AbsPath) (raw : ByteArray)
+    (followFinal : Bool) : Bool :=
+  match parseCanonical? raw with
+  | none => true
+  | some p => staysInModeled env sandbox p followFinal
+
+private def isSafeMut (env : Env) (sandbox root : AbsPath) (raw : ByteArray) : Bool :=
   match parseCanonical? raw with
   | none => true
   | some p =>
     match p.segments.reverse with
     | [] => true
     | base :: revPar =>
-      match resolveParent env.1 env.2 revPar.reverse base with
+      let parSegs := revPar.reverse
+      if !staysInModeled env sandbox ⟨parSegs⟩ true then false
+      else match resolveParent env.1 env.2 parSegs base with
       | .err _ _ _ => true
       | .ok par _ _ _ _ => root.segments.isPrefixOf par.segments
 
-private def isSafeList (env : Env) (root : AbsPath) (raw : ByteArray) : Bool :=
+private def isSafeList (env : Env) (sandbox root : AbsPath) (raw : ByteArray) : Bool :=
   match parseCanonical? raw with
   | none => true
   | some p =>
-    match resolvePath env.1 env.2 p true with
+    if !staysInModeled env sandbox p true then false
+    else match resolvePath env.1 env.2 p true with
     | .found target _ _ _ _ => root.segments.isPrefixOf target.segments
     | _ => true
 
-private def isSafeWrite (env : Env) (root : AbsPath) (raw : ByteArray) : Bool :=
+private def isSafeWrite (env : Env) (sandbox root : AbsPath) (raw : ByteArray) : Bool :=
   match parseCanonical? raw with
   | none => true
   | some p =>
-    match resolvePath env.1 env.2 p true with
+    if !staysInModeled env sandbox p true then false
+    else match resolvePath env.1 env.2 p true with
     | .found target _ _ _ _ =>
       root.segments.length < target.segments.length && root.segments.isPrefixOf target.segments
     | .missing par _ _ _ _ _ => root.segments.isPrefixOf par.segments
@@ -666,6 +861,7 @@ private def isSafeWrite (env : Env) (root : AbsPath) (raw : ByteArray) : Bool :=
 
 private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 : Env) :
     IO Env := do
+  let some sbPath := parseCanonical? sandbox | throw (IO.userError "bad sandbox path")
   let fuzzDir := join sandbox (b "fuzz")
   let some fRoot := parseCanonical? fuzzDir | throw (IO.userError "bad fuzz dir")
   let mut env ← execExpect "rand.mkroot" env0 (.mkdir fuzzDir) .unit
@@ -678,24 +874,13 @@ private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 
       let (_, dirs, _) := collectInside env fRoot
       let (base, r2) := rng.choose (#[fRoot] ++ dirs) fRoot
       let (lnm, r3) := r2.choose fuzzNames (b "lnk")
-      let (tk, r4) := r3.nextNat 6
-      let (nm, r5) := r4.choose fuzzNames (b "a")
-      rng := r5
+      let (target, r4) := pickSymTarget r3 fuzzDir false
+      rng := r4
       let lp : AbsPath := ⟨base.segments ++ [lnm]⟩
       let p := renderAbsPath lp
-      let target := match tk with
-        | 0 => nm
-        | 1 => nm.push 0x2f
-        | 2 => b "../" ++ nm
-        | 3 => join fuzzDir nm
-        | 4 => b "/"
-        | _ => b "./" ++ nm ++ b "/x"
       if !existsAt env.1 env.2 lp then
-        if (← rawSymlink target p) then
-          let w' := { env.1 with fs := { env.1.fs with
-            nodes := env.1.fs.nodes.insert lp (.symlink target) } }
-          env := (w', { env.2 with foreign := env.2.foreign.erase lp })
-          checkValid s!"{tag}.setup_sym" env
+        let (env', _) ← execStep s!"{tag}.setup_sym" env (.symlink target p)
+        env := env'
     else if act < 12 then
       let (_, dirs, _) := collectInside env fRoot
       let (base, r2) := rng.choose (#[fRoot] ++ dirs) fRoot
@@ -743,12 +928,13 @@ private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 
       rng := r2
       env ← setupUmask env um
     else
-      let (opK, r2) := rng.nextNat 10
+      let (opK, r2) := rng.nextNat 12
       rng := r2
       let op : Op ← match opK with
         | 0 => pure .cwd
         | 1 =>
-          let (p, r3) := pickPath rng env fRoot true; rng := r3; pure (.readFile p)
+          let (p, r3) := pickPath rng env fRoot true; rng := r3
+          pure (if isSafeRead env sbPath p true then .readFile p else .stat fuzzDir)
         | 2 =>
           let (p, r3) := pickPath rng env fRoot true
           let (lenBkt, r4) := r3.nextNat 10
@@ -757,28 +943,39 @@ private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 
             else r4.nextRange 4096 9000
           let (data, r6) := r5.nextBytes len
           rng := r6
-          pure (if isSafeWrite env fRoot p then .writeFile p data else .stat p)
+          pure (if isSafeWrite env sbPath fRoot p then .writeFile p data else .stat fuzzDir)
         | 3 =>
           let (p, r3) := pickPath rng env fRoot true; rng := r3
-          pure (if isSafeMut env fRoot p then .mkdir p else .stat p)
+          pure (if isSafeMut env sbPath fRoot p then .mkdir p else .stat fuzzDir)
         | 4 =>
           let (p, r3) := pickPath rng env fRoot true; rng := r3
-          pure (if isSafeMut env fRoot p then .unlink p else .lstat p)
+          pure (if isSafeMut env sbPath fRoot p then .unlink p else .lstat fuzzDir)
         | 5 =>
           let (p, r3) := pickPath rng env fRoot true; rng := r3
-          pure (if isSafeMut env fRoot p then .rmdir p else .lstat p)
+          pure (if isSafeMut env sbPath fRoot p then .rmdir p else .lstat fuzzDir)
         | 6 =>
           let (s, r3) := pickPath rng env fRoot true
           let (d, r4) := pickPath r3 env fRoot true
           rng := r4
-          pure (if isSafeMut env fRoot s && isSafeMut env fRoot d then .rename s d else .stat s)
+          pure (if isSafeMut env sbPath fRoot s && isSafeMut env sbPath fRoot d then
+            .rename s d else .stat fuzzDir)
         | 7 =>
           let (p, r3) := pickPath rng env fRoot true; rng := r3
-          pure (if isSafeList env fRoot p then .listDir p else .stat p)
+          pure (if isSafeList env sbPath fRoot p then .listDir p else .stat fuzzDir)
         | 8 =>
-          let (p, r3) := pickPath rng env fRoot true; rng := r3; pure (.stat p)
+          let (p, r3) := pickPath rng env fRoot true; rng := r3
+          pure (if isSafeRead env sbPath p true then .stat p else .stat fuzzDir)
+        | 9 =>
+          let (p, r3) := pickPath rng env fRoot true; rng := r3
+          pure (if isSafeRead env sbPath p false then .lstat p else .lstat fuzzDir)
+        | 10 =>
+          let (p, r3) := pickPath rng env fRoot true
+          let (t, r4) := pickSymTarget r3 fuzzDir true
+          rng := r4
+          pure (if isSafeMut env sbPath fRoot p then .symlink t p else .lstat fuzzDir)
         | _ =>
-          let (p, r3) := pickPath rng env fRoot true; rng := r3; pure (.lstat p)
+          let (p, r3) := pickPath rng env fRoot true; rng := r3
+          pure (if isSafeRead env sbPath p false then .readLink p else .lstat fuzzDir)
       let (env', _) ← execStep tag env op
       env := env'
   pure env
