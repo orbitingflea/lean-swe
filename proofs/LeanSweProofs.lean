@@ -6,5 +6,6 @@ import LeanSweProofs.Io.Random.Model
 import LeanSweProofs.Io.Stdio.Model
 import LeanSweProofs.Pure.Base64.Proofs
 import LeanSweProofs.Pure.CryptoHash.Proofs
+import LeanSweProofs.Pure.NumParse.Proofs
 import LeanSweProofs.Pure.Uuid.Proofs
 import LeanSweProofs.World
