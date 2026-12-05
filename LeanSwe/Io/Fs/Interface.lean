@@ -12,7 +12,11 @@ also reject `"/"`. The `target` argument of `symlink` stores opaque raw bytes an
 segments longer than `255` bytes are accepted. `chmod` requires `mode <= 0o7777` (higher bits
 return `.error .invalidInput` with unchanged state before calling `chmod(2)`), accepts `"/"` as a
 valid path subject to ownership or privilege, and follows symlinks including the final component.
-Invalid paths or targets return `.error .invalidInput` with unchanged filesystem state.
+Invalid paths or targets return `.error .invalidInput` with unchanged filesystem state. Path
+resolution allows at most `40` total symbolic link expansions per path argument (`rename` enforces
+this limit independently on `src` and `dst`); exceeding `40` expansions returns
+`.error .symlinkLoop`. When multiple modeled error conditions hold simultaneously on an operation,
+any applicable `FsError` may be returned without a fixed check order.
 
 Modeled outcomes return `Except FsError`. Fatal host, quota, mount, and link-limit errors
 (`ENOMEM`, `ENOSPC`, `EDQUOT`, `EIO`, `EMFILE`, `ENFILE`, `EFAULT`, `EROFS`, `ETXTBSY`, `EFBIG`,
@@ -25,7 +29,9 @@ effects, non-POSIX or case-folded filesystems, synthetic virtual filesystems, fi
 symlink target limits below `4095` bytes (such as XFS or `fscrypt` ext4), active swapfiles,
 POSIX ACLs, SELinux or LSM policies, unmapped user-namespace IDs, immutable or append-only flags,
 `RLIMIT_FSIZE`, mount flags (`nosuid`, `noexec`, `nodev`, `nosymfollow`, `ro`), advisory locks,
-recursive tree operations, atomic temp-rename writes, and streaming file descriptors.
+working directories unreachable from the process root (`chroot` or mount-namespace boundaries),
+overmounted working directories or ancestors, recursive tree operations, atomic temp-rename
+writes, and streaming file descriptors.
 
 Known side effects: `writeFile` opening a reader-held FIFO delivers EOF when rejected via `fstat`
 and closed; `readFile` opening a writer-held FIFO triggers `EPIPE` or `SIGPIPE` on the writer's
@@ -75,7 +81,10 @@ private opaque rawReadLink (path : @& ByteArray) : IO (Except FsError ByteArray)
 @[extern "leanswe_fs_chmod"]
 private opaque rawChmod (path : @& ByteArray) (mode : UInt32) : IO (Except FsError Unit)
 
-/-- Return the process working directory as raw absolute path bytes. -/
+/-- Return raw absolute path bytes of the process working directory, including paths `>= 4096`
+bytes when retrievable. Returns `.error .notFound` if removed, `.error .permissionDenied` if
+walking an unreadable or unsearchable ancestor or unsearchable working directory is denied, and
+`.error .invalidInput` if a path of `4096` bytes or more fails with `ENAMETOOLONG`. -/
 def cwd : IO (Except FsError ByteArray) := rawCwd
 
 /-- Read the full contents of the regular file at canonical absolute `path`. -/

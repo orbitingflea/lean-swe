@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include <dirent.h>
 #include <errno.h>
@@ -181,7 +181,14 @@ LEAN_EXPORT lean_obj_res leanswe_fs_cwd(void) {
       continue;
     }
     free(buf);
-    if (e == ENOENT) return mk_fs_err(FS_NOT_FOUND);
+    if (e == ENOENT) {
+      struct stat st;
+      if (fstatat(AT_FDCWD, "", &st, AT_EMPTY_PATH) != 0) {
+        int fe = errno;
+        return fe == ENOENT ? mk_fs_err(FS_NOT_FOUND) : mk_io_err(fe);
+      }
+      return mk_fs_err(st.st_nlink > 0 ? FS_PERMISSION_DENIED : FS_NOT_FOUND);
+    }
     if (e == EACCES) return mk_fs_err(FS_PERMISSION_DENIED);
     if (e == ENAMETOOLONG) return mk_fs_err(FS_INVALID_INPUT);
     return mk_io_err(e);

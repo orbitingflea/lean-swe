@@ -343,7 +343,7 @@ private def checkModelRules : IO Unit := do
   assertTrue "model.long_cwd.ok" (step w6 m6 .cwd (.bytes (renderAbsPath longCwd))).isSome
   assertTrue "model.long_cwd.inv" (step w6 m6 .cwd (.err .invalidInput)).isSome
   assertTrue "model.long_cwd.perm" (step w6 m6 .cwd (.err .permissionDenied)).isSome
-  assertTrue "model.long_cwd.enoent" (step w6 m6 .cwd (.err .notFound)).isSome
+  assertTrue "model.long_cwd.enoent" (step w6 m6 .cwd (.err .notFound)).isNone
   assertTrue "model.wmode.suid"
     (writeFileModeOk false 0o4644 0o0644 && !writeFileModeOk false 0o4644 0o4644)
   assertTrue "model.wmode.sgid_x"
@@ -367,8 +367,8 @@ private def checkModelRules : IO Unit := do
     [ap ["ro", "mp"]] [ap ["ro", "mp"]]
   assertTrue "model.sym.mp_eexist"
     (step wm mm (.symlink (b "t") (b "/ro/mp")) (.err .alreadyExists)).isSome
-  assertTrue "model.sym.mp_no_eacces"
-    (step wm mm (.symlink (b "t") (b "/ro/mp")) (.err .permissionDenied)).isNone
+  assertTrue "model.sym.mp_may_eacces"
+    (step wm mm (.symlink (b "t") (b "/ro/mp")) (.err .permissionDenied)).isSome
   assertTrue "model.sym.ro_unpriv_deny"
     (step wm mm (.symlink (b "t") (b "/ro/new")) (.err .permissionDenied)).isSome
   assertTrue "model.sym.ro_unpriv_no_ok"
@@ -465,6 +465,147 @@ private def checkModelRules : IO Unit := do
       (step wc mc (.chmod (b "/c/of") 0o2755) .unit (some 0o0755)).isSome &&
       (step wc mcp (.chmod (b "/c/of") 0o2755) .unit (some 0o0755)).isNone &&
       (step wc mc (.chmod (b "/c/of") 0o600) .unit).isSome)
+  let (wcwd, mcwd) := mkBase [(ap ["anc"], .dir 0o444), (ap ["anc", "sub"], .dir 0o755)]
+    [] [] false (ap ["anc", "sub"])
+  checkValid "model.short_cwd" (wcwd, mcwd)
+  assertTrue "model.short_cwd.live"
+    ((step wcwd mcwd .cwd (.bytes (b "/anc/sub"))).isSome &&
+      (step wcwd mcwd .cwd (.err .permissionDenied)).isSome &&
+      (step wcwd mcwd .cwd (.err .notFound)).isNone &&
+      (step wcwd mcwd .cwd (.err .invalidInput)).isNone)
+  assertTrue "model.short_cwd.priv"
+    ((step wcwd { mcwd with privileged := true } .cwd (.bytes (b "/anc/sub"))).isSome &&
+      (step wcwd { mcwd with privileged := true } .cwd (.err .permissionDenied)).isNone)
+  let mcwdDead := { mcwd with cwdAlive := false }
+  assertTrue "model.short_cwd.dead"
+    ((step wcwd mcwdDead .cwd (.err .notFound)).isSome &&
+      (step wcwd mcwdDead .cwd (.bytes (b "/anc/sub"))).isNone &&
+      (step wcwd mcwdDead .cwd (.err .permissionDenied)).isNone &&
+      (step wcwd mcwdDead .cwd (.err .invalidInput)).isNone)
+  let (wrn, mrn) := mkBase [
+    (ap ["f"], .file (b "x") 0o644),
+    (ap ["ro"], .dir 0o555),
+    (ap ["ro", "x"], .file (b "a") 0o644),
+    (ap ["ro", "mp"], .dir 0o755),
+    (ap ["sp"], .dir 0o752),
+    (ap ["sp", "x"], .file (b "b") 0o644),
+    (ap ["st"], .dir 0o1777),
+    (ap ["st", "ff"], .file (b "c") 0o644),
+    (ap ["mnt"], .dir 0o755),
+    (ap ["empty"], .dir 0o755)
+  ] [ap ["sp"], ap ["st"], ap ["st", "ff"]] [ap ["ro", "mp"], ap ["mnt"]]
+  checkValid "model.rename_arms" (wrn, mrn)
+  assertTrue "model.ren.err_err"
+    ((step wrn mrn (.rename (b "/no/a") (b "/f/b")) (.err .notFound)).isSome &&
+      (step wrn mrn (.rename (b "/no/a") (b "/f/b")) (.err .notDir)).isSome &&
+      (step wrn mrn (.rename (b "/no/a") (b "/f/b")) .unit).isNone)
+  assertTrue "model.ren.err_ok"
+    ((step wrn mrn (.rename (b "/no/a") (b "/ro/mp")) (.err .notFound)).isSome &&
+      (step wrn mrn (.rename (b "/no/a") (b "/ro/mp")) (.err .permissionDenied)).isSome &&
+      (step wrn mrn (.rename (b "/no/a") (b "/ro/mp")) (.err .busy)).isSome &&
+      (step wrn mrn (.rename (b "/no/a") (b "/st/ff")) (.err .permissionDenied)).isSome &&
+      (step wrn mrn (.rename (b "/no/a") (b "/ro/mp")) .unit).isNone)
+  assertTrue "model.ren.ok_err"
+    ((step wrn mrn (.rename (b "/ro/missing") (b "/f/b")) (.err .notDir)).isSome &&
+      (step wrn mrn (.rename (b "/ro/missing") (b "/f/b")) (.err .notFound)).isSome &&
+      (step wrn mrn (.rename (b "/ro/missing") (b "/f/b")) (.err .permissionDenied)).isSome &&
+      (step wrn mrn (.rename (b "/ro/mp") (b "/f/b")) (.err .busy)).isSome &&
+      (step wrn mrn (.rename (b "/st/ff") (b "/f/b")) (.err .permissionDenied)).isSome &&
+      (step wrn mrn (.rename (b "/ro/missing") (b "/f/b")) .unit).isNone)
+  assertTrue "model.ren.xdev_all"
+    ((step wrn mrn (.rename (b "/mnt/missing") (b "/ro/mp")) (.err .crossDevice)).isSome &&
+      (step wrn mrn (.rename (b "/mnt/missing") (b "/ro/mp")) (.err .notFound)).isSome &&
+      (step wrn mrn (.rename (b "/mnt/missing") (b "/ro/mp")) (.err .permissionDenied)).isSome &&
+      (step wrn mrn (.rename (b "/mnt/missing") (b "/ro/mp")) (.err .busy)).isSome &&
+      (step wrn mrn (.rename (b "/mnt/missing") (b "/st/ff")) (.err .permissionDenied)).isSome &&
+      (step wrn mrn (.rename (b "/mnt/missing") (b "/ro/mp")) .unit).isNone)
+  assertTrue "model.ren.self_ro"
+    ((step wrn mrn (.rename (b "/ro/x") (b "/ro/x")) .unit).isSome &&
+      (step wrn mrn (.rename (b "/ro/x") (b "/ro/x")) (.err .permissionDenied)).isSome)
+  assertTrue "model.ren.self_split"
+    ((step wrn mrn (.rename (b "/sp/x") (b "/sp/x")) .unit).isSome &&
+      (step wrn mrn (.rename (b "/sp/x") (b "/sp/x")) (.err .permissionDenied)).isSome)
+  assertTrue "model.ren.self_sticky"
+    ((step wrn mrn (.rename (b "/st/ff") (b "/st/ff")) .unit).isSome &&
+      (step wrn mrn (.rename (b "/st/ff") (b "/st/ff")) (.err .permissionDenied)).isSome)
+  assertTrue "model.ren.self_mp"
+    ((step wrn mrn (.rename (b "/ro/mp") (b "/ro/mp")) .unit).isSome &&
+      (step wrn mrn (.rename (b "/ro/mp") (b "/ro/mp")) (.err .busy)).isSome &&
+      (step wrn mrn (.rename (b "/ro/mp") (b "/ro/mp")) (.err .permissionDenied)).isSome)
+  assertTrue "model.ren.self_missing"
+    ((step wrn mrn (.rename (b "/ro/missing") (b "/ro/missing")) (.err .notFound)).isSome &&
+      (step wrn mrn (.rename (b "/ro/missing") (b "/ro/missing")) (.err .permissionDenied)).isSome &&
+      (step wrn mrn (.rename (b "/ro/missing") (b "/ro/missing")) .unit).isNone)
+  assertTrue "model.ren.missing_prefix"
+    ((step wrn mrn (.rename (b "/empty/missing") (b "/empty")) (.err .notFound)).isSome &&
+      (step wrn mrn (.rename (b "/empty/missing") (b "/empty")) (.err .notEmpty)).isNone &&
+      (step wrn mrn (.rename (b "/empty/missing") (b "/empty")) .unit).isNone)
+  let (wme, mme0) := mkBase [
+    (ap ["ro"], .dir 0o555),
+    (ap ["ro", "f0"], .file (b "z") 0o000),
+    (ap ["ro", "d0"], .dir 0o000),
+    (ap ["ro", "lf"], .symlink (b "f0/")),
+    (ap ["ro", "lo"], .symlink (b "o0/")),
+    (ap ["ro", "lm"], .symlink (b "missing/")),
+    (ap ["ro", "lmm"], .symlink (b "missing/x/")),
+    (ap ["st"], .dir 0o1777),
+    (ap ["st", "lfo"], .symlink (b "fo/"))
+  ] [ap ["st"]] []
+  let mme := { mme0 with
+    others := (mme0.others.insert (ap ["ro", "o0"]) 0o000).insert (ap ["st", "fo"]) 0o666
+    foreign := mme0.foreign.insert (ap ["st", "fo"]) }
+  checkValid "model.multi_err" (wme, mme)
+  assertTrue "model.mkdir.multi"
+    ((step wme mme (.mkdir (b "/ro/f0")) (.err .alreadyExists)).isSome &&
+      (step wme mme (.mkdir (b "/ro/f0")) (.err .permissionDenied)).isSome &&
+      (step wme mme (.mkdir (b "/ro/f0")) .unit).isNone)
+  assertTrue "model.unlink.multi"
+    ((step wme mme (.unlink (b "/ro/missing")) (.err .notFound)).isSome &&
+      (step wme mme (.unlink (b "/ro/missing")) (.err .permissionDenied)).isSome &&
+      (step wme mme (.unlink (b "/ro/missing")) .unit).isNone)
+  assertTrue "model.rmdir.multi"
+    ((step wme mme (.rmdir (b "/ro/missing")) (.err .notFound)).isSome &&
+      (step wme mme (.rmdir (b "/ro/missing")) (.err .permissionDenied)).isSome &&
+      (step wme mme (.rmdir (b "/ro/missing")) .unit).isNone)
+  assertTrue "model.listdir.multi"
+    ((step wme mme (.listDir (b "/ro/f0")) (.err .notDir)).isSome &&
+      (step wme mme (.listDir (b "/ro/f0")) (.err .permissionDenied)).isSome &&
+      (step wme mme (.listDir (b "/ro/f0")) (.entries #[])).isNone)
+  assertTrue "model.read.file_trail"
+    ((step wme mme (.readFile (b "/ro/lf")) (.err .notDir)).isSome &&
+      (step wme mme (.readFile (b "/ro/lf")) (.err .permissionDenied)).isSome &&
+      (step wme mme (.readFile (b "/ro/lf")) (.bytes (b "z"))).isNone)
+  assertTrue "model.read.other_trail"
+    ((step wme mme (.readFile (b "/ro/lo")) (.err .invalidInput)).isSome &&
+      (step wme mme (.readFile (b "/ro/lo")) (.err .notDir)).isSome &&
+      (step wme mme (.readFile (b "/ro/lo")) (.err .permissionDenied)).isSome)
+  assertTrue "model.write.dir_perm"
+    ((step wme mme (.writeFile (b "/ro/d0") (b "a")) (.err .isDir)).isSome &&
+      (step wme mme (.writeFile (b "/ro/d0") (b "a")) (.err .permissionDenied)).isSome &&
+      (step wme mme (.writeFile (b "/ro/d0") (b "a")) .unit).isNone)
+  assertTrue "model.write.file_trail"
+    ((step wme mme (.writeFile (b "/ro/lf") (b "a")) (.err .isDir)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lf") (b "a")) (.err .notDir)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lf") (b "a")) (.err .permissionDenied)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lf") (b "a")) .unit).isNone)
+  assertTrue "model.write.missing_trail"
+    ((step wme mme (.writeFile (b "/ro/lm") (b "a")) (.err .isDir)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lm") (b "a")) (.err .notFound)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lm") (b "a")) (.err .notDir)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lm") (b "a")) (.err .permissionDenied)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lm") (b "a")) .unit).isNone)
+  assertTrue "model.write.other_trail"
+    ((step wme mme (.writeFile (b "/ro/lo") (b "a")) (.err .invalidInput)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lo") (b "a")) (.err .isDir)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lo") (b "a")) (.err .notDir)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lo") (b "a")) (.err .permissionDenied)).isSome &&
+      (step wme mme (.writeFile (b "/st/lfo") (b "a")) (.err .invalidInput)).isSome &&
+      (step wme mme (.writeFile (b "/st/lfo") (b "a")) (.err .permissionDenied)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lo") (b "a")) .unit).isNone)
+  assertTrue "model.write.mid_trail"
+    ((step wme mme (.writeFile (b "/ro/lmm") (b "a")) (.err .notFound)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lmm") (b "a")) (.err .isDir)).isSome &&
+      (step wme mme (.writeFile (b "/ro/lmm") (b "a")) .unit).isNone)
 
 private def mkLong4096 : ByteArray := Id.run do
   let seg := repByte 0x61 255
@@ -1032,7 +1173,7 @@ private def isSafeList (env : Env) (sandbox root : AbsPath) (raw : ByteArray) : 
   | some p =>
     if !staysInModeled env sandbox p true then false
     else match resolvePath env.1 env.2 p true with
-    | .found target _ _ _ _ => root.segments.isPrefixOf target.segments
+    | .found target _ _ _ => root.segments.isPrefixOf target.segments
     | _ => true
 
 private def isSafeWrite (env : Env) (sandbox root : AbsPath) (raw : ByteArray) : Bool :=
@@ -1041,9 +1182,9 @@ private def isSafeWrite (env : Env) (sandbox root : AbsPath) (raw : ByteArray) :
   | some p =>
     if !staysInModeled env sandbox p true then false
     else match resolvePath env.1 env.2 p true with
-    | .found target _ _ _ _ =>
+    | .found target _ _ _ =>
       root.segments.length < target.segments.length && root.segments.isPrefixOf target.segments
-    | .missing par _ _ _ _ _ => root.segments.isPrefixOf par.segments
+    | .missing par _ _ _ _ => root.segments.isPrefixOf par.segments
     | .err _ _ _ _ => true
 
 private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 : Env) :
