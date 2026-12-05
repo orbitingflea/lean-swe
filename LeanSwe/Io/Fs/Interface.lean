@@ -15,8 +15,11 @@ valid path subject to ownership or privilege, and follows symlinks including the
 Invalid paths or targets return `.error .invalidInput` with unchanged filesystem state. Path
 resolution allows at most `40` total symbolic link expansions per path argument (`rename` enforces
 this limit independently on `src` and `dst`); exceeding `40` expansions returns
-`.error .symlinkLoop`. When multiple modeled error conditions hold simultaneously on an operation,
-any applicable `FsError` may be returned without a fixed check order.
+`.error .symlinkLoop`. Permission checks follow effective UID, effective GID, supplementary groups,
+and host `fs.protected_symlinks` (checked on trailing symlink expansion), `fs.protected_regular`,
+and `fs.protected_fifos` sysctls (`writeFile` opens with `O_CREAT`, applying sticky-directory open
+restrictions to existing entries). When multiple modeled error conditions hold simultaneously on an
+operation, any applicable `FsError` may be returned without a fixed check order.
 
 Modeled outcomes return `Except FsError`. Fatal host, quota, mount, and link-limit errors
 (`ENOMEM`, `ENOSPC`, `EDQUOT`, `EIO`, `EMFILE`, `ENFILE`, `EFAULT`, `EROFS`, `ETXTBSY`, `EFBIG`,
@@ -24,14 +27,14 @@ Modeled outcomes return `Except FsError`. Fatal host, quota, mount, and link-lim
 `readFile`, `writeFile`, and `listDir`.
 
 Out of scope: hard-linked non-directory entries (`st_nlink > 1`), aliased bind mounts, split Linux
-capabilities and `fsuid != euid`, driver-specific character or block device `open` errors and side
-effects, non-POSIX or case-folded filesystems, synthetic virtual filesystems, filesystems with
-symlink target limits below `4095` bytes (such as XFS or `fscrypt` ext4), active swapfiles,
-POSIX ACLs, SELinux or LSM policies, unmapped user-namespace IDs, immutable or append-only flags,
-`RLIMIT_FSIZE`, mount flags (`nosuid`, `noexec`, `nodev`, `nosymfollow`, `ro`), advisory locks,
-working directories unreachable from the process root (`chroot` or mount-namespace boundaries),
-overmounted working directories or ancestors, recursive tree operations, atomic temp-rename
-writes, and streaming file descriptors.
+capabilities and `fsuid != euid` or `fsgid != egid`, driver-specific character or block device
+`open` errors and side effects, non-POSIX or case-folded filesystems, synthetic virtual filesystems,
+filesystems with symlink target limits below `4095` bytes (such as XFS or `fscrypt` ext4), active
+swapfiles, POSIX ACLs, SELinux or LSM policies, unmapped user-namespace IDs, immutable or
+append-only flags, `RLIMIT_FSIZE`, mount flags (`nosuid`, `noexec`, `nodev`, `nosymfollow`, `ro`,
+`grpid`, `bsdgroups`), advisory locks, working directories unreachable from the process root
+(`chroot` or mount-namespace boundaries), overmounted working directories or ancestors, recursive
+tree operations, atomic temp-rename writes, and streaming file descriptors.
 
 Known side effects: `writeFile` opening a reader-held FIFO delivers EOF when rejected via `fstat`
 and closed; `readFile` opening a writer-held FIFO triggers `EPIPE` or `SIGPIPE` on the writer's

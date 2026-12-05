@@ -7,8 +7,14 @@ open LeanSwe.Io.Fs LeanSweProofs.World
 
 structure HostMeta where
   umask : UInt32 := 0o022
-  privileged : Bool := false
-  foreign : Std.HashSet AbsPath := ({} : Std.HashSet AbsPath).insert .root
+  euid : UInt32 := 1000
+  egid : UInt32 := 1000
+  groups : Std.HashSet UInt32 := {}
+  owners : Std.HashMap AbsPath (UInt32 × UInt32) :=
+    ({} : Std.HashMap AbsPath (UInt32 × UInt32)).insert .root (0, 0)
+  protectedSymlinks : Bool := true
+  protectedRegular : UInt8 := 2
+  protectedFifos : UInt8 := 2
   mounts : Std.HashSet AbsPath := ({} : Std.HashSet AbsPath).insert .root
   others : Std.HashMap AbsPath UInt32 := {}
   cwdAlive : Bool := true
@@ -105,8 +111,20 @@ private def pushErr (xs : List FsError) (e : FsError) : List FsError :=
 private def mergeErrs (a b : List FsError) : List FsError :=
   b.foldl pushErr a
 
+def isPrivileged (m : HostMeta) : Bool :=
+  m.euid == 0
+
+def inGroup (m : HostMeta) (gid : UInt32) : Bool :=
+  gid == m.egid || m.groups.contains gid
+
+def ownerOf (m : HostMeta) (p : AbsPath) : UInt32 × UInt32 :=
+  m.owners.getD p (0, 0)
+
 def isOwned (m : HostMeta) (p : AbsPath) : Bool :=
-  !m.foreign.contains p
+  (ownerOf m p).1 == m.euid
+
+private def createdOwner (m : HostMeta) (par : AbsPath) (parMode : UInt32) : UInt32 × UInt32 :=
+  (m.euid, if (parMode &&& 0o2000) != 0 then (ownerOf m par).2 else m.egid)
 
 def existsAt (w : World) (m : HostMeta) (p : AbsPath) : Bool :=
   w.fs.nodes.contains p || m.others.contains p
@@ -153,10 +171,13 @@ def rewriteSubtreeSet (src dst : AbsPath) (s : Std.HashSet AbsPath) : Std.HashSe
 
 def HostMeta.isValid (w : World) (m : HostMeta) : Bool :=
   let umaskOk := m.umask <= 0o777
+  let sysctlOk := m.protectedRegular <= 2 && m.protectedFifos <= 2
   let mountsOk := m.mounts.contains .root &&
     m.mounts.fold (init := true) fun acc mp => acc && mp.isValid && existsAt w m mp
-  let foreignOk := m.foreign.fold (init := true) fun acc fp =>
-    acc && fp.isValid && existsAt w m fp
+  let ownersOk :=
+    m.owners.fold (init := true) (fun acc p _ => acc && p.isValid && existsAt w m p) &&
+    w.fs.nodes.fold (init := true) (fun acc p _ => acc && m.owners.contains p) &&
+    m.others.fold (init := true) (fun acc p _ => acc && m.owners.contains p)
   let cwdOk := !m.cwdAlive || match w.procs.selfProc? with
     | some p => (w.fs.nodes.get? p.cwd matches some (.dir _))
     | none => false
@@ -165,15 +186,17 @@ def HostMeta.isValid (w : World) (m : HostMeta) : Bool :=
       match p.parent? with
       | some par => (w.fs.nodes.get? par matches some (.dir _))
       | none => false
-  umaskOk && mountsOk && foreignOk && cwdOk && othersOk
+  umaskOk && sysctlOk && mountsOk && ownersOk && cwdOk && othersOk
 
-def permCheck (privileged owned : Bool) (mode bits : UInt32) : Bool × Bool :=
-  if privileged then (false, false)
-  else if owned then (((mode >>> 6) &&& bits) != bits, false)
+def permDenied (m : HostMeta) (p : AbsPath) (mode bits : UInt32) : Bool :=
+  if isPrivileged m then false
   else
-    let g := ((mode >>> 3) &&& bits) == bits
-    let o := (mode &&& bits) == bits
-    (!g && !o, g != o)
+    let (uid, gid) := ownerOf m p
+    let shift : UInt32 :=
+      if uid == m.euid then 6
+      else if inGroup m gid then 3
+      else 0
+    ((mode >>> shift) &&& bits) != bits
 
 def addPerm (reqBits : Std.HashMap AbsPath UInt32) (p : AbsPath) (bit : UInt32) :
     Std.HashMap AbsPath UInt32 :=
@@ -183,115 +206,131 @@ private def mergePerms (a b : Std.HashMap AbsPath UInt32) : Std.HashMap AbsPath 
   b.fold (init := a) fun acc p bits => addPerm acc p bits
 
 def flushPerms (w : World) (m : HostMeta) (reqBits : Std.HashMap AbsPath UInt32)
-    (errs mayErrs : List FsError) : List FsError × List FsError :=
-  reqBits.fold (init := (errs, mayErrs)) fun (es, ms) p mask =>
+    (errs : List FsError) : List FsError :=
+  reqBits.fold (init := errs) fun es p mask =>
     match modeAt? w m p with
-    | none => (es, ms)
-    | some mode =>
-      let (md, od) := permCheck m.privileged (isOwned m p) mode mask
-      let es' := if md then pushErr es .permissionDenied else es
-      let ms' := if od then pushErr ms .permissionDenied else ms
-      (es', ms')
+    | none => es
+    | some mode => if permDenied m p mode mask then pushErr es .permissionDenied else es
 
 private def stickyDelete (m : HostMeta) (par : AbsPath) (parMode : UInt32) (entry : AbsPath)
     (errs mayErrs : List FsError) : List FsError × List FsError :=
-  if !m.privileged && (parMode &&& 0o1000) != 0 && !isOwned m par then
+  if !isPrivileged m && (parMode &&& 0o1000) != 0 && !isOwned m par then
     if m.mounts.contains entry then (errs, pushErr mayErrs .permissionDenied)
     else if !isOwned m entry then (pushErr errs .permissionDenied, mayErrs)
     else (errs, mayErrs)
   else (errs, mayErrs)
 
-private def protectedOpen (w : World) (m : HostMeta) (entry : AbsPath)
-    (mayErrs : List FsError) : List FsError :=
-  match entry.parent?.bind (modeAt? w m) with
-  | some parMode =>
-    if (parMode &&& 0o1000) != 0 && (parMode &&& 0o022) != 0 && !isOwned m entry then
-      pushErr mayErrs .permissionDenied
-    else mayErrs
-  | none => mayErrs
+private def stickyOtherParMode? (w : World) (m : HostMeta) (entry : AbsPath) : Option UInt32 := do
+  let par ← entry.parent?
+  let parMode ← modeAt? w m par
+  let uid := (ownerOf m entry).1
+  guard ((parMode &&& 0o1000) != 0 && uid != m.euid && uid != (ownerOf m par).1)
+  some parMode
 
-private def protectedSymlink (m : HostMeta) (curMode : UInt32) (link : AbsPath)
-    (mayErrs : List FsError) : List FsError :=
-  if (curMode &&& 0o1000) != 0 && (curMode &&& 0o002) != 0 && !isOwned m link then
-    pushErr mayErrs .permissionDenied
-  else mayErrs
+private def protectedRegDenied (w : World) (m : HostMeta) (entry : AbsPath) : Bool :=
+  match stickyOtherParMode? w m entry with
+  | none => false
+  | some parMode =>
+    m.protectedRegular > 0 &&
+      ((parMode &&& 0o002) != 0 || (m.protectedRegular >= 2 && (parMode &&& 0o020) != 0))
+
+private def protectedOtherMay (w : World) (m : HostMeta) (entry : AbsPath) : List FsError :=
+  match stickyOtherParMode? w m entry with
+  | none => []
+  | some parMode =>
+    if (parMode &&& 0o002) != 0 || (m.protectedFifos >= 2 && (parMode &&& 0o020) != 0) then
+      [.permissionDenied]
+    else []
+
+private def protectedSymlinkDenied (m : HostMeta) (cur : AbsPath) (curMode : UInt32)
+    (link : AbsPath) : Bool :=
+  let symUid := (ownerOf m link).1
+  m.protectedSymlinks && (curMode &&& 0o1002) == 0o1002 &&
+    symUid != m.euid && symUid != (ownerOf m cur).1
 
 inductive ExpectDirRes where
-  | ok (mode : UInt32) (reqBits : Std.HashMap AbsPath UInt32) (mayErrs : List FsError)
-  | err (e : FsError) (reqBits : Std.HashMap AbsPath UInt32) (mayErrs : List FsError)
+  | ok (mode : UInt32) (reqBits : Std.HashMap AbsPath UInt32)
+  | err (e : FsError) (reqBits : Std.HashMap AbsPath UInt32)
 
 def expectDir (w : World) (m : HostMeta) (p : AbsPath)
-    (reqBits : Std.HashMap AbsPath UInt32) (mayErrs : List FsError) : ExpectDirRes :=
-  if !existsAt w m p then .err .notFound reqBits mayErrs
+    (reqBits : Std.HashMap AbsPath UInt32) : ExpectDirRes :=
+  if !existsAt w m p then .err .notFound reqBits
   else match w.fs.nodes.get? p with
     | some (.dir mode) =>
       let reqBits' := addPerm reqBits p 1
-      if (permCheck m.privileged (isOwned m p) mode 1).1 then
-        .err .permissionDenied reqBits' mayErrs
-      else .ok mode reqBits' mayErrs
-    | _ => .err .notDir reqBits mayErrs
+      if permDenied m p mode 1 then .err .permissionDenied reqBits'
+      else .ok mode reqBits'
+    | _ => .err .notDir reqBits
+
+inductive FollowMode where
+  | nofollow
+  | followParent
+  | followFinal
+  deriving BEq, DecidableEq
 
 inductive ResolveRes where
-  | found (path : AbsPath) (trail : Bool)
-      (reqBits : Std.HashMap AbsPath UInt32) (mayErrs : List FsError)
-  | missing (par child : AbsPath) (trail : Bool)
-      (reqBits : Std.HashMap AbsPath UInt32) (mayErrs : List FsError)
-  | err (e : FsError) (trail : Bool)
-      (reqBits : Std.HashMap AbsPath UInt32) (mayErrs : List FsError)
+  | found (path : AbsPath) (trail : Bool) (reqBits : Std.HashMap AbsPath UInt32)
+  | missing (par child : AbsPath) (trail : Bool) (reqBits : Std.HashMap AbsPath UInt32)
+  | err (errs : List FsError) (trail : Bool) (reqBits : Std.HashMap AbsPath UInt32)
 
-def resolvePath (w : World) (m : HostMeta) (path : AbsPath) (followFinal : Bool) : ResolveRes :=
-  go 40 .root path.segments false {} []
+def resolvePath (w : World) (m : HostMeta) (path : AbsPath) (fm : FollowMode) : ResolveRes :=
+  go 40 .root path.segments false {}
 where
   go (fuel : Nat) (cur : AbsPath) (segs : List ByteArray) (trail : Bool)
-      (reqBits : Std.HashMap AbsPath UInt32) (mayErrs : List FsError) : ResolveRes :=
+      (reqBits : Std.HashMap AbsPath UInt32) : ResolveRes :=
     match segs with
-    | [] => .found cur trail reqBits mayErrs
+    | [] => .found cur trail reqBits
     | seg :: rest =>
-      match expectDir w m cur reqBits mayErrs with
-      | .err e reqBits' mayErrs' => .err e trail reqBits' mayErrs'
-      | .ok curMode reqBits' mayErrs' =>
+      match expectDir w m cur reqBits with
+      | .err e reqBits' => .err [e] trail reqBits'
+      | .ok curMode reqBits' =>
         if seg == dotSeg then
-          go fuel cur rest trail reqBits' mayErrs'
+          go fuel cur rest trail reqBits'
         else if seg == dotDotSeg then
-          go fuel (cur.parent?.getD .root) rest trail reqBits' mayErrs'
+          go fuel (cur.parent?.getD .root) rest trail reqBits'
         else if seg.size > segLimit then
-          .err .invalidInput trail reqBits' mayErrs'
+          .err [.invalidInput] trail reqBits'
         else
           let child := childPath cur seg
           match w.fs.nodes.get? child with
           | some (.symlink target) =>
-            if !rest.isEmpty || followFinal then
-              let mayErrs'' := protectedSymlink m curMode child mayErrs'
+            if !rest.isEmpty || fm != .nofollow then
+              let isTrailing := rest.isEmpty && fm == .followFinal
+              let protDeny := isTrailing && protectedSymlinkDenied m cur curMode child
               match fuel with
-              | 0 => .err .symlinkLoop trail reqBits' mayErrs''
+              | 0 =>
+                .err (if protDeny then [.symlinkLoop, .permissionDenied] else [.symlinkLoop])
+                  trail reqBits'
               | fuel' + 1 =>
-                let (tAbs, tSegs, tTrail) := parseTarget target
-                let trail' := if rest.isEmpty then trail || tTrail else trail
-                let nextCur := if tAbs then .root else cur
-                go fuel' nextCur (tSegs ++ rest) trail' reqBits' mayErrs''
-            else .found child trail reqBits' mayErrs'
+                if protDeny then .err [.permissionDenied] trail reqBits'
+                else
+                  let (tAbs, tSegs, tTrail) := parseTarget target
+                  let trail' := if rest.isEmpty then trail || tTrail else trail
+                  let nextCur := if tAbs then .root else cur
+                  go fuel' nextCur (tSegs ++ rest) trail' reqBits'
+            else .found child trail reqBits'
           | _ =>
             if !rest.isEmpty then
-              if !existsAt w m child then .err .notFound trail reqBits' mayErrs'
-              else go fuel child rest trail reqBits' mayErrs'
-            else if existsAt w m child then .found child trail reqBits' mayErrs'
-            else .missing cur child trail reqBits' mayErrs'
+              if !existsAt w m child then .err [.notFound] trail reqBits'
+              else go fuel child rest trail reqBits'
+            else if existsAt w m child then .found child trail reqBits'
+            else .missing cur child trail reqBits'
   termination_by (fuel, segs.length)
 
 inductive ResolveParentRes where
   | ok (par : AbsPath) (parMode : UInt32) (base : ByteArray)
-      (reqBits : Std.HashMap AbsPath UInt32) (mayErrs : List FsError)
-  | err (e : FsError) (reqBits : Std.HashMap AbsPath UInt32) (mayErrs : List FsError)
+      (reqBits : Std.HashMap AbsPath UInt32)
+  | err (errs : List FsError) (reqBits : Std.HashMap AbsPath UInt32)
 
 def resolveParent (w : World) (m : HostMeta) (parSegs : List ByteArray) (base : ByteArray) :
     ResolveParentRes :=
-  match resolvePath w m ⟨parSegs⟩ true with
-  | .err e _ reqBits mayErrs => .err e reqBits mayErrs
-  | .missing _ _ _ reqBits mayErrs => .err .notFound reqBits mayErrs
-  | .found par _ reqBits mayErrs =>
-    match expectDir w m par reqBits mayErrs with
-    | .err e reqBits' mayErrs' => .err e reqBits' mayErrs'
-    | .ok parMode reqBits' mayErrs' => .ok par parMode base reqBits' mayErrs'
+  match resolvePath w m ⟨parSegs⟩ .followParent with
+  | .err errs _ reqBits => .err errs reqBits
+  | .missing _ _ _ reqBits => .err [.notFound] reqBits
+  | .found par _ reqBits =>
+    match expectDir w m par reqBits with
+    | .err e reqBits' => .err [e] reqBits'
+    | .ok parMode reqBits' => .ok par parMode base reqBits'
 
 def writeFileModeOk (privileged : Bool) (oldMode newMode : UInt32) : Bool :=
   newMode <= modeBitsMask &&
@@ -300,9 +339,12 @@ def writeFileModeOk (privileged : Bool) (oldMode newMode : UInt32) : Bool :=
   if privileged then true
   else (newMode &&& 0o4000) == 0 && ((oldMode &&& 0o0010) == 0 || (newMode &&& 0o2000) == 0)
 
+def defaultChmodMode (m : HostMeta) (target : AbsPath) (req : UInt32) : UInt32 :=
+  if !isPrivileged m && !inGroup m (ownerOf m target).2 then req &&& ~~~0o2000 else req
+
 /-- Check whether observed post-`chmod` mode `actual` is valid for requested `req`. -/
-def chmodModeOk (privileged : Bool) (req actual : UInt32) : Bool :=
-  req <= modeBitsMask && (actual == req || (!privileged && actual == (req &&& ~~~0o2000)))
+def chmodModeOk (m : HostMeta) (target : AbsPath) (req actual : UInt32) : Bool :=
+  req <= modeBitsMask && actual == defaultChmodMode m target req
 
 private def defaultWriteMode (privileged : Bool) (oldMode : UInt32) : UInt32 :=
   if privileged then oldMode
@@ -329,9 +371,7 @@ private def isPermOfSet (got : Array ByteArray) (expected : Std.HashSet ByteArra
 private def cwdAncestorDenied (w : World) (m : HostMeta) (cwd : AbsPath) : Bool :=
   let denies (p : AbsPath) (mask : UInt32) : Bool :=
     match modeAt? w m p with
-    | some mode =>
-      let (md, od) := permCheck m.privileged (isOwned m p) mode mask
-      md || od
+    | some mode => permDenied m p mode mask
     | none => false
   let rec ancDenies : List ByteArray → Bool
     | [] => denies .root 5
@@ -350,9 +390,9 @@ private def setSelfProc (w : World) (proc : Proc) : World :=
 private def finish (w : World) (m : HostMeta) (req : Std.HashMap AbsPath UInt32)
     (errs mayErrs : List FsError) (out : Outcome)
     (onOk : Unit → Option (World × HostMeta)) : Option (World × HostMeta) :=
-  let (es, ms) := flushPerms w m req errs mayErrs
+  let es := flushPerms w m req errs
   match out with
-  | .err e => if es.contains e || ms.contains e then some (w, m) else none
+  | .err e => if es.contains e || mayErrs.contains e then some (w, m) else none
   | _ => if es.isEmpty then onOk () else none
 
 private def failOnly (w : World) (m : HostMeta) (req : Std.HashMap AbsPath UInt32)
@@ -364,28 +404,28 @@ private def stepStat (w : World) (m : HostMeta) (raw : ByteArray) (follow : Bool
   match parseCanonical? raw with
   | none => failOnly w m {} [.invalidInput] [] out
   | some p =>
-    match resolvePath w m p follow with
-    | .err e _ req may => failOnly w m req [e] may out
-    | .missing _ _ _ req may => failOnly w m req [.notFound] may out
-    | .found child trail req may =>
+    match resolvePath w m p (if follow then .followFinal else .nofollow) with
+    | .err errs _ req => failOnly w m req errs [] out
+    | .missing _ _ _ req => failOnly w m req [.notFound] [] out
+    | .found child trail req =>
       match w.fs.nodes.get? child with
       | some (.file data mode) =>
-        if trail then failOnly w m req [.notDir] may out
-        else finish w m req [] may out fun _ =>
+        if trail then failOnly w m req [.notDir] [] out
+        else finish w m req [] [] out fun _ =>
           if out == .info (.file data.size mode) then some (w, m) else none
       | some (.dir mode) =>
-        finish w m req [] may out fun _ =>
+        finish w m req [] [] out fun _ =>
           if out == .info (.dir mode) then some (w, m) else none
       | some (.symlink target) =>
-        finish w m req [] may out fun _ =>
+        finish w m req [] [] out fun _ =>
           if out == .info (.symlink target.size) then some (w, m) else none
       | none =>
         match m.others.get? child with
         | some mode =>
-          if trail then failOnly w m req [.notDir] may out
-          else finish w m req [] may out fun _ =>
+          if trail then failOnly w m req [.notDir] [] out
+          else finish w m req [] [] out fun _ =>
             if out == .info (.other mode) then some (w, m) else none
-        | none => failOnly w m req [.notFound] may out
+        | none => failOnly w m req [.notFound] [] out
 
 private def sideChecks (w : World) (m : HostMeta) (par : AbsPath) (parMode : UInt32)
     (entry : AbsPath) (req : Std.HashMap AbsPath UInt32) (errs may : List FsError) :
@@ -403,41 +443,40 @@ private def stepRename (w : World) (m : HostMeta) (proc : Proc) (srcRaw dstRaw :
         parseCanonical? dstRaw |>.bind splitParentBase? with
   | some (sParSegs, sBase), some (dParSegs, dBase) =>
     match resolveParent w m sParSegs sBase, resolveParent w m dParSegs dBase with
-    | .err se sReq sMay, .err de dReq dMay =>
-      failOnly w m (mergePerms sReq dReq) (pushErr [se] de) (mergeErrs sMay dMay) out
-    | .err se sReq sMay, .ok dPar dMode dBase dReq dMay =>
+    | .err sErrs sReq, .err dErrs dReq =>
+      failOnly w m (mergePerms sReq dReq) (mergeErrs sErrs dErrs) [] out
+    | .err sErrs sReq, .ok dPar dMode dBase dReq =>
       let (req, es, ms) := sideChecks w m dPar dMode (childPath dPar dBase)
-        (mergePerms sReq dReq) [se] (mergeErrs sMay dMay)
+        (mergePerms sReq dReq) sErrs []
       failOnly w m req es ms out
-    | .ok sPar sMode sBase sReq sMay, .err de dReq dMay =>
+    | .ok sPar sMode sBase sReq, .err dErrs dReq =>
       let src := childPath sPar sBase
-      let e0 := if !existsAt w m src then pushErr [de] .notFound else [de]
+      let e0 := if !existsAt w m src then pushErr dErrs .notFound else dErrs
       let (req, es, ms) := sideChecks w m sPar sMode src
-        (mergePerms sReq dReq) e0 (mergeErrs sMay dMay)
+        (mergePerms sReq dReq) e0 []
       failOnly w m req es ms out
-    | .ok srcPar srcParMode srcBase sReq sMay, .ok dstPar dstParMode dstBase dReq dMay =>
+    | .ok srcPar srcParMode srcBase sReq, .ok dstPar dstParMode dstBase dReq =>
       let req := mergePerms sReq dReq
-      let may := mergeErrs sMay dMay
       let src := childPath srcPar srcBase
       let dst := childPath dstPar dstBase
       let srcExists := existsAt w m src
       if src == dst && srcExists then
-        let (reqS, eS, mS) := sideChecks w m srcPar srcParMode src {} [] may
-        let (se, sm) := flushPerms w m reqS eS mS
-        finish w m req [] (mergeErrs sm se) out fun _ =>
+        let (reqS, eS, mS) := sideChecks w m srcPar srcParMode src {} [] []
+        let se := flushPerms w m reqS eS
+        finish w m req [] (mergeErrs mS se) out fun _ =>
           if out == .unit then some (w, m) else none
       else
         let e0 := (if mountOf m srcPar != mountOf m dstPar then [.crossDevice] else []) ++
           (if !srcExists then [.notFound] else [])
         let e1 := if isProperPrefix src dst then pushErr e0 .invalidInput else e0
         let e2 := if srcExists && isProperPrefix dst src then pushErr e1 .notEmpty else e1
-        let (req1, e3, m1) := sideChecks w m srcPar srcParMode src req e2 may
+        let (req1, e3, m1) := sideChecks w m srcPar srcParMode src req e2 []
         let (req2, e4, m2) := sideChecks w m dstPar dstParMode dst req1 e3 m1
         let srcIsDir := w.fs.nodes.get? src matches some (.dir _)
         let (req3, m3) :=
           if srcIsDir && srcPar != dstPar then
             if m.mounts.contains src then
-              (req2, if !m.privileged then pushErr m2 .permissionDenied else m2)
+              (req2, if !isPrivileged m then pushErr m2 .permissionDenied else m2)
             else (addPerm req2 src 2, m2)
           else (req2, m2)
         let e5 := if srcExists && existsAt w m dst then
@@ -454,7 +493,7 @@ private def stepRename (w : World) (m : HostMeta) (proc : Proc) (srcRaw dstRaw :
           let others' := rewriteSubtreeMap src dst (m.others.erase dst)
           let locks' := rewriteSubtreeMap src dst locksCleared
           let mounts' := rewriteSubtreeSet src dst m.mounts
-          let foreign' := rewriteSubtreeSet src dst (m.foreign.erase dst)
+          let owners' := rewriteSubtreeMap src dst (m.owners.erase dst)
           let (w1, cwdAlive') :=
             if m.cwdAlive && dst == proc.cwd then (w, false)
             else if m.cwdAlive && src.segments.isPrefixOf proc.cwd.segments then
@@ -463,7 +502,7 @@ private def stepRename (w : World) (m : HostMeta) (proc : Proc) (srcRaw dstRaw :
               (setSelfProc w { proc with cwd := newCwd }, true)
             else (w, m.cwdAlive)
           let w' := { w1 with fs := { nodes := nodes', locks := locks' } }
-          let m' := { m with others := others', mounts := mounts', foreign := foreign',
+          let m' := { m with others := others', mounts := mounts', owners := owners',
                              cwdAlive := cwdAlive' }
           some (w', m')
   | _, _ => failOnly w m {} [.invalidInput] [] out
@@ -488,100 +527,102 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
     match parseCanonical? raw with
     | none => failOnly w m {} [.invalidInput] [] out
     | some p =>
-      match resolvePath w m p true with
-      | .err e _ req may => failOnly w m req [e] may out
-      | .missing _ _ _ req may => failOnly w m req [.notFound] may out
-      | .found child trail req may =>
+      match resolvePath w m p .followFinal with
+      | .err errs _ req => failOnly w m req errs [] out
+      | .missing _ _ _ req => failOnly w m req [.notFound] [] out
+      | .found child trail req =>
         match w.fs.nodes.get? child with
         | some (.file data _) =>
-          finish w m (addPerm req child 4) (if trail then [.notDir] else []) may out fun _ =>
+          finish w m (addPerm req child 4) (if trail then [.notDir] else []) [] out fun _ =>
             if out == .bytes data then some (w, m) else none
-        | some (.dir _) => failOnly w m (addPerm req child 4) [.isDir] may out
-        | some (.symlink _) => failOnly w m req [.symlinkLoop] may out
+        | some (.dir _) => failOnly w m (addPerm req child 4) [.isDir] [] out
+        | some (.symlink _) => failOnly w m req [.symlinkLoop] [] out
         | none =>
           if m.others.contains child then
             failOnly w m (addPerm req child 4)
-              (.invalidInput :: if trail then [.notDir] else []) may out
-          else failOnly w m req [.notFound] may out
+              (.invalidInput :: if trail then [.notDir] else []) [] out
+          else failOnly w m req [.notFound] [] out
   | .writeFile raw data =>
     match parseCanonical? raw with
     | none => failOnly w m {} [.invalidInput] [] out
     | some p =>
-      match resolvePath w m p true with
-      | .err e trail req may =>
-        failOnly w m req (if trail then pushErr [e] .isDir else [e]) may out
-      | .missing par child trail req may =>
+      match resolvePath w m p .followFinal with
+      | .err errs trail req =>
+        failOnly w m req (if trail then pushErr errs .isDir else errs) [] out
+      | .missing par child trail req =>
         finish w m (addPerm req par 2)
-          (if trail then [.isDir, .notFound, .notDir] else []) may out fun _ => do
+          (if trail then [.isDir, .notFound, .notDir] else []) [] out fun _ => do
             guard (out == .unit)
             let created := 0o666 &&& ~~~m.umask
             guard (observedMode?.all (· == created))
+            let parMode := (modeAt? w m par).getD 0
             let nodes' := w.fs.nodes.insert child (.file data created)
-            let m' := { m with foreign := m.foreign.erase child }
+            let m' := { m with owners := m.owners.insert child (createdOwner m par parMode) }
             some ({ w with fs := { w.fs with nodes := nodes' } }, m')
-      | .found child trail req may =>
+      | .found child trail req =>
         match w.fs.nodes.get? child with
-        | some (.dir _) => failOnly w m (addPerm req child 2) [.isDir] may out
+        | some (.dir _) => failOnly w m (addPerm req child 2) [.isDir] [] out
         | some (.file _ oldMode) =>
-          let may' := protectedOpen w m child may
-          finish w m (addPerm req child 2)
-            (if trail then [.isDir, .notDir] else []) may' out fun _ => do
-              guard (out == .unit)
-              let nm := observedMode?.getD (defaultWriteMode m.privileged oldMode)
-              guard (writeFileModeOk m.privileged oldMode nm)
-              let nodes' := w.fs.nodes.insert child (.file data nm)
-              some ({ w with fs := { w.fs with nodes := nodes' } }, m)
-        | some (.symlink _) => failOnly w m req [.symlinkLoop] may out
+          let errs0 := if trail then [.isDir, .notDir] else []
+          let errs := if protectedRegDenied w m child then pushErr errs0 .permissionDenied else errs0
+          finish w m (addPerm req child 2) errs [] out fun _ => do
+            guard (out == .unit)
+            let priv := isPrivileged m
+            let nm := observedMode?.getD (defaultWriteMode priv oldMode)
+            guard (writeFileModeOk priv oldMode nm)
+            let nodes' := w.fs.nodes.insert child (.file data nm)
+            some ({ w with fs := { w.fs with nodes := nodes' } }, m)
+        | some (.symlink _) => failOnly w m req [.symlinkLoop] [] out
         | none =>
           if m.others.contains child then
             failOnly w m (addPerm req child 2)
               (.invalidInput :: if trail then [.isDir, .notDir] else [])
-              (protectedOpen w m child may) out
-          else failOnly w m req [.notFound] may out
+              (protectedOtherMay w m child) out
+          else failOnly w m req [.notFound] [] out
   | .mkdir raw =>
     match parseCanonical? raw |>.bind splitParentBase? with
     | none => failOnly w m {} [.invalidInput] [] out
     | some (parSegs, base) =>
       match resolveParent w m parSegs base with
-      | .err e req may => failOnly w m req [e] may out
-      | .ok par parMode name req may =>
+      | .err errs req => failOnly w m req errs [] out
+      | .ok par parMode name req =>
         let child := childPath par name
         finish w m (addPerm req par 2)
-          (if existsAt w m child then [.alreadyExists] else []) may out fun _ => do
+          (if existsAt w m child then [.alreadyExists] else []) [] out fun _ => do
             guard (out == .unit)
             let mode := (0o777 &&& ~~~m.umask) ||| (parMode &&& 0o2000)
             let nodes' := w.fs.nodes.insert child (.dir mode)
-            let m' := { m with foreign := m.foreign.erase child }
+            let m' := { m with owners := m.owners.insert child (createdOwner m par parMode) }
             some ({ w with fs := { w.fs with nodes := nodes' } }, m')
   | .unlink raw =>
     match parseCanonical? raw |>.bind splitParentBase? with
     | none => failOnly w m {} [.invalidInput] [] out
     | some (parSegs, base) =>
       match resolveParent w m parSegs base with
-      | .err e req may => failOnly w m req [e] may out
-      | .ok par parMode name req may =>
+      | .err errs req => failOnly w m req errs [] out
+      | .ok par parMode name req =>
         let child := childPath par name
-        if !existsAt w m child then failOnly w m (addPerm req par 2) [.notFound] may out
+        if !existsAt w m child then failOnly w m (addPerm req par 2) [.notFound] [] out
         else
-          let (e1, m1) := stickyDelete m par parMode child [] may
+          let (e1, m1) := stickyDelete m par parMode child [] []
           let e2 := if w.fs.nodes.get? child matches some (.dir _) then pushErr e1 .isDir else e1
           let e3 := if m.mounts.contains child then pushErr e2 .busy else e2
           finish w m (addPerm req par 2) e3 m1 out fun _ => do
             guard (out == .unit)
             let fs' := { nodes := w.fs.nodes.erase child, locks := w.fs.locks.erase child }
-            let m' := { m with others := m.others.erase child, foreign := m.foreign.erase child }
+            let m' := { m with others := m.others.erase child, owners := m.owners.erase child }
             some ({ w with fs := fs' }, m')
   | .rmdir raw =>
     match parseCanonical? raw |>.bind splitParentBase? with
     | none => failOnly w m {} [.invalidInput] [] out
     | some (parSegs, base) =>
       match resolveParent w m parSegs base with
-      | .err e req may => failOnly w m req [e] may out
-      | .ok par parMode name req may =>
+      | .err errs req => failOnly w m req errs [] out
+      | .ok par parMode name req =>
         let child := childPath par name
-        if !existsAt w m child then failOnly w m (addPerm req par 2) [.notFound] may out
+        if !existsAt w m child then failOnly w m (addPerm req par 2) [.notFound] [] out
         else
-          let (e1, m1) := stickyDelete m par parMode child [] may
+          let (e1, m1) := stickyDelete m par parMode child [] []
           let isDir := w.fs.nodes.get? child matches some (.dir _)
           let e2 := if !isDir then pushErr e1 .notDir else e1
           let e3 := if m.mounts.contains child then pushErr e2 .busy else e2
@@ -590,25 +631,25 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
             guard (out == .unit)
             let fs' := { nodes := w.fs.nodes.erase child, locks := w.fs.locks.erase child }
             let alive' := if m.cwdAlive && child == proc.cwd then false else m.cwdAlive
-            let m' := { m with foreign := m.foreign.erase child, cwdAlive := alive' }
+            let m' := { m with owners := m.owners.erase child, cwdAlive := alive' }
             some ({ w with fs := fs' }, m')
   | .rename srcRaw dstRaw => stepRename w m proc srcRaw dstRaw out
   | .listDir raw =>
     match parseCanonical? raw with
     | none => failOnly w m {} [.invalidInput] [] out
     | some p =>
-      match resolvePath w m p true with
-      | .err e _ req may => failOnly w m req [e] may out
-      | .missing _ _ _ req may => failOnly w m req [.notFound] may out
-      | .found child _ req may =>
+      match resolvePath w m p .followFinal with
+      | .err errs _ req => failOnly w m req errs [] out
+      | .missing _ _ _ req => failOnly w m req [.notFound] [] out
+      | .found child _ req =>
         match w.fs.nodes.get? child with
         | some (.dir _) =>
-          finish w m (addPerm req child 4) [] may out fun _ =>
+          finish w m (addPerm req child 4) [] [] out fun _ =>
             match out with
             | .entries names =>
               if isPermOfSet names (immediateNames w m child) then some (w, m) else none
             | _ => none
-        | _ => failOnly w m (addPerm req child 4) [.notDir] may out
+        | _ => failOnly w m (addPerm req child 4) [.notDir] [] out
   | .stat raw => stepStat w m raw true out
   | .lstat raw => stepStat w m raw false out
   | .symlink target rawLink =>
@@ -617,62 +658,62 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
     | none => failOnly w m {} [.invalidInput] [] out
     | some (parSegs, base) =>
       match resolveParent w m parSegs base with
-      | .err e req may => failOnly w m req [e] may out
-      | .ok par _ name req may =>
+      | .err errs req => failOnly w m req errs [] out
+      | .ok par parMode name req =>
         let child := childPath par name
         finish w m (addPerm req par 2)
-          (if existsAt w m child then [.alreadyExists] else []) may out fun _ => do
+          (if existsAt w m child then [.alreadyExists] else []) [] out fun _ => do
             guard (out == .unit)
             let nodes' := w.fs.nodes.insert child (.symlink target)
-            let m' := { m with foreign := m.foreign.erase child }
+            let m' := { m with owners := m.owners.insert child (createdOwner m par parMode) }
             some ({ w with fs := { w.fs with nodes := nodes' } }, m')
   | .readLink raw =>
     match parseCanonical? raw with
     | none => failOnly w m {} [.invalidInput] [] out
     | some p =>
-      match resolvePath w m p false with
-      | .err e _ req may => failOnly w m req [e] may out
-      | .missing _ _ _ req may => failOnly w m req [.notFound] may out
-      | .found child _ req may =>
+      match resolvePath w m p .nofollow with
+      | .err errs _ req => failOnly w m req errs [] out
+      | .missing _ _ _ req => failOnly w m req [.notFound] [] out
+      | .found child _ req =>
         match w.fs.nodes.get? child with
         | some (.symlink target) =>
-          finish w m req [] may out fun _ =>
+          finish w m req [] [] out fun _ =>
             if out == .bytes target then some (w, m) else none
         | some (.file _ _) | some (.dir _) =>
-          failOnly w m req [.invalidInput] may out
+          failOnly w m req [.invalidInput] [] out
         | none =>
-          if m.others.contains child then failOnly w m req [.invalidInput] may out
-          else failOnly w m req [.notFound] may out
+          if m.others.contains child then failOnly w m req [.invalidInput] [] out
+          else failOnly w m req [.notFound] [] out
   | .chmod raw mode =>
     if mode > modeBitsMask then failOnly w m {} [.invalidInput] [] out
     else match parseCanonical? raw with
     | none => failOnly w m {} [.invalidInput] [] out
     | some p =>
-      match resolvePath w m p true with
-      | .err e _ req may => failOnly w m req [e] may out
-      | .missing _ _ _ req may => failOnly w m req [.notFound] may out
-      | .found child trail req may =>
-        let permErrs := if !m.privileged && !isOwned m child then [.permissionDenied] else []
+      match resolvePath w m p .followFinal with
+      | .err errs _ req => failOnly w m req errs [] out
+      | .missing _ _ _ req => failOnly w m req [.notFound] [] out
+      | .found child trail req =>
+        let permErrs := if !isPrivileged m && !isOwned m child then [.permissionDenied] else []
         let applyMode (update : UInt32 → World × HostMeta) : Unit → Option (World × HostMeta) :=
           fun _ => do
             guard (out == .unit)
-            let actual := observedMode?.getD mode
-            guard (chmodModeOk m.privileged mode actual)
+            let actual := observedMode?.getD (defaultChmodMode m child mode)
+            guard (chmodModeOk m child mode actual)
             some (update actual)
         match w.fs.nodes.get? child with
         | some (.file data _) =>
-          if trail then failOnly w m req (pushErr permErrs .notDir) may out
-          else finish w m req permErrs may out <| applyMode fun actual =>
+          if trail then failOnly w m req (pushErr permErrs .notDir) [] out
+          else finish w m req permErrs [] out <| applyMode fun actual =>
             ({ w with fs := { w.fs with nodes := w.fs.nodes.insert child (.file data actual) } }, m)
         | some (.dir _) =>
-          finish w m req permErrs may out <| applyMode fun actual =>
+          finish w m req permErrs [] out <| applyMode fun actual =>
             ({ w with fs := { w.fs with nodes := w.fs.nodes.insert child (.dir actual) } }, m)
-        | some (.symlink _) => failOnly w m req [.symlinkLoop] may out
+        | some (.symlink _) => failOnly w m req [.symlinkLoop] [] out
         | none =>
           if m.others.contains child then
-            if trail then failOnly w m req (pushErr permErrs .notDir) may out
-            else finish w m req permErrs may out <| applyMode fun actual =>
+            if trail then failOnly w m req (pushErr permErrs .notDir) [] out
+            else finish w m req permErrs [] out <| applyMode fun actual =>
               (w, { m with others := m.others.insert child actual })
-          else failOnly w m req [.notFound] may out
+          else failOnly w m req [.notFound] [] out
 
 end LeanSweProofs.Io.Fs.Model
