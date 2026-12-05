@@ -16,6 +16,11 @@
       "external_boundary": true,
       "fuzz_suite": "fs"
     },
+    "LeanSwe.Io.Process": {
+      "deps": [],
+      "external_boundary": true,
+      "fuzz_suite": "process"
+    },
     "LeanSwe.Io.Random": {
       "deps": [],
       "external_boundary": true,

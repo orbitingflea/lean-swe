@@ -1,0 +1,274 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+extern char **environ;
+
+#define PROBE_BUF_SIZE 8192u
+#define DUAL_CHUNK_SIZE 4096u
+#define FLOOD_CHUNK_SIZE 65536u
+
+static int write_all(int fd, const void *buf, size_t len) {
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t put = write(fd, p + off, len - off);
+    if (put < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (put == 0 || (size_t)put > len - off) return -1;
+    off += (size_t)put;
+  }
+  return 0;
+}
+
+static int parse_u64(const char *s, uint64_t *out) {
+  if (s == NULL || s[0] == '\0') return 0;
+  uint64_t v = 0;
+  for (size_t i = 0; s[i] != '\0'; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < '0' || c > '9') return 0;
+    uint64_t d = (uint64_t)(c - '0');
+    if (v > (UINT64_MAX - d) / 10u) return 0;
+    v = v * 10u + d;
+  }
+  *out = v;
+  return 1;
+}
+
+static void fill_pattern(uint8_t *buf, size_t len, size_t start, unsigned shift) {
+  unsigned cur = (unsigned)((start + shift) % 251u);
+  for (size_t i = 0; i < len; i++) {
+    buf[i] = (uint8_t)cur;
+    cur++;
+    if (cur == 251u) cur = 0u;
+  }
+}
+
+static int cmd_echo(void) {
+  uint8_t buf[PROBE_BUF_SIZE];
+  for (;;) {
+    ssize_t got = read(STDIN_FILENO, buf, sizeof(buf));
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      return 2;
+    }
+    if (got == 0) return 0;
+    if (write_all(STDOUT_FILENO, buf, (size_t)got) != 0) return 3;
+  }
+}
+
+static int cmd_pwd(void) {
+  size_t cap = 4096u;
+  char *buf = malloc(cap);
+  if (buf == NULL) return 2;
+  for (;;) {
+    if (getcwd(buf, cap) != NULL) {
+      int rc = write_all(STDOUT_FILENO, buf, strlen(buf)) == 0 ? 0 : 3;
+      free(buf);
+      return rc;
+    }
+    if (errno != ERANGE || cap > SIZE_MAX / 2u) {
+      free(buf);
+      return 2;
+    }
+    cap *= 2u;
+    char *next = realloc(buf, cap);
+    if (next == NULL) {
+      free(buf);
+      return 2;
+    }
+    buf = next;
+  }
+}
+
+static int cmd_env(void) {
+  char **env = environ;
+  if (env == NULL) return 0;
+  for (size_t i = 0; env[i] != NULL; i++) {
+    if (write_all(STDOUT_FILENO, env[i], strlen(env[i]) + 1u) != 0) return 3;
+  }
+  return 0;
+}
+
+static int cmd_dual(const char *out_s, const char *err_s) {
+  uint64_t n_out = 0;
+  uint64_t n_err = 0;
+  if (!parse_u64(out_s, &n_out) || !parse_u64(err_s, &n_err)) return 2;
+  if (n_out > SIZE_MAX || n_err > SIZE_MAX) return 2;
+  size_t o_done = 0;
+  size_t e_done = 0;
+  size_t o_tot = (size_t)n_out;
+  size_t e_tot = (size_t)n_err;
+  uint8_t buf[DUAL_CHUNK_SIZE];
+  while (o_done < o_tot || e_done < e_tot) {
+    if (o_done < o_tot) {
+      size_t n = o_tot - o_done;
+      if (n > sizeof(buf)) n = sizeof(buf);
+      fill_pattern(buf, n, o_done, 0u);
+      if (write_all(STDOUT_FILENO, buf, n) != 0) return 3;
+      o_done += n;
+    }
+    if (e_done < e_tot) {
+      size_t n = e_tot - e_done;
+      if (n > sizeof(buf)) n = sizeof(buf);
+      fill_pattern(buf, n, e_done, 127u);
+      if (write_all(STDERR_FILENO, buf, n) != 0) return 3;
+      e_done += n;
+    }
+  }
+  return 0;
+}
+
+static int cmd_sig(const char *num_s) {
+  uint64_t num = 0;
+  if (!parse_u64(num_s, &num) || num == 0 || num > 64u) return 2;
+  int sig = (int)num;
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = SIG_DFL;
+  sigemptyset(&sa.sa_mask);
+  if (sigaction(sig, &sa, NULL) != 0) return 3;
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, sig);
+  if (sigprocmask(SIG_UNBLOCK, &set, NULL) != 0) return 4;
+  (void)raise(sig);
+  _exit(126);
+}
+
+static int cmd_close_stdin_sleep(const char *ms_s) {
+  uint64_t ms = 0;
+  if (!parse_u64(ms_s, &ms)) return 2;
+  (void)close(STDIN_FILENO);
+  struct timespec req;
+  req.tv_sec = (time_t)(ms / 1000u);
+  req.tv_nsec = (long)((ms % 1000u) * 1000000u);
+  struct timespec rem;
+  while (nanosleep(&req, &rem) < 0 && errno == EINTR) {
+    req = rem;
+  }
+  return 0;
+}
+
+static int open_trunc(const char *path) {
+  int fd;
+  do {
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  } while (fd < 0 && errno == EINTR);
+  return fd;
+}
+
+static int cmd_close_out_read_stdin(const char *path) {
+  (void)close(STDOUT_FILENO);
+  (void)close(STDERR_FILENO);
+  int fd = open_trunc(path);
+  if (fd < 0) return 2;
+  uint8_t buf[PROBE_BUF_SIZE];
+  for (;;) {
+    ssize_t got = read(STDIN_FILENO, buf, sizeof(buf));
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      (void)close(fd);
+      return 3;
+    }
+    if (got == 0) break;
+    if (write_all(fd, buf, (size_t)got) != 0) {
+      (void)close(fd);
+      return 4;
+    }
+  }
+  if (close(fd) != 0 && errno != EINTR) return 5;
+  return 0;
+}
+
+static int cmd_flood_while_stdin(void) {
+  pid_t w = fork();
+  if (w < 0) return 2;
+  if (w == 0) {
+    (void)close(STDIN_FILENO);
+    uint8_t chunk[FLOOD_CHUNK_SIZE];
+    memset(chunk, 'F', sizeof(chunk));
+    for (;;) {
+      ssize_t put = write(STDOUT_FILENO, chunk, sizeof(chunk));
+      if (put <= 0) {
+        if (put < 0 && errno == EINTR) continue;
+        _exit(0);
+      }
+    }
+  }
+  (void)close(STDOUT_FILENO);
+  uint8_t buf[PROBE_BUF_SIZE];
+  uint64_t total = 0;
+  int read_err = 0;
+  for (;;) {
+    ssize_t got = read(STDIN_FILENO, buf, sizeof(buf));
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      read_err = 1;
+      break;
+    }
+    if (got == 0) break;
+    total += (uint64_t)got;
+  }
+  (void)kill(w, SIGKILL);
+  while (waitpid(w, NULL, 0) < 0 && errno == EINTR) {}
+  if (read_err) return 3;
+  char msg[32];
+  int n = snprintf(msg, sizeof(msg), "%llu", (unsigned long long)total);
+  if (n < 0 || (size_t)n >= sizeof(msg)) return 4;
+  return write_all(STDERR_FILENO, msg, (size_t)n) == 0 ? 0 : 5;
+}
+
+static int cmd_touch(const char *path) {
+  int fd = open_trunc(path);
+  if (fd < 0) return 2;
+  if (close(fd) != 0 && errno != EINTR) return 3;
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  const char *cmd = argv[1];
+  if (strcmp(cmd, "echo") == 0) return cmd_echo();
+  if (strcmp(cmd, "argv0") == 0) {
+    return write_all(STDOUT_FILENO, argv[0], strlen(argv[0])) == 0 ? 0 : 3;
+  }
+  if (strcmp(cmd, "args") == 0) {
+    for (int i = 2; i < argc; i++) {
+      if (write_all(STDOUT_FILENO, argv[i], strlen(argv[i]) + 1u) != 0) return 3;
+    }
+    return 0;
+  }
+  if (strcmp(cmd, "pwd") == 0) return cmd_pwd();
+  if (strcmp(cmd, "env") == 0) return cmd_env();
+  if (strcmp(cmd, "dual") == 0 && argc == 4) return cmd_dual(argv[2], argv[3]);
+  if (strcmp(cmd, "exit") == 0 && argc == 3) {
+    uint64_t code = 0;
+    if (!parse_u64(argv[2], &code) || code > 255u) return 2;
+    return (int)code;
+  }
+  if (strcmp(cmd, "sig") == 0 && argc == 3) return cmd_sig(argv[2]);
+  if (strcmp(cmd, "close_stdin_sleep") == 0 && argc == 3) {
+    return cmd_close_stdin_sleep(argv[2]);
+  }
+  if (strcmp(cmd, "close_out_read_stdin") == 0 && argc == 3) {
+    return cmd_close_out_read_stdin(argv[2]);
+  }
+  if (strcmp(cmd, "flood_while_stdin") == 0) return cmd_flood_while_stdin();
+  if (strcmp(cmd, "touch") == 0 && argc == 3) return cmd_touch(argv[2]);
+  return 2;
+}
