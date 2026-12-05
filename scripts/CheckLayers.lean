@@ -1,14 +1,5 @@
 import AuditCommon
 
-/-!
-Verify module-layer isolation and cross-package import boundaries across compiled `LeanSwe`
-and `LeanSweProofs` modules. Enforces one-way Layer 1 / Layer 2 separation, no non-root
-umbrella imports, no cross-package `import all`, declared package membership (allowing the
-package-independent `LeanSweProofs.World` namespace for Layer 2 only), within-package import DAG,
-manifest-declared cross-package imports, no `external_boundary == false` dependencies on or imports
-of `external_boundary == true` packages, and no cross-package `Model` leaks.
--/
-
 open Lean
 
 private def buildTransDeps (manifest : Std.HashMap Name AuditCommon.PkgEntry) :
@@ -188,7 +179,6 @@ private def checkEnv (env : Environment) (manifest : Std.HashMap Name AuditCommo
               if !seen.contains k then work := work.push k
   return (modCount, errors)
 
-/-- Entry point for `CheckLayers`. -/
 unsafe def main (args : List String) : IO UInt32 := do
   let some env ← AuditCommon.loadProjectEnv args | return 1
   let manifest ← match ← AuditCommon.loadManifest with

@@ -1,11 +1,3 @@
-/-!
-Read-only Linux process environment bindings backed by POSIX `environ`.
-Assumes in-process code (foreign C or Lean standard library functions such as
-`Std.Async.System.setEnvVar` and `unsetEnvVar`) does not mutate `environ` during the run. Zero
-syscalls; cannot fail with an OS error (`environ == NULL` is empty). Host OOM inside the Lean
-allocator aborts like any allocation.
--/
-
 namespace LeanSwe.Io.EnvVars
 
 @[extern "leanswe_envvars_list"]

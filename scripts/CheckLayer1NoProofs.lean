@@ -1,18 +1,5 @@
 import AuditCommon
 
-/-!
-Reject source-declared proofs (theorems, proposition-valued `def`/`abbrev`/`opaque` proof
-terms, and proposition-valued `._default` / `._inherited_default` field defaults on
-`Prop`-valued structures, including inherited defaults from parent classes) in compiled
-`LeanSwe` (Layer 1) modules, except:
-- structure field and parent projection functions,
-- same-module `Nonempty` typeclass instances for local type-level opaque or pointed types, and
-- module-private helpers reachable via kernel references in the same module from a runtime seed
-  (source-ranged non-`Prop` `def`/`opaque`, `partial` `_unsafe_rec`, local type-level inductive
-  and constructor types, local data-structure parent projections, and local data-structure
-  field defaults).
--/
-
 open Lean
 
 private def isModPrivate (m n : Name) : Bool :=
@@ -181,7 +168,6 @@ private def checkEnv (env : Environment) : Nat × Nat × Array String := Id.run 
           errors := errors.push s!"FORBIDDEN_LAYER1_THEOREM: {c.name} in {m}"
   return (modCount, constCount, errors)
 
-/-- Entry point for `CheckLayer1NoProofs`. -/
 unsafe def main (args : List String) : IO UInt32 := do
   let some env ← AuditCommon.loadProjectEnv args | return 1
   let (modCount, constCount, errors) := checkEnv env

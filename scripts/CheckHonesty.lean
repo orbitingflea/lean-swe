@@ -1,22 +1,5 @@
 import AuditCommon
 
-/-!
-Audit compiled `.olean` honesty across all `LeanSwe` and `LeanSweProofs` modules.
-Rejects custom axioms, transitive non-standard axioms (allowing only `propext`,
-`Classical.choice`, and `Quot.sound`), persistent and scoped `@[csimp]` recorded in
-`Lean.Compiler.CSimp.ext`, per-module `@[export]`, `unsafe`, and per-module
-`@[implemented_by]`.
-
-Scope boundaries:
-- Audited from compiled `.olean` artifacts only; does not re-parse `.lean` source files
-  for elaboration-only `@[local csimp]`, which Lean discards before `.olean` serialization
-  (covered by code review).
-- Compiler-generated `*.ctorIdx` / `*.ctorIdx._impl` allowlist verifies missing
-  `declRangeExt`, safe `ctorIdx` mapping to `ctorIdx._impl`, and a safe same-module
-  `.inductInfo` parent with `numCtors != 1`; does not reconstruct full kernel binder ASTs
-  or verify that a `Prop` inductive originally emitted `_impl`.
--/
-
 open Lean
 
 private def allowedAxioms : Std.HashSet Name :=
@@ -111,7 +94,6 @@ private def checkEnv (env : Environment) : Nat × Nat × Array String := Id.run 
         errors := errors.push s!"FORBIDDEN_IMPLEMENTED_BY: {name} -> {impl} in {m}"
   return (modCount, constCount, errors)
 
-/-- Entry point for `CheckHonesty`. -/
 unsafe def main (args : List String) : IO UInt32 := do
   let some env ← AuditCommon.loadProjectEnv args | return 1
   let (modCount, constCount, errors) := checkEnv env

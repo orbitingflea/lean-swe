@@ -4,8 +4,6 @@ import Fuzz.Common.Suite
 import LeanSwe.Io.Stdio.Interface
 import LeanSweProofs.Io.Stdio.Model
 
-/-! Deterministic child-probe fuzz suite for `LeanSwe.Io.Stdio`. -/
-
 namespace Fuzz.Stdio
 
 open Fuzz.Common LeanSwe.Io.Stdio LeanSweProofs LeanSweProofs.World LeanSweProofs.Io.Stdio.Model
@@ -30,13 +28,6 @@ private structure Case where
 private def repPat (pat : ByteArray) (n : Nat) : ByteArray :=
   ByteArray.mk (Array.ofFn fun (i : Fin n) => pat.get! (i.val % pat.size))
 
--- Flag bits passed to `leanswe_fuzz_stdio_run`:
---   1, 2, 4:     close fd 0, 1, 2 at spawn (Lean 4.37 remaps closed slots to `/dev/null`).
---   8, 16:       close parent read end of stdout/stderr pipe (`EPIPE`).
---   32, 64, 128: open `/dev/null` wrong-mode on fd 0 (`O_WRONLY`) or 1/2 (`O_RDONLY`) (`EBADF`).
---   256:         set inherited `O_NONBLOCK` on child pipe fds 0, 1, 2 with paced parent I/O.
---   512:         send `SIGALRM` (`SA_RESTART` off) during paced blocking child read/write.
---   1024, 2048:  pre-block `SIGPIPE` (1024: clear pending; 2048: raise thread-pending `SIGPIPE`).
 private def flagCloseIn : UInt32 := 1
 private def flagCloseOut : UInt32 := 2
 private def flagCloseErr : UInt32 := 4
@@ -155,7 +146,6 @@ private def fifoPayload (seed : UInt64) : ByteArray :=
   let (pat, _) := (Rng.seed (seed ^^^ 0x4649464f)).nextBytes 251
   repPat pat 2097152
 
--- Linux `asm-generic/errno-base.h` values (`x86_64` and `aarch64`).
 private def ebadfCode : UInt32 := 9
 private def epipeCode : UInt32 := 32
 
@@ -201,7 +191,6 @@ private def execOp (c : Case) (op : Op) : IO (Option Outcome) := do
     | some want => pure (if matchesClosedErrno want e then some .closed else none)
     | none => pure none
 
-/-- Child entrypoint invoked by `leanswe-stdio-probe` for case `(seed, idx)`. -/
 def probeMain (args : List String) : IO UInt32 := do
   let [sStr, iStr] := args | return 2
   let some sNat := sStr.toNat? | return 3
@@ -296,6 +285,5 @@ private def runStdio (seed : UInt64) (steps : Nat) : IO Unit := do
     if code != 0 then throw (IO.userError s!"seed={seed} case={idx}: probe exit {code}")
     checkParent s!"seed={seed} case={idx}" c gotOut gotErr
   checkFifo exe seed
-/-- Registered fuzz suite for `LeanSwe.Io.Stdio`. -/
 def suite : FuzzSuite := { name := "stdio", run := runStdio }
 end Fuzz.Stdio

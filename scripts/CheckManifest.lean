@@ -1,15 +1,5 @@
 import AuditCommon
 
-/-!
-Validate `scripts/package_manifest.json` and `harness/Fuzz/suites.json` against compiled
-`LeanSwe` and `LeanSweProofs` modules. Enforces package discovery parity, module ownership
-(exempting the package-independent `LeanSweProofs.World` namespace and reserving `LeanSwe.World`),
-strict `LeanSwe.Io.*` (`external_boundary == true`) and `LeanSwe.Pure.*`
-(`external_boundary == false`) partitioning, acyclic unique dependencies, 1-to-1 `fuzz_suite`
-ownership (no duplicates or unreferenced suites), and a compiled `Model` module for every
-`external_boundary == true` package.
--/
-
 open Lean
 
 private def roleMarkers : Array String := #["Types", "Interface", "Impl"]
@@ -113,7 +103,6 @@ private def checkParityAndGraph (knownPkgs : Std.HashSet Name) (projMods : Array
       errs := errs.push s!"UNDECLARED_MODULE_PKG: {m}"
   return errs
 
-/-- Entry point for `CheckManifest`. -/
 unsafe def main (args : List String) : IO UInt32 := do
   let some env ← AuditCommon.loadProjectEnv args | return 1
   let manifest ← match ← AuditCommon.loadManifest with

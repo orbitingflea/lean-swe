@@ -45,7 +45,6 @@ static void on_alrm(int sig) {
 
 static void *pump(void *arg) {
   (void)arg;
-  /* Keep target thread's default timer slack intact while waking the pump on time. */
   (void)prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
   while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
     nanosleep(&g_iv, NULL);

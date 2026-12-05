@@ -3,8 +3,6 @@ import Fuzz.Common.Suite
 import LeanSwe.Io.EnvVars.Interface
 import LeanSweProofs.Io.EnvVars.Model
 
-/-! Child-process `execve(2)` fuzz suite for `LeanSwe.Io.EnvVars`. -/
-
 namespace Fuzz.EnvVars
 
 open Fuzz.Common LeanSwe.Io.EnvVars LeanSweProofs.Io.EnvVars LeanSweProofs.World
@@ -109,7 +107,6 @@ private def check (tag : String) (w : LeanSweProofs.World) (op : Op) (out : Outc
   | some w' => pure w'
   | none => throw (IO.userError s!"envvars model mismatch ({tag})")
 
-/-- Child entrypoint invoked by `leanswe-envvars-probe` under a controlled `execve` environment. -/
 def probeMain (args : List String) : IO Unit := do
   let [sStr, iStr] := args | throw (IO.userError s!"expected <seed> <idx>, got {args.length} args")
   let (some sNat, some idx) := (sStr.toNat?, iStr.toNat?)
@@ -138,7 +135,6 @@ private def runEnvVars (seed : UInt64) (steps : Nat) : IO Unit := do
     if code != 0 then
       throw (IO.userError s!"seed={seed} case={idx}: probe exit {code}")
 
-/-- Registered fuzz suite for `LeanSwe.Io.EnvVars`. -/
 def suite : FuzzSuite := { name := "envvars", run := runEnvVars }
 
 end Fuzz.EnvVars

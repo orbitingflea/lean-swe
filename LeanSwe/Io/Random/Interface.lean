@@ -1,5 +1,3 @@
-/-! Linux OS entropy interface backed by `getrandom(2)`. -/
-
 namespace LeanSwe.Io.Random
 
 @[extern "leanswe_random_bytes"]
