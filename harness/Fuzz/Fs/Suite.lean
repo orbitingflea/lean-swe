@@ -16,8 +16,11 @@ private opaque rawRmtree (path : @& ByteArray) : IO Unit
 @[extern "leanswe_fuzz_fs_mkfifo"]
 private opaque rawMkfifo (path : @& ByteArray) (mode : UInt32) : IO Bool
 
-@[extern "leanswe_fuzz_fs_chmod"]
-private opaque rawChmod (path : @& ByteArray) (mode : UInt32) : IO Bool
+@[extern "leanswe_fuzz_fs_open_path"]
+private opaque rawOpenPath (path : @& ByteArray) : IO (Option UInt32)
+
+@[extern "leanswe_fuzz_fs_fstat_mode"]
+private opaque rawFstatMode (fd : UInt32) : IO UInt32
 
 @[extern "leanswe_fuzz_fs_chdir"]
 private opaque rawChdir (path : @& ByteArray) : IO Bool
@@ -111,6 +114,17 @@ private def runOp (op : Op) : IO (Outcome × Option UInt32) := do
     match ← readLink p with
     | .error e => pure (.err e, none)
     | .ok bs => pure (.bytes bs, none)
+  | .chmod p mode =>
+    let fd? ← if mode <= modeBitsMask && validateAbsPath p then rawOpenPath p else pure none
+    try
+      match ← chmod p mode with
+      | .error e => pure (.err e, none)
+      | .ok () =>
+        let some fd := fd? | throw (IO.userError "chmod succeeded without O_PATH fd")
+        let actual ← rawFstatMode fd
+        pure (.unit, some actual)
+    finally
+      if let some fd := fd? then rawCloseFd fd
 
 private def fmtOut : Outcome → String
   | .err e => s!"err({repr e})"
@@ -178,19 +192,10 @@ private def setupFifo (tag : String) (env : Env) (path : ByteArray) (mode : UInt
 private def setupChmod (tag : String) (env : Env) (path : ByteArray) (mode : UInt32)
     (exact : Bool := true) : IO (Env × UInt32) := do
   let some p := parseCanonical? path | throw (IO.userError s!"{tag}: bad chmod path")
-  let ok ← rawChmod path mode
-  assertTrue s!"{tag}: chmod syscall" ok
-  let some (actual, _) ← rawLstatMeta path | throw (IO.userError s!"{tag}: lstat after chmod")
+  let env' ← execExpect tag env (.chmod path mode) .unit
+  let some actual := modeAt? env'.1 env'.2 p
+    | throw (IO.userError s!"{tag}: missing mode after chmod")
   if exact then assertTrue s!"{tag}: chmod got {actual} want {mode}" (actual == mode)
-  let nodes' := match env.1.fs.nodes.get? p with
-    | some (.file data _) => env.1.fs.nodes.insert p (.file data actual)
-    | some (.dir _) => env.1.fs.nodes.insert p (.dir actual)
-    | _ => env.1.fs.nodes
-  let others' := if env.2.others.contains p then env.2.others.insert p actual else env.2.others
-  let env' := (
-    { env.1 with fs := { env.1.fs with nodes := nodes' } },
-    { env.2 with others := others' })
-  checkValid tag env'
   pure (env', actual)
 
 private def setupChdir (tag : String) (env : Env) (path : ByteArray) : IO Env := do
@@ -397,6 +402,69 @@ private def checkModelRules : IO Unit := do
   assertTrue "model.stays.parent" (!staysInModeled (we, me) sb (ap ["tmp", "sb", "b", "y"]) false)
   assertTrue "model.stays.raw_utf8"
     (splitTarget ⟨#[0x80, 0x2f, 0xff, 0x61]⟩ == (false, [⟨#[0x80]⟩, ⟨#[0xff, 0x61]⟩]))
+  assertTrue "model.cmode.bounds"
+    (chmodModeOk false 0o0000 0o0000 && chmodModeOk false 0o7777 0o7777 &&
+      !chmodModeOk true 0o10000 0o10000 && !chmodModeOk false 0o10000 0o0000 &&
+      !chmodModeOk false 0o0755 0o10755)
+  assertTrue "model.cmode.sgid"
+    (chmodModeOk false 0o2755 0o0755 && chmodModeOk false 0o6755 0o4755 &&
+      !chmodModeOk false 0o4755 0o0755 && !chmodModeOk false 0o1755 0o0755 &&
+      !chmodModeOk true 0o2755 0o0755 && chmodModeOk true 0o2755 0o2755)
+  let (wc, mc0) := mkBase [
+    (ap ["c"], .dir 0o755),
+    (ap ["c", "of"], .file (b "a") 0o644),
+    (ap ["c", "ff"], .file (b "b") 0o644),
+    (ap ["c", "fd"], .dir 0o755),
+    (ap ["c", "od0"], .dir 0o000),
+    (ap ["c", "lff"], .symlink (b "ff/")),
+    (ap ["c", "lfo"], .symlink (b "fo/")),
+    (ap ["c", "lod0"], .symlink (b "od0/"))
+  ] [ap ["c", "ff"], ap ["c", "fd"]] []
+  let mc := { mc0 with
+    others := mc0.others.insert (ap ["c", "fo"]) 0o644
+    foreign := mc0.foreign.insert (ap ["c", "fo"]) }
+  let mcp := { mc with privileged := true }
+  checkValid "model.chmod" (wc, mc)
+  assertTrue "model.chmod.lff.notdir"
+    (step wc mc (.chmod (b "/c/lff") 0o600) (.err .notDir)).isSome
+  assertTrue "model.chmod.lff.perm"
+    (step wc mc (.chmod (b "/c/lff") 0o600) (.err .permissionDenied)).isSome
+  assertTrue "model.chmod.lff.no_ok"
+    (step wc mc (.chmod (b "/c/lff") 0o600) .unit).isNone
+  assertTrue "model.chmod.lfo.notdir"
+    (step wc mc (.chmod (b "/c/lfo") 0o600) (.err .notDir)).isSome
+  assertTrue "model.chmod.lfo.perm"
+    (step wc mc (.chmod (b "/c/lfo") 0o600) (.err .permissionDenied)).isSome
+  assertTrue "model.chmod.lfo.no_ok"
+    (step wc mc (.chmod (b "/c/lfo") 0o600) .unit).isNone
+  assertTrue "model.chmod.foreign.deny"
+    ((step wc mc (.chmod (b "/c/ff") 0o600) (.err .permissionDenied)).isSome &&
+      (step wc mc (.chmod (b "/c/ff") 0o600) .unit).isNone &&
+      (step wc mc (.chmod (b "/c/fd") 0o700) (.err .permissionDenied)).isSome &&
+      (step wc mc (.chmod (b "/c/fo") 0o600) (.err .permissionDenied)).isSome)
+  assertTrue "model.chmod.foreign.priv"
+    ((step wc mcp (.chmod (b "/c/ff") 0o600) .unit (some 0o600)).isSome &&
+      (step wc mcp (.chmod (b "/c/fd") 0o700) .unit (some 0o700)).isSome &&
+      (step wc mcp (.chmod (b "/c/fo") 0o600) .unit (some 0o600)).isSome)
+  assertTrue "model.chmod.lod0.ok"
+    (step wc mc (.chmod (b "/c/lod0") 0o700) .unit (some 0o700)).isSome
+  assertTrue "model.chmod.obs.err"
+    ((step wc mc (.chmod (b "/c/of") 0o10000) (.err .invalidInput) (some 0o644)).isNone &&
+      (step wc mc (.chmod (b "bad") 0o644) (.err .invalidInput) (some 0o644)).isNone &&
+      (step wc mc (.chmod (b "/c/ff") 0o600) (.err .permissionDenied) (some 0o600)).isNone &&
+      (step wc mc (.chmod (b "/c/missing") 0o600) (.err .notFound) (some 0o600)).isNone &&
+      (step wc mc (.chmod (b "/c/lff") 0o600) (.err .notDir) (some 0o600)).isNone)
+  assertTrue "model.write.obs.err"
+    ((step wc mc (.writeFile (b "/c/fd") (b "x")) (.err .isDir) (some 0o644)).isNone &&
+      (step wc mc (.writeFile (b "/c/ff") (b "x")) (.err .permissionDenied) (some 0o644)).isNone &&
+      (step wc mc (.writeFile (b "bad") (b "x")) (.err .invalidInput) (some 0o644)).isNone)
+  assertTrue "model.chmod.obs.unit"
+    ((step wc mc (.chmod (b "/c/of") 0o644) .unit (some 0o10000)).isNone &&
+      (step wc mc (.chmod (b "/c/of") 0o644) .unit (some 0o600)).isNone &&
+      (step wc mc (.chmod (b "/c/of") 0o10000) .unit (some 0o644)).isNone &&
+      (step wc mc (.chmod (b "/c/of") 0o2755) .unit (some 0o0755)).isSome &&
+      (step wc mcp (.chmod (b "/c/of") 0o2755) .unit (some 0o0755)).isNone &&
+      (step wc mc (.chmod (b "/c/of") 0o600) .unit).isSome)
 
 private def mkLong4096 : ByteArray := Id.run do
   let seg := repByte 0x61 255
@@ -426,6 +494,7 @@ private def runInvalidPaths (sandbox : ByteArray) (env0 : Env) : IO Env := do
     env ← execExpect "bad.lstat" env (.lstat bp) (.err .invalidInput)
     env ← execExpect "bad.symlink" env (.symlink (b "t") bp) (.err .invalidInput)
     env ← execExpect "bad.readlink" env (.readLink bp) (.err .invalidInput)
+    env ← execExpect "bad.chmod" env (.chmod bp 0o644) (.err .invalidInput)
   env ← execExpect "root.mkdir" env (.mkdir (b "/")) (.err .invalidInput)
   env ← execExpect "root.unlink" env (.unlink (b "/")) (.err .invalidInput)
   env ← execExpect "root.rmdir" env (.rmdir (b "/")) (.err .invalidInput)
@@ -732,12 +801,123 @@ private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) : IO Env := do
   env ← execExpect "cwd.dead2" env .cwd (.err .notFound)
   setupChdir "cwd.restore2" env sandbox
 
+private def runChmod (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env := do
+  let mut env := env0
+  let cDir := join sandbox (b "chmod")
+  let f := join cDir (b "f")
+  let d := join cDir (b "d")
+  let fifo := join cDir (b "fifo")
+  let lFile := join cDir (b "l_f")
+  env ← execExpect "chmod.mkroot" env (.mkdir cDir) .unit
+  env ← execExpect "chmod.wf" env (.writeFile f (b "x")) .unit
+  env ← execExpect "chmod.f.600" env (.chmod f 0o600) .unit
+  env ← execExpect "chmod.f.stat" env (.stat f) (.info (.file 1 0o600))
+  env ← execExpect "chmod.md" env (.mkdir d) .unit
+  env ← execExpect "chmod.d.700" env (.chmod d 0o700) .unit
+  env ← execExpect "chmod.d.stat" env (.stat d) (.info (.dir 0o700))
+  env ← setupFifo "chmod.fifo.mk" env fifo 0o644
+  env ← execExpect "chmod.fifo.600" env (.chmod fifo 0o600) .unit
+  env ← execExpect "chmod.fifo.stat" env (.stat fifo) (.info (.other 0o600))
+  env ← setupSymlink "chmod.lf.mk" env (b "f") lFile
+  env ← execExpect "chmod.lf.640" env (.chmod lFile 0o640) .unit
+  env ← execExpect "chmod.lf.stat" env (.stat f) (.info (.file 1 0o640))
+  let sg := join cDir (b "sg")
+  env ← execExpect "chmod.sg.mk" env (.mkdir sg) .unit
+  env ← execExpect "chmod.sg.set" env (.chmod sg 0o2755) .unit
+  let (envSg, _) ← execStep "chmod.sg.stat1" env (.stat sg)
+  env := envSg
+  env ← execExpect "chmod.sg.clr" env (.chmod sg 0o0755) .unit
+  env ← execExpect "chmod.sg.stat2" env (.stat sg) (.info (.dir 0o0755))
+  env ← execExpect "chmod.bad.10000" env (.chmod f 0o10000) (.err .invalidInput)
+  env ← execExpect "chmod.bad.100644" env (.chmod f 0o100644) (.err .invalidInput)
+  env ← execExpect "chmod.bad.max" env (.chmod f 0xffffffff) (.err .invalidInput)
+  env ← execExpect "chmod.bad.stat" env (.stat f) (.info (.file 1 0o640))
+  let roPar := join cDir (b "ropar")
+  let roF := join roPar (b "f")
+  env ← execExpect "chmod.ropar.mk" env (.mkdir roPar) .unit
+  env ← execExpect "chmod.ropar.wf" env (.writeFile roF (b "x")) .unit
+  env ← execExpect "chmod.ropar.555" env (.chmod roPar 0o555) .unit
+  env ← execExpect "chmod.ropar.chf" env (.chmod roF 0o600) .unit
+  env ← execExpect "chmod.ropar.stat" env (.stat roF) (.info (.file 1 0o600))
+  env ← execExpect "chmod.ropar.755" env (.chmod roPar 0o755) .unit
+  let d000 := join cDir (b "d000")
+  let lD0Trail := join cDir (b "l_d0_trail")
+  let lD0Dot := join cDir (b "l_d0_dot")
+  let lFileTrail := join cDir (b "l_f_trail")
+  let lFifoTrail := join cDir (b "l_fifo_trail")
+  let lDangTrail := join cDir (b "l_dang_trail")
+  let lSelf := join cDir (b "l_self")
+  let lSelfTrail := join cDir (b "l_self_trail")
+  env ← execExpect "chmod.d0.mk" env (.mkdir d000) .unit
+  env ← execExpect "chmod.d0.000" env (.chmod d000 0o000) .unit
+  env ← setupSymlink "chmod.ld0t.mk" env (b "d000/") lD0Trail
+  env ← setupSymlink "chmod.ld0d.mk" env (b "d000/.") lD0Dot
+  env ← setupSymlink "chmod.lft.mk" env (b "f/") lFileTrail
+  env ← setupSymlink "chmod.lfifot.mk" env (b "fifo/") lFifoTrail
+  env ← setupSymlink "chmod.ldangt.mk" env (b "no_such/") lDangTrail
+  env ← setupSymlink "chmod.lself.mk" env (b "l_self") lSelf
+  env ← setupSymlink "chmod.lselft.mk" env (b "l_self/") lSelfTrail
+  env ← execExpect "chmod.ld0t.400" env (.chmod lD0Trail 0o400) .unit
+  env ← execExpect "chmod.ld0t.stat" env (.stat d000) (.info (.dir 0o400))
+  env ← execExpect "chmod.ld0t.000" env (.chmod lD0Trail 0o000) .unit
+  env ← execExpect "chmod.ld0d" env (.chmod lD0Dot 0o700)
+    (if priv then .unit else .err .permissionDenied)
+  env ← execExpect "chmod.d0.restore" env (.chmod d000 0o755) .unit
+  env ← execExpect "chmod.lft" env (.chmod lFileTrail 0o600) (.err .notDir)
+  env ← execExpect "chmod.lfifot" env (.chmod lFifoTrail 0o600) (.err .notDir)
+  env ← execExpect "chmod.ldangt" env (.chmod lDangTrail 0o600) (.err .notFound)
+  env ← execExpect "chmod.lselft" env (.chmod lSelfTrail 0o600) (.err .symlinkLoop)
+  if !priv && !isOwned env.2 .root then
+    env ← execExpect "chmod.root" env (.chmod (b "/") 0o755) (.err .permissionDenied)
+  let selfDir := join cDir (b "selfd")
+  let selfLnk := join selfDir (b "lnk")
+  env ← execExpect "chmod.selfd.mk" env (.mkdir selfDir) .unit
+  env ← setupSymlink "chmod.selfd.lnk" env selfDir selfLnk
+  env ← execExpect "chmod.selfd.drop" env (.chmod selfLnk 0o000) .unit
+  env ← execExpect "chmod.selfd.stat0" env (.stat selfDir) (.info (.dir 0o000))
+  env ← execExpect "chmod.selfd.restore" env (.chmod selfDir 0o700) .unit
+  env ← execExpect "chmod.selfd.stat7" env (.stat selfDir) (.info (.dir 0o700))
+  if sandbox.size < 128 then
+    let deepRoot := join sandbox (b "chmod_deep")
+    let seg200 := repByte 0x64 200
+    let s1 := join deepRoot (b "s1")
+    let s2 := join deepRoot (b "s2")
+    env ← execExpect "chmod.deep.root" env (.mkdir deepRoot) .unit
+    let mut cur := deepRoot
+    for i in [:11] do
+      cur := join cur seg200
+      env ← execExpect s!"chmod.deep.lo.{i}" env (.mkdir cur) .unit
+    env ← setupSymlink "chmod.deep.s1" env cur s1
+    let upperPaths : Array ByteArray := Id.run do
+      let mut ps : Array ByteArray := #[]
+      let mut u := s1
+      for _ in [:11] do
+        u := join u seg200
+        ps := ps.push u
+      return ps
+    let deepLeaf := upperPaths[10]!
+    try
+      for i in [:upperPaths.size] do
+        env ← execExpect s!"chmod.deep.hi.{i}" env (.mkdir upperPaths[i]!) .unit
+      env ← setupSymlink "chmod.deep.s2" env deepLeaf s2
+      env ← execExpect "chmod.deep.set" env (.chmod s2 0o2755) .unit
+      let (envDeep, _) ← execStep "chmod.deep.stat" env (.stat s2)
+      env := envDeep
+      for i in [:upperPaths.size] do
+        let idx := upperPaths.size - 1 - i
+        env ← execExpect s!"chmod.deep.rm.{idx}" env (.rmdir upperPaths[idx]!) .unit
+    finally
+      for p in upperPaths.reverse do
+        discard <| rmdir p
+  pure env
+
 private def runDirected (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env := do
   let env1 ← runInvalidPaths sandbox env0
   let env2 ← runCoreOps sandbox env1
   let env3 ← runSymlinks sandbox env2 priv
   let env4 ← if priv then pure env3 else runPerms sandbox env3
-  runFifoAndCwd sandbox env4
+  let env5 ← runChmod sandbox env4 priv
+  runFifoAndCwd sandbox env5
 
 private def fuzzNames : Array ByteArray := #[
   b "a", b "b", b "c", b "d", b "e", b "sub", b "lnk", b "fifo", b "...",
@@ -745,8 +925,15 @@ private def fuzzNames : Array ByteArray := #[
 ]
 
 private def fuzzModes : Array UInt32 := #[
-  0o000, 0o111, 0o222, 0o444, 0o555, 0o644, 0o755, 0o1755, 0o2644, 0o2654, 0o2755
+  0o000, 0o111, 0o222, 0o444, 0o555, 0o644, 0o755, 0o1755, 0o2644, 0o2654, 0o2755, 0o4644, 0o7777
 ]
+
+private def pickChmodMode (r : Rng) : UInt32 × Rng :=
+  let (kind, r1) := r.nextNat 10
+  if kind == 0 then
+    r1.choose #[0o10000, 0o20000, 0o100644, 0xffffffff] 0o10000
+  else
+    r1.choose fuzzModes 0o644
 
 private def bytesLt (a b : ByteArray) : Bool := Id.run do
   let n := min a.size b.size
@@ -901,17 +1088,8 @@ private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 
         let (md, r3) := r2.choose fuzzModes 0o755
         rng := r3
         let raw := renderAbsPath p
-        if (← rawChmod raw md) then
-          if let some (actual, _) ← rawLstatMeta raw then
-            let nodes' := match env.1.fs.nodes.get? p with
-              | some (.file data _) => env.1.fs.nodes.insert p (.file data actual)
-              | some (.dir _) => env.1.fs.nodes.insert p (.dir actual)
-              | _ => env.1.fs.nodes
-            let others' := if env.2.others.contains p then
-              env.2.others.insert p actual else env.2.others
-            env := ({ env.1 with fs := { env.1.fs with nodes := nodes' } },
-              { env.2 with others := others' })
-            checkValid s!"{tag}.setup_chmod" env
+        let (env', _) ← execStep s!"{tag}.setup_chmod" env (.chmod raw md)
+        env := env'
     else if act < 23 then
       let (_, dirs, _) := collectInside env fRoot
       let cands := #[fRoot] ++ dirs
@@ -928,7 +1106,7 @@ private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 
       rng := r2
       env ← setupUmask env um
     else
-      let (opK, r2) := rng.nextNat 12
+      let (opK, r2) := rng.nextNat 13
       rng := r2
       let op : Op ← match opK with
         | 0 => pure .cwd
@@ -973,9 +1151,14 @@ private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 
           let (t, r4) := pickSymTarget r3 fuzzDir true
           rng := r4
           pure (if isSafeMut env sbPath fRoot p then .symlink t p else .lstat fuzzDir)
-        | _ =>
+        | 11 =>
           let (p, r3) := pickPath rng env fRoot true; rng := r3
           pure (if isSafeRead env sbPath p false then .readLink p else .lstat fuzzDir)
+        | _ =>
+          let (p, r3) := pickPath rng env fRoot true
+          let (md, r4) := pickChmodMode r3
+          rng := r4
+          pure (if isSafeWrite env sbPath fRoot p then .chmod p md else .stat fuzzDir)
       let (env', _) ← execStep tag env op
       env := env'
   pure env

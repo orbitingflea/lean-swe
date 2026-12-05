@@ -1,4 +1,4 @@
-#define _XOPEN_SOURCE 700
+#define _GNU_SOURCE
 
 #include <dirent.h>
 #include <errno.h>
@@ -116,12 +116,35 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_mkfifo(b_lean_obj_arg path_obj, uint32_
   return lean_io_result_mk_ok(lean_box((size_t)ok));
 }
 
-LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_chmod(b_lean_obj_arg path_obj, uint32_t mode) {
-  char *path = to_cstr(path_obj);
-  if (path == NULL) return mk_err(EINVAL);
-  int ok = chmod(path, (mode_t)(mode & 07777u)) == 0 ? 1 : 0;
-  free(path);
-  return lean_io_result_mk_ok(lean_box((size_t)ok));
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_open_path(b_lean_obj_arg path_obj) {
+  char pbuf[4096];
+  size_t len = lean_sarray_size(path_obj);
+  if (len == 0 || len >= sizeof(pbuf)) return lean_io_result_mk_ok(lean_box(0));
+  const uint8_t *p = lean_sarray_cptr(path_obj);
+  if (memchr(p, '\0', len) != NULL) return lean_io_result_mk_ok(lean_box(0));
+  memcpy(pbuf, p, len);
+  pbuf[len] = '\0';
+  int fd;
+  do {
+    fd = open(pbuf, O_PATH | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) {
+    int e = errno;
+    if (e == ENOENT || e == ENOTDIR || e == EACCES || e == ELOOP ||
+        e == ENAMETOOLONG || e == EINVAL) {
+      return lean_io_result_mk_ok(lean_box(0));
+    }
+    return mk_err(e);
+  }
+  lean_obj_res some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, lean_box_uint32((uint32_t)fd));
+  return lean_io_result_mk_ok(some);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_fstat_mode(uint32_t fd_u) {
+  struct stat st;
+  if (fstat((int)fd_u, &st) != 0) return mk_err(errno);
+  return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(st.st_mode & 07777)));
 }
 
 LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_chdir(b_lean_obj_arg path_obj) {

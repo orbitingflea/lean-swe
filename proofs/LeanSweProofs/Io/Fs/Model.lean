@@ -27,6 +27,7 @@ inductive Op where
   | lstat (path : ByteArray)
   | symlink (target linkPath : ByteArray)
   | readLink (path : ByteArray)
+  | chmod (path : ByteArray) (mode : UInt32)
   deriving BEq, DecidableEq
 
 inductive Outcome where
@@ -301,6 +302,10 @@ def writeFileModeOk (privileged : Bool) (oldMode newMode : UInt32) : Bool :=
   if privileged then true
   else (newMode &&& 0o4000) == 0 && ((oldMode &&& 0o0010) == 0 || (newMode &&& 0o2000) == 0)
 
+/-- Check whether observed post-`chmod` mode `actual` is valid for requested `req`. -/
+def chmodModeOk (privileged : Bool) (req actual : UInt32) : Bool :=
+  req <= modeBitsMask && (actual == req || (!privileged && actual == (req &&& ~~~0o2000)))
+
 private def defaultWriteMode (privileged : Bool) (oldMode : UInt32) : UInt32 :=
   if privileged then oldMode
   else
@@ -452,7 +457,8 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
     (observedMode? : Option UInt32 := none) : Option (World × HostMeta) := do
   guard (w.isValid && m.isValid w)
   let proc ← w.procs.selfProc?
-  if !(op matches .writeFile _ _) then guard observedMode?.isNone
+  if !((op matches .writeFile _ _ || op matches .chmod _ _) && out == .unit) then
+    guard observedMode?.isNone
   match op with
   | .cwd =>
     if !m.cwdAlive then failOnly w m {} [.notFound] [] out
@@ -629,6 +635,37 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
           failOnly w m req [.invalidInput] may out
         | none =>
           if m.others.contains child then failOnly w m req [.invalidInput] may out
+          else failOnly w m req [.notFound] may out
+  | .chmod raw mode =>
+    if mode > modeBitsMask then failOnly w m {} [.invalidInput] [] out
+    else match parseCanonical? raw with
+    | none => failOnly w m {} [.invalidInput] [] out
+    | some p =>
+      match resolvePath w m p true with
+      | .err e _ req may => failOnly w m req [e] may out
+      | .missing _ _ _ _ req may => failOnly w m req [.notFound] may out
+      | .found child trail _ req may =>
+        let permErrs := if !m.privileged && !isOwned m child then [.permissionDenied] else []
+        let applyMode (update : UInt32 → World × HostMeta) : Unit → Option (World × HostMeta) :=
+          fun _ => do
+            guard (out == .unit)
+            let actual := observedMode?.getD mode
+            guard (chmodModeOk m.privileged mode actual)
+            some (update actual)
+        match w.fs.nodes.get? child with
+        | some (.file data _) =>
+          if trail then failOnly w m req (pushErr permErrs .notDir) may out
+          else finish w m req permErrs may out <| applyMode fun actual =>
+            ({ w with fs := { w.fs with nodes := w.fs.nodes.insert child (.file data actual) } }, m)
+        | some (.dir _) =>
+          finish w m req permErrs may out <| applyMode fun actual =>
+            ({ w with fs := { w.fs with nodes := w.fs.nodes.insert child (.dir actual) } }, m)
+        | some (.symlink _) => failOnly w m req [.symlinkLoop] may out
+        | none =>
+          if m.others.contains child then
+            if trail then failOnly w m req (pushErr permErrs .notDir) may out
+            else finish w m req permErrs may out <| applyMode fun actual =>
+              (w, { m with others := m.others.insert child actual })
           else failOnly w m req [.notFound] may out
 
 end LeanSweProofs.Io.Fs.Model
