@@ -27,7 +27,7 @@ private def isRootUmbrella (m : Name) : Bool :=
   m == `LeanSwe || m == `LeanSweProofs
 
 private def isStdlibRoot (r : Name) : Bool :=
-  r == `Init || r == `Std || r == `Lean
+  r == `Init || r == `Std
 
 private def roleOf (pkgs : Array Name) (m : Name) : Role :=
   if isRootUmbrella m then .umbrella
@@ -71,7 +71,8 @@ private def withinForbidden : Role → Role → Bool
   | _, _ => false
 
 private def checkBaseEdge (m t : Name) (layerTag : String) : Option String :=
-  if m.getRoot == `LeanSwe && isLayer2Mod t then some s!"{layerTag}: {m} -> {t}"
+  if !AuditCommon.isAllowedImportRoot t.getRoot then some s!"FORBIDDEN_IMPORT_ROOT: {m} -> {t}"
+  else if m.getRoot == `LeanSwe && isLayer2Mod t then some s!"{layerTag}: {m} -> {t}"
   else if !isRootUmbrella m && isRootUmbrella t then some s!"FORBIDDEN_UMBRELLA_IMPORT: {m} -> {t}"
   else none
 
@@ -152,8 +153,10 @@ private def checkEnv (env : Environment) (manifest : Std.HashMap Name AuditCommo
     if !AuditCommon.isProjectMod m then continue
     let some md := env.header.moduleData[i]? | continue
     modCount := modCount + 1
-    if !isRootUmbrella m && !AuditCommon.isSharedWorldMod m &&
-        (AuditCommon.pkgOf pkgs m).isNone then
+    if isRootUmbrella m then
+      for c in md.constants do
+        errors := errors.push s!"FORBIDDEN_UMBRELLA_DECL: {c.name} in {m}"
+    else if !AuditCommon.isSharedWorldMod m && (AuditCommon.pkgOf pkgs m).isNone then
       errors := errors.push s!"UNDECLARED_MODULE_PKG: {m}"
     let mut directSet : Std.HashSet Nat := {}
     let mut work : Array Nat := #[]
@@ -172,7 +175,7 @@ private def checkEnv (env : Environment) (manifest : Std.HashMap Name AuditCommo
       let t := env.header.moduleNames[j]!
       if let some err := checkTransImport pkgs manifest (directSet.contains j) m t then
         errors := errors.push err
-      if !isStdlibRoot t.getRoot then
+      if AuditCommon.isProjectMod t then
         if let some tmd := env.header.moduleData[j]? then
           for timp in tmd.imports do
             if let some k := idxMap.get? timp.module then
