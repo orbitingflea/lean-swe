@@ -29,6 +29,7 @@ enum proc_err {
   PROC_NOT_DIR = 3,
   PROC_NOT_EXECUTABLE = 4,
   PROC_SYMLINK_LOOP = 5,
+  PROC_OUTPUT_TOO_LARGE = 6,
 };
 
 enum child_stage {
@@ -43,6 +44,8 @@ struct child_err {
 };
 
 _Static_assert(sizeof(struct child_err) == 8, "child_err must be 8 bytes");
+_Static_assert(sizeof(size_t) == sizeof(uint64_t) && SIZE_MAX == UINT64_MAX,
+               "size_t must be 64-bit");
 
 static int pos_errno(int e) {
   return e > 0 ? e : EIO;
@@ -161,10 +164,12 @@ _Noreturn static void report_and_exit(int fd, int32_t stage, int err) {
   _exit(127);
 }
 
-static int append_buf(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *src, size_t n) {
+static int append_buf(uint8_t **buf, size_t *len, size_t *cap,
+                      const uint8_t *src, size_t n, size_t cap_limit) {
   if (n == 0) return 0;
   if (n > SIZE_MAX - *len) return ENOMEM;
   size_t need = *len + n;
+  if (need > cap_limit) return ENOMEM;
   if (need > *cap) {
     size_t next_cap = *cap == 0 ? PROC_READ_CHUNK : *cap;
     while (next_cap < need) {
@@ -174,6 +179,7 @@ static int append_buf(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *sr
       }
       next_cap *= 2;
     }
+    if (next_cap > cap_limit) next_cap = cap_limit;
     uint8_t *next = realloc(*buf, next_cap);
     if (next == NULL) return ENOMEM;
     *buf = next;
@@ -184,7 +190,9 @@ static int append_buf(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *sr
   return 0;
 }
 
-static int drain_stream(int *fd, uint8_t **buf, size_t *len, size_t *cap) {
+static int drain_stream(int *fd, uint8_t **buf, size_t *len, size_t *cap,
+                        int has_max_out, size_t max_out, size_t other_len,
+                        int *too_large) {
   uint8_t tmp[PROC_READ_CHUNK];
   unsigned reads = 0;
   while (reads < PROC_READ_BURST) {
@@ -200,7 +208,19 @@ static int drain_stream(int *fd, uint8_t **buf, size_t *len, size_t *cap) {
       return 0;
     }
     if ((size_t)got > sizeof(tmp)) return EIO;
-    int aerr = append_buf(buf, len, cap, tmp, (size_t)got);
+    size_t stream_limit = SIZE_MAX;
+    if (has_max_out) {
+      if (other_len > max_out || *len > max_out - other_len) {
+        *too_large = 1;
+        return 0;
+      }
+      stream_limit = max_out - other_len;
+      if ((size_t)got > stream_limit - *len) {
+        *too_large = 1;
+        return 0;
+      }
+    }
+    int aerr = append_buf(buf, len, cap, tmp, (size_t)got, stream_limit);
     if (aerr != 0) return aerr;
     reads++;
   }
@@ -375,7 +395,8 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
     b_lean_obj_arg args_obj,
     b_lean_obj_arg cwd_obj,
     b_lean_obj_arg env_obj,
-    b_lean_obj_arg stdin_obj) {
+    b_lean_obj_arg stdin_obj,
+    b_lean_obj_arg max_out_obj) {
   char prog_buf[PROC_PATH_LIMIT];
   char cwd_buf[PROC_PATH_LIMIT];
   int has_cwd = !lean_is_scalar(cwd_obj);
@@ -405,6 +426,8 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
 
   size_t stdin_len = lean_sarray_size(stdin_obj);
   const uint8_t *stdin_ptr = lean_sarray_cptr(stdin_obj);
+  int has_max_out = !lean_is_scalar(max_out_obj);
+  size_t max_out = has_max_out ? (size_t)lean_unbox_uint64(lean_ctor_get(max_out_obj, 0)) : 0u;
 
   if (pipe2(in_p, O_CLOEXEC) != 0 || pipe2(out_p, O_CLOEXEC) != 0 ||
       pipe2(err_p, O_CLOEXEC) != 0 || pipe2(exec_p, O_CLOEXEC) != 0) {
@@ -504,8 +527,9 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
   size_t err_cap = 0;
   uint8_t exec_buf[sizeof(struct child_err) + 1];
   size_t exec_len = 0;
+  int output_too_large = 0;
 
-  while (fatal_err == 0 && (in_fd >= 0 || out_fd >= 0 || err_fd >= 0 || exec_fd >= 0)) {
+  while (fatal_err == 0 && !output_too_large && (in_fd >= 0 || out_fd >= 0 || err_fd >= 0 || exec_fd >= 0)) {
     struct pollfd pf[4];
     int kind[4];
     nfds_t nf = 0;
@@ -535,7 +559,7 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
       fatal_err = EIO;
       break;
     }
-    for (nfds_t i = 0; i < nf && fatal_err == 0; i++) {
+    for (nfds_t i = 0; i < nf && fatal_err == 0 && !output_too_large; i++) {
       short rev = pf[i].revents;
       if (rev == 0) continue;
       if (rev & POLLNVAL) {
@@ -571,12 +595,14 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
           break;
         case 1:
           if (rev & (POLLIN | POLLHUP | POLLERR)) {
-            fatal_err = drain_stream(&out_fd, &out_buf, &out_len, &out_cap);
+            fatal_err = drain_stream(&out_fd, &out_buf, &out_len, &out_cap,
+                                     has_max_out, max_out, err_len, &output_too_large);
           }
           break;
         case 2:
           if (rev & (POLLIN | POLLHUP | POLLERR)) {
-            fatal_err = drain_stream(&err_fd, &err_buf, &err_len, &err_cap);
+            fatal_err = drain_stream(&err_fd, &err_buf, &err_len, &err_cap,
+                                     has_max_out, max_out, out_len, &output_too_large);
           }
           break;
         case 3:
@@ -592,7 +618,7 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
   close_fd(&out_fd);
   close_fd(&err_fd);
   close_fd(&exec_fd);
-  if (fatal_err != 0) (void)kill(pid, SIGKILL);
+  if (fatal_err != 0 || output_too_large) (void)kill(pid, SIGKILL);
 
   int wstatus = 0;
   pid_t wr;
@@ -622,6 +648,8 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
       memcpy(&ce, exec_buf, sizeof(ce));
       result = map_child_err(ce.stage, ce.err);
     }
+  } else if (output_too_large) {
+    result = mk_proc_err(PROC_OUTPUT_TOO_LARGE);
   } else if (WIFEXITED(wstatus)) {
     lean_obj_res st = lean_alloc_ctor(0, 0, 1);
     lean_ctor_set_uint8(st, 0, (uint8_t)WEXITSTATUS(wstatus));

@@ -104,15 +104,20 @@ static int cmd_env(void) {
   return 0;
 }
 
-static int cmd_dual(const char *out_s, const char *err_s) {
+static int parse_dual_counts(const char *out_s, const char *err_s,
+                             size_t *o_tot, size_t *e_tot) {
   uint64_t n_out = 0;
   uint64_t n_err = 0;
-  if (!parse_u64(out_s, &n_out) || !parse_u64(err_s, &n_err)) return 2;
-  if (n_out > SIZE_MAX || n_err > SIZE_MAX) return 2;
+  if (!parse_u64(out_s, &n_out) || !parse_u64(err_s, &n_err)) return 0;
+  if (n_out > SIZE_MAX || n_err > SIZE_MAX) return 0;
+  *o_tot = (size_t)n_out;
+  *e_tot = (size_t)n_err;
+  return 1;
+}
+
+static int emit_dual(size_t o_tot, size_t e_tot) {
   size_t o_done = 0;
   size_t e_done = 0;
-  size_t o_tot = (size_t)n_out;
-  size_t e_tot = (size_t)n_err;
   uint8_t buf[DUAL_CHUNK_SIZE];
   while (o_done < o_tot || e_done < e_tot) {
     if (o_done < o_tot) {
@@ -131,6 +136,13 @@ static int cmd_dual(const char *out_s, const char *err_s) {
     }
   }
   return 0;
+}
+
+static int cmd_dual(const char *out_s, const char *err_s) {
+  size_t o_tot = 0;
+  size_t e_tot = 0;
+  if (!parse_dual_counts(out_s, err_s, &o_tot, &e_tot)) return 2;
+  return emit_dual(o_tot, e_tot);
 }
 
 static int cmd_sig(const char *num_s) {
@@ -233,11 +245,41 @@ static int cmd_flood_while_stdin(void) {
   return write_all(STDERR_FILENO, msg, (size_t)n) == 0 ? 0 : 5;
 }
 
+static int cmd_flood_out(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = SIG_IGN;
+  sigemptyset(&sa.sa_mask);
+  if (sigaction(SIGPIPE, &sa, NULL) != 0) return 3;
+  uint8_t buf[PROBE_BUF_SIZE];
+  memset(buf, 'F', sizeof(buf));
+  for (;;) {
+    ssize_t put = write(STDOUT_FILENO, buf, sizeof(buf));
+    if (put < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EPIPE) {
+        for (;;) (void)pause();
+      }
+      return 3;
+    }
+    if (put == 0 || (size_t)put > sizeof(buf)) return 3;
+  }
+}
+
 static int cmd_touch(const char *path) {
   int fd = open_trunc(path);
   if (fd < 0) return 2;
   if (close(fd) != 0 && errno != EINTR) return 3;
   return 0;
+}
+
+static int cmd_touch_dual(const char *path, const char *out_s, const char *err_s) {
+  size_t o_tot = 0;
+  size_t e_tot = 0;
+  if (!parse_dual_counts(out_s, err_s, &o_tot, &e_tot)) return 2;
+  int rc = cmd_touch(path);
+  if (rc != 0) return rc;
+  return emit_dual(o_tot, e_tot);
 }
 
 int main(int argc, char **argv) {
@@ -269,6 +311,10 @@ int main(int argc, char **argv) {
     return cmd_close_out_read_stdin(argv[2]);
   }
   if (strcmp(cmd, "flood_while_stdin") == 0) return cmd_flood_while_stdin();
+  if (strcmp(cmd, "flood_out") == 0 && argc == 2) return cmd_flood_out();
   if (strcmp(cmd, "touch") == 0 && argc == 3) return cmd_touch(argv[2]);
+  if (strcmp(cmd, "touch_dual") == 0 && argc == 5) {
+    return cmd_touch_dual(argv[2], argv[3], argv[4]);
+  }
   return 2;
 }
