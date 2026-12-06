@@ -7,6 +7,7 @@ inductive ProcessError where
   | notDir
   | notExecutable
   | symlinkLoop
+  | outputTooLarge
   deriving BEq, DecidableEq, Repr, Inhabited
 
 inductive ExitStatus where
@@ -20,6 +21,7 @@ structure RunSpec where
   cwd : Option ByteArray := none
   env : Option (Array (ByteArray × ByteArray)) := none
   stdin : ByteArray := ByteArray.empty
+  maxOutputBytes : Option UInt64 := none
   deriving BEq, DecidableEq, Inhabited
 
 structure RunResult where

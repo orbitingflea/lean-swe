@@ -80,12 +80,14 @@ structure ExecCall where
 
 inductive ExecPlan where
   | loadErr (allowed : List ProcessError)
-  | exec (accept : RunResult → World → Bool) (mayLoadErr : List ProcessError := [])
+  | exec (accept : RunResult → World → Bool)
+      (mayLoadErr : List ProcessError := [])
+      (acceptTooLarge : Nat → World → Bool := fun _ _ => false)
 
 instance : Inhabited ExecPlan := ⟨.loadErr []⟩
 
 def ExecPlan.exact (res : RunResult) : ExecPlan :=
-  .exec fun r _ => r == res
+  .exec (fun r _ => r == res) [] (fun cap _ => res.stdout.size + res.stderr.size > cap)
 
 abbrev ChildOracle := ExecCall → ExecPlan
 
@@ -157,7 +159,7 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
     (out : Except ProcessError RunResult) (w' : World) : Bool :=
   let acceptErr (allowed : List ProcessError) : Bool :=
     worldEq w w' && match out with
-      | .error e => allowed.contains e
+      | .error e => e != .outputTooLarge && allowed.contains e
       | .ok _ => false
   if !w.isValid || !w'.isValid || !em.isValid w then false
   else match w.procs.selfProc? with
@@ -218,10 +220,18 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                   }
                   match oracle call with
                   | .loadErr allowed => acceptErr (mergeErrs allowed mayExec)
-                  | .exec accept mayLoad =>
+                  | .exec accept mayLoad acceptTooLarge =>
                     match out with
-                    | .error e => worldEq w w' && (mergeErrs mayExec mayLoad).contains e
-                    | .ok r => validExitStatus r.status && World.externalStep w w' && accept r w'
+                    | .error .outputTooLarge =>
+                      match spec.maxOutputBytes with
+                      | none => false
+                      | some cap => World.externalStep w w' && acceptTooLarge cap.toNat w'
+                    | .error _ => acceptErr (mergeErrs mayExec mayLoad)
+                    | .ok r =>
+                      let withinCap := match spec.maxOutputBytes with
+                        | none => true
+                        | some cap => r.stdout.size + r.stderr.size <= cap.toNat
+                      withinCap && validExitStatus r.status && World.externalStep w w' && accept r w'
             | some (.dir _) => failProg [.permissionDenied]
             | some (.symlink _) => failProg [.symlinkLoop]
             | none =>

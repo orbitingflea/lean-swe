@@ -54,11 +54,20 @@ condition may either execute normally or return `.error .invalidInput`, leaving 
 unchanged. Below this bound, `run` can still return `.error .invalidInput` from loader-phase
 `E2BIG` during interpreter rewriting for `#!` scripts or `binfmt_misc`.
 
+When `maxOutputBytes = none`, captured `stdout` and `stderr` are unbounded. When
+`maxOutputBytes = some cap` (including `some 0`), combined `stdout.size + stderr.size` is bounded
+by `cap`. Pre-validation and pre-exec failures are unaffected and never return `.outputTooLarge`. If
+reading from the child would exceed `cap`, `run` stops reading without buffering the excess bytes,
+closes all pipe descriptors, sends `SIGKILL` to the direct child, reaps it with `waitpid(2)`,
+restores `SIGPIPE` state, and returns `.error .outputTooLarge`. External world state may have
+changed, grandchildren are not killed, and an unprivileged parent cannot kill an elevated-privilege
+(such as setuid-root) child with `SIGKILL`, matching fatal-error cleanup.
+
 Fatal host errors (`ENOMEM`, `EAGAIN`, `EMFILE`, `ENFILE`, `EIO`, `ETXTBSY`, `EFAULT`, `ECHILD`,
 `poll(2)` or `pthread_sigmask(3)` failures, child descriptor setup errors, truncated or oversized
 error-pipe reads, and all unmapped errnos) throw `IO.Error`.
 
-Out of scope in this unit: timeouts, process-group killing, output size limits, streaming or PTYs,
+Out of scope in this unit: timeouts, process-group killing, streaming or PTYs,
 shells, `PATH` search, custom `argv[0]`, `SIGCHLD = SIG_IGN` or external `waitpid(-1, ...)`
 threads, and non-Linux hosts. Unmodeled host and filesystem policies are also out of scope:
 `noexec` and `nosymfollow` mount flags, non-POSIX, case-folded, or synthetic virtual filesystems,
@@ -75,11 +84,12 @@ private opaque rawRun
     (args : @& Array ByteArray)
     (cwd : @& Option ByteArray)
     (env : @& Option (Array (ByteArray × ByteArray)))
-    (stdin : @& ByteArray) : IO (Except ProcessError RunResult)
+    (stdin : @& ByteArray)
+    (maxOutputBytes : @& Option UInt64) : IO (Except ProcessError RunResult)
 
-/-- Execute `spec.program` directly with `spec.args`, optional `spec.cwd` and `spec.env`, piping
-`spec.stdin` and capturing exit status, `stdout`, and `stderr`. -/
+/-- Execute `spec.program` directly with `spec.args`, optional `spec.cwd`, `spec.env`, and
+`spec.maxOutputBytes`, piping `spec.stdin` and capturing exit status, `stdout`, and `stderr`. -/
 def run (spec : RunSpec) : IO (Except ProcessError RunResult) :=
-  rawRun spec.program spec.args spec.cwd spec.env spec.stdin
+  rawRun spec.program spec.args spec.cwd spec.env spec.stdin spec.maxOutputBytes
 
 end LeanSwe.Io.Process

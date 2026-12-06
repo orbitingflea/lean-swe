@@ -33,6 +33,8 @@ private opaque rawSetRlimStackSoft (soft : @& Option UInt64) : IO Bool
 private abbrev Gen := StateM Rng
 private abbrev Env := World × ExecMeta
 
+private def u64Max : UInt64 := 0xffffffffffffffff
+
 private def b (s : String) : ByteArray := s.toUTF8
 private def joinPath (dir name : ByteArray) : ByteArray := dir.push 0x2f ++ name
 private def repByte (byte : UInt8) (n : Nat) : ByteArray :=
@@ -279,15 +281,22 @@ private def firstAsciiToken (s : String) : String :=
   let isWs (c : Char) : Bool := c == ' ' || c == '\t' || c == '\r'
   String.ofList ((s.toList.dropWhile isWs).takeWhile (!isWs ·))
 
-private def readCapEff : IO UInt64 := do
-  let raw ← IO.FS.readFile "/proc/self/status"
+private def readProcStatusHex (path field : String) : IO UInt64 := do
+  let raw ← IO.FS.readFile path
+  let pfx := s!"{field}:"
   for line in raw.splitOn "\n" do
-    if line.startsWith "CapEff:" then
-      let rest := (line.drop 7).toString
+    if line.startsWith pfx then
+      let rest := (line.drop pfx.length).toString
       match parseHexU64? rest with
       | some v => return v
-      | none => throw (IO.userError s!"malformed CapEff line: {line}")
-  throw (IO.userError "missing CapEff in /proc/self/status")
+      | none => throw (IO.userError s!"malformed {field} line: {line}")
+  throw (IO.userError s!"missing {field} in {path}")
+
+private def readCapEff : IO UInt64 :=
+  readProcStatusHex "/proc/self/status" "CapEff"
+
+private def readThreadSigBlk : IO UInt64 :=
+  readProcStatusHex "/proc/thread-self/status" "SigBlk"
 
 private def readProtectedSymlinks : IO Bool := do
   let path := "/proc/sys/fs/protected_symlinks"
@@ -455,10 +464,13 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
         match parseU64Bytes? call.args[1]!, parseU64Bytes? call.args[2]! with
         | some no, some ne =>
           if no < USize.size && ne < USize.size then
-            .exec fun r _ =>
-              r.status == .exited 0 &&
-                checkDualPattern r.stdout no 0 &&
-                checkDualPattern r.stderr ne 127
+            .exec
+              (fun r _ =>
+                r.status == .exited 0 &&
+                  checkDualPattern r.stdout no 0 &&
+                  checkDualPattern r.stderr ne 127)
+              []
+              (fun cap _ => no + ne > cap)
           else
             ExecPlan.exact exitTwo
         | _, _ => ExecPlan.exact exitTwo
@@ -502,10 +514,18 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
       else
         ExecPlan.exact exitTwo
     else if cmd == b "flood_while_stdin" then
-      .exec fun r _ =>
-        r.status == .exited 0 &&
-          r.stderr == b (toString call.stdin.size) &&
-          allByte r.stdout 0x46
+      .exec
+        (fun r _ =>
+          r.status == .exited 0 &&
+            r.stderr == b (toString call.stdin.size) &&
+            allByte r.stdout 0x46)
+        []
+        (fun _ _ => true)
+    else if cmd == b "flood_out" then
+      if call.args.size == 1 then
+        .exec (fun _ _ => false) [] (fun _ _ => true)
+      else
+        ExecPlan.exact exitTwo
     else if cmd == b "touch" then
       if call.args.size == 2 then
         match freshCreateTarget? call call.args[1]! with
@@ -515,6 +535,31 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
               | some (.file d _) => d.isEmpty
               | _ => false
         | none => .exec fun _ _ => false
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "touch_dual" then
+      if call.args.size == 4 then
+        match parseU64Bytes? call.args[2]!, parseU64Bytes? call.args[3]! with
+        | some no, some ne =>
+          if no < USize.size && ne < USize.size then
+            match freshCreateTarget? call call.args[1]! with
+            | some tp =>
+              let hasEmpty (w' : World) : Bool :=
+                match w'.fs.nodes.get? tp with
+                | some (.file d _) => d.isEmpty
+                | _ => false
+              .exec
+                (fun r w' =>
+                  r.status == .exited 0 &&
+                    checkDualPattern r.stdout no 0 &&
+                    checkDualPattern r.stderr ne 127 &&
+                    hasEmpty w')
+                []
+                (fun cap w' => no + ne > cap && hasEmpty w')
+            | none => .exec fun _ _ => false
+          else
+            ExecPlan.exact exitTwo
+        | _, _ => ExecPlan.exact exitTwo
       else
         ExecPlan.exact exitTwo
     else
@@ -1051,6 +1096,108 @@ private def checkPureModel : IO Unit := do
   assertTrue "pure probeOracle big args accepts invalidInput" <|
     step pOracle wFake emFake bigArgsSpec (.error .invalidInput) wFake
 
+  let splitRes : RunResult := { status := .exited 0, stdout := b "ab", stderr := b "cde" }
+  let splitOracle : ChildOracle := fun _ => ExecPlan.exact splitRes
+  let emptyOracle : ChildOracle := fun _ => ExecPlan.exact emptyOk
+  let loadTooLargeOracle : ChildOracle := fun _ => .loadErr [.outputTooLarge]
+  let mayLoadTooLargeOracle : ChildOracle := fun _ => .exec (fun r _ => r == okRes) [.outputTooLarge]
+  let alwaysTooLargeOracle : ChildOracle := fun _ => .exec (fun _ _ => false) [] (fun _ _ => true)
+  assertTrue "pure maxOutput none rejects outputTooLarge" <|
+    !step alwaysTooLargeOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := none }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure loadErr rejects outputTooLarge when none" <|
+    !step loadTooLargeOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := none }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure loadErr rejects outputTooLarge when some 0" <|
+    !step loadTooLargeOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure mayLoadErr rejects outputTooLarge when none" <|
+    !step mayLoadTooLargeOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := none }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure mayLoadErr rejects outputTooLarge when some 0" <|
+    !step mayLoadTooLargeOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure maxOutput exact boundary accepts ok" <|
+    step splitOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some 5 }
+      (.ok splitRes) wNoPerm
+  assertTrue "pure maxOutput exact boundary rejects outputTooLarge" <|
+    !step splitOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some 5 }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure maxOutput over boundary rejects ok" <|
+    !step splitOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some 4 }
+      (.ok splitRes) wNoPerm
+  assertTrue "pure maxOutput over boundary accepts outputTooLarge" <|
+    step splitOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some 4 }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure maxOutput u64Max accepts ok" <|
+    step splitOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some u64Max }
+      (.ok splitRes) wNoPerm
+  assertTrue "pure maxOutput u64Max rejects outputTooLarge" <|
+    !step splitOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some u64Max }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure maxOutput 0 accepts empty ok" <|
+    step emptyOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.ok emptyOk) wNoPerm
+  assertTrue "pure maxOutput 0 rejects empty outputTooLarge" <|
+    !step emptyOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure maxOutput 0 rejects non-empty ok" <|
+    !step okOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.ok okRes) wNoPerm
+  assertTrue "pure maxOutput 0 accepts non-empty outputTooLarge" <|
+    step okOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure outputTooLarge permits externalStep fs change" <|
+    step okOracle wNoPerm emNoPerm { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) envRecreated.1
+  assertTrue "pure outputTooLarge rejects parent env change" <|
+    !step okOracle wA emA { program := b "/bin/swap", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wBadEnv
+  assertTrue "pure pre-validation rejects outputTooLarge" <|
+    !step alwaysTooLargeOracle wNoPerm emNoPerm { program := b "relative", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure pre-exec missing rejects outputTooLarge" <|
+    !step alwaysTooLargeOracle wNoPerm emNoPerm { program := b "/bin/missing", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure pre-exec missing rejects mutated world with cap" <|
+    !step rejectOracle wNoPerm emNoPerm { program := b "/bin/missing", maxOutputBytes := some 0 }
+      (.error .notFound) envRecreated.1
+  assertTrue "pure pre-exec noexec rejects outputTooLarge" <|
+    !step alwaysTooLargeOracle wNoPerm emNoPerm { program := b "/bin/noexec", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wNoPerm
+  assertTrue "pure probeOracle flood_out accepts outputTooLarge with cap" <|
+    step pOracle wFake emFake { program := b "/bin/p", args := #[b "flood_out"], maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wFake
+  assertTrue "pure probeOracle flood_out rejects outputTooLarge when none" <|
+    !step pOracle wFake emFake { program := b "/bin/p", args := #[b "flood_out"], maxOutputBytes := none }
+      (.error .outputTooLarge) wFake
+  assertTrue "pure probeOracle flood_out rejects ok" <|
+    !step pOracle wFake emFake { program := b "/bin/p", args := #[b "flood_out"], maxOutputBytes := some 10 }
+      (.ok emptyOk) wFake
+  for (lbl, args) in #[
+    ("flood_out wrong arity", #[b "flood_out", b "x"]),
+    ("touch_dual wrong arity", #[b "touch_dual", b "/tmp/d/new", b "1"]),
+    ("touch_dual bad count", #[b "touch_dual", b "/tmp/d/new", b "abc", b "1"]),
+    ("touch_dual u64 overflow", #[b "touch_dual", b "/tmp/d/new", b "18446744073709551616", b "0"])
+  ] do
+    assertTrue s!"pure probeOracle {lbl} accepts exit 2" <|
+      step pOracle wFake emFake { program := b "/bin/p", args, maxOutputBytes := some 0 }
+        (.ok exitTwo) wFake
+  let tdPureSpec : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "touch_dual", b "/tmp/d/new", b "3", b "4"]
+    maxOutputBytes := some 6
+  }
+  assertTrue "pure probeOracle touch_dual accepts empty file on outputTooLarge" <|
+    step pOracle wFake emFake tdPureSpec (.error .outputTooLarge) envTouchOk.1
+  assertTrue "pure probeOracle touch_dual rejects stale world on outputTooLarge" <|
+    !step pOracle wFake emFake tdPureSpec (.error .outputTooLarge) wFake
+  assertTrue "pure probeOracle touch_dual rejects non-empty file on outputTooLarge" <|
+    !step pOracle wFake emFake tdPureSpec (.error .outputTooLarge) envTouchNonEmpty.1
+  assertTrue "pure probeOracle touch_dual rejects outputTooLarge within cap" <|
+    !step pOracle wFake emFake { tdPureSpec with maxOutputBytes := some 7 }
+      (.error .outputTooLarge) envTouchOk.1
+
 private def packSizes (tag : String) (chunkSz overhead rem : Nat) : IO (Array Nat) := do
   let step := chunkSz + overhead
   assertTrue s!"{tag}: rem >= overhead" (rem >= overhead)
@@ -1068,6 +1215,125 @@ private def packSizes (tag : String) (chunkSz overhead rem : Nat) : IO (Array Na
 private def mkPackedEnv (sizes : Array Nat) : Array (ByteArray × ByteArray) × Array EnvEntry :=
   let pairs := #[(b "EMPTY", b "")] ++ sizes.map fun n => (b "B", repByte 0x62 n)
   (pairs, pairs.map fun (k, v) => ⟨k, v⟩)
+
+private def checkDirectedMaxOutput (probe : ByteArray) (oracle : ChildOracle)
+    (tmpDir noExecFile pat arg4m : ByteArray) (env0 : Env) : IO Env := do
+  let mut env := env0
+  let expectTooLarge (tag : String) (sp : RunSpec) : IO Unit := do
+    let out ← run sp
+    assertTrue s!"{tag} outputTooLarge" (out matches .error .outputTooLarge)
+    expectStep tag oracle env sp out
+
+  let expectOkStep (tag : String) (sp : RunSpec) : IO Unit := do
+    let out ← run sp
+    assertTrue s!"{tag} ok" (out matches .ok _)
+    expectStep tag oracle env sp out
+
+  let mkDualCap (no ne : Nat) (cap : UInt64) : RunSpec := {
+    program := probe
+    args := #[b "dual", b (toString no), b (toString ne)]
+    maxOutputBytes := some cap
+  }
+  expectOkStep "cap 0 dual 0+0" (mkDualCap 0 0 0)
+  expectTooLarge "cap 0 dual 1+0" (mkDualCap 1 0 0)
+  expectTooLarge "cap 0 dual 0+1" (mkDualCap 0 1 0)
+  for (no, ne, ok) in #[
+    (60, 40, true), (60, 41, false), (41, 60, false),
+    (100, 0, true), (0, 100, true), (101, 0, false), (0, 101, false)
+  ] do
+    let sp := mkDualCap no ne 100
+    if ok then expectOkStep s!"cap 100 dual {no}+{ne}" sp
+    else expectTooLarge s!"cap 100 dual {no}+{ne}" sp
+  expectOkStep "cap 65536 dual 32768+32768" (mkDualCap 32768 32768 65536)
+  expectTooLarge "cap 65536 dual 32768+32769" (mkDualCap 32768 32769 65536)
+  expectOkStep "cap u64Max dual 100+100" (mkDualCap 100 100 u64Max)
+
+  let preExecCases : Array (String × RunSpec × ProcessError) := #[
+    ("cap 0 notFound", { program := joinPath tmpDir (b "missing"), maxOutputBytes := some 0 }, .notFound),
+    ("cap 0 noexec", { program := noExecFile, maxOutputBytes := some 0 }, .permissionDenied),
+    ("cap 0 invalid path", { program := b "relative", maxOutputBytes := some 0 }, .invalidInput),
+    ("cap 0 e2big", { program := probe, args := #[b "echo", arg4m], maxOutputBytes := some 0 }, .invalidInput)
+  ]
+  for (lbl, sp, want) in preExecCases do
+    let out ← run sp
+    assertTrue s!"{lbl} exact err" (match out with | .error e => e == want | .ok _ => false)
+    expectStep lbl rejectOracle env sp out
+
+  let sigBlkBefore ← readThreadSigBlk
+  let echoCapSpec : RunSpec := {
+    program := probe
+    args := #[b "echo"]
+    stdin := repPat pat 262144
+    maxOutputBytes := some 16
+  }
+  expectTooLarge "cap 16 echo 256KiB stdin" echoCapSpec
+  let sigBlkAfter ← readThreadSigBlk
+  assertTrue "cap 16 echo preserves thread SigBlk" (sigBlkAfter == sigBlkBefore)
+
+  for cap in #[0, 4096, 100000] do
+    expectTooLarge s!"cap {cap} flood_out" {
+      program := probe
+      args := #[b "flood_out"]
+      maxOutputBytes := some cap.toUInt64
+    }
+  let floodExtraSpec : RunSpec := {
+    program := probe
+    args := #[b "flood_out", b "extra"]
+    maxOutputBytes := some 0
+  }
+  expectOkStep "flood_out wrong arity" floodExtraSpec
+
+  let tdBadFile := joinPath tmpDir (b "touch_dual_bad")
+  for (lbl, outS, errS) in #[
+    ("non-numeric", b "abc", b "1"),
+    ("u64 overflow", b "18446744073709551616", b "0")
+  ] do
+    let sp : RunSpec := {
+      program := probe
+      args := #[b "touch_dual", tdBadFile, outS, errS]
+      maxOutputBytes := some 0
+    }
+    let out ← run sp
+    assertTrue s!"touch_dual bad count {lbl} exit 2"
+      (match out with | .ok r => r == exitTwo | .error _ => false)
+    expectStep s!"touch_dual bad count {lbl}" oracle env sp out
+    assertTrue s!"touch_dual bad count {lbl} no file created"
+      ((← LeanSwe.Io.Fs.lstat tdBadFile) matches .error .notFound)
+
+  let tdFile := joinPath tmpDir (b "touch_dual_out")
+  let tdAbs ← requireCanonical "tdFile" tdFile
+  let tdOverSpec : RunSpec := {
+    program := probe
+    args := #[b "touch_dual", tdFile, b "60", b "41"]
+    maxOutputBytes := some 100
+  }
+  let tdOverOut ← run tdOverSpec
+  assertTrue "touch_dual over cap outputTooLarge" (tdOverOut matches .error .outputTooLarge)
+  let (tdmd, tduid, tdgid) ← requireLstatMeta "touch_dual over" tdFile
+  assertTrue "lstat touch_dual over empty regular"
+    ((← fsOk "lstat touch_dual over" (LeanSwe.Io.Fs.lstat tdFile)) == .file 0 tdmd)
+  let envTdOver := setNode env tdAbs (.file ByteArray.empty tdmd) (tduid, tdgid)
+  checkValid "touch_dual over" envTdOver
+  expectStep "touch_dual over accepts mutated world" oracle env tdOverSpec tdOverOut envTdOver.1
+  assertTrue "touch_dual over rejects stale world"
+    (!step oracle env.1 env.2 tdOverSpec tdOverOut env.1)
+  env ← trackUnlink "unlink touch_dual over" envTdOver tdFile
+
+  let tdOkSpec : RunSpec := {
+    program := probe
+    args := #[b "touch_dual", tdFile, b "30", b "20"]
+    maxOutputBytes := some 50
+  }
+  let tdOkOut ← run tdOkSpec
+  assertTrue "touch_dual exact cap ok" (tdOkOut matches .ok _)
+  let (tdmd2, tduid2, tdgid2) ← requireLstatMeta "touch_dual ok" tdFile
+  assertTrue "lstat touch_dual ok empty regular"
+    ((← fsOk "lstat touch_dual ok" (LeanSwe.Io.Fs.lstat tdFile)) == .file 0 tdmd2)
+  let envTdOk := setNode env tdAbs (.file ByteArray.empty tdmd2) (tduid2, tdgid2)
+  checkValid "touch_dual ok" envTdOk
+  expectStep "touch_dual exact cap" oracle env tdOkSpec tdOkOut envTdOk.1
+  env ← trackUnlink "unlink touch_dual ok" envTdOk tdFile
+  pure env
 
 private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle : ChildOracle)
     (tmpDir noPermDir parentCwd : ByteArray) (env0 : Env) (dacMatch : Bool) :
@@ -1540,6 +1806,7 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
   assertTrue "touch rejects FsState.empty"
     (!step oracle env.1 env.2 touchSpec touchOut { env.1 with fs := FsState.empty })
   env ← trackUnlink "unlink touched" envTouched touchFile
+  env ← checkDirectedMaxOutput probe oracle tmpDir noExecFile pat arg4m env
   let fx : RandFixtures := {
     tmpDir
     subDir
@@ -1615,6 +1882,46 @@ private def genRandInvalid (probe : ByteArray) : Gen RunSpec := do
       | _ => (b "A", b "x" |>.push 0)
     pure { program := probe, args := #[b "env"], env := some #[pair] }
 
+private def genMaxOutput (rng : Rng) (boundary? : Option Nat) : Option UInt64 × Rng :=
+  let toCap (n : Nat) : UInt64 := if n < UInt64.size then n.toUInt64 else u64Max
+  let (tag, rng) := rng.nextNat 8
+  match tag with
+  | 0 => (none, rng)
+  | 1 => (none, rng)
+  | 2 => (some 0, rng)
+  | 3 =>
+    match boundary? with
+    | some n => (some (toCap n), rng)
+    | none => (none, rng)
+  | 4 =>
+    match boundary? with
+    | some n => (some (toCap (n - 1)), rng)
+    | none =>
+      let (c, r') := rng.nextRange 1 128
+      (some c.toUInt64, r')
+  | 5 =>
+    match boundary? with
+    | some n => (some (toCap (n + 1)), rng)
+    | none =>
+      let (c, r') := rng.nextRange 128 16384
+      (some c.toUInt64, r')
+  | 6 =>
+    let (small, r1) := rng.nextBool
+    let (c, r2) := if small then r1.nextRange 1 256 else r1.nextRange 257 16384
+    (some c.toUInt64, r2)
+  | _ => (some u64Max, rng)
+
+private def resolvedCwdLen? (env : Env) (cwdOpt : Option ByteArray) : Option Nat :=
+  match cwdOpt with
+  | none => env.1.procs.selfProc?.map fun p => (Fs.Model.renderAbsPath p.cwd).size
+  | some raw =>
+    match Fs.Model.parseCanonical? raw with
+    | none => none
+    | some p =>
+      match Fs.Model.resolvePath env.1 env.2.fs p .followFinal with
+      | .found target _ _ _ => some (Fs.Model.renderAbsPath target).size
+      | _ => none
+
 private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : ChildOracle)
     (fx : RandFixtures) (dacMatch tmpCwdValid : Bool) (env : Env) : IO Rng := do
   let (kind, rng) := rng.nextNat 10
@@ -1622,13 +1929,19 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
   | 0 =>
     let (n, rng) := rng.nextRange 0 8192
     let (data, rng) := rng.nextBytes n
-    let sp : RunSpec := { program := probe, args := #[b "echo"], stdin := data }
+    let (maxOutputBytes, rng) := genMaxOutput rng (some data.size)
+    let sp : RunSpec := { program := probe, args := #[b "echo"], stdin := data, maxOutputBytes }
     expectStep s!"rand[{idx}] echo" oracle env sp (← run sp)
     pure rng
   | 1 =>
     let (no, rng) := rng.nextRange 0 8192
     let (ne, rng) := rng.nextRange 0 8192
-    let sp : RunSpec := { program := probe, args := #[b "dual", b (toString no), b (toString ne)] }
+    let (maxOutputBytes, rng) := genMaxOutput rng (some (no + ne))
+    let sp : RunSpec := {
+      program := probe
+      args := #[b "dual", b (toString no), b (toString ne)]
+      maxOutputBytes
+    }
     expectStep s!"rand[{idx}] dual" oracle env sp (← run sp)
     pure rng
   | 2 =>
@@ -1638,7 +1951,11 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
       else
         let (ps, r') := genEnvPairs.run rng
         (some ps, r')
-    let sp : RunSpec := { program := probe, args := #[b "env"], env := envOpt }
+    let envLen? := match envOpt with
+      | some ps => some (renderEnvEntries (ps.map fun (k, v) => ⟨k, v⟩)).size
+      | none => env.1.procs.selfProc?.map fun p => (renderEnvEntries p.env).size
+    let (maxOutputBytes, rng) := genMaxOutput rng envLen?
+    let sp : RunSpec := { program := probe, args := #[b "env"], env := envOpt, maxOutputBytes }
     expectStep s!"rand[{idx}] env" oracle env sp (← run sp)
     pure rng
   | 3 =>
@@ -1646,7 +1963,8 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
       #[none, some fx.tmpDir, some fx.subDir, some (b "/"), some fx.symDirSlash]
     let cwdChoices := if tmpCwdValid then baseCwds.push (some (b "/tmp")) else baseCwds
     let (cwdOpt, rng) := rng.choose cwdChoices none
-    let sp : RunSpec := { program := probe, args := #[b "pwd"], cwd := cwdOpt }
+    let (maxOutputBytes, rng) := genMaxOutput rng (resolvedCwdLen? env cwdOpt)
+    let sp : RunSpec := { program := probe, args := #[b "pwd"], cwd := cwdOpt, maxOutputBytes }
     expectStep s!"rand[{idx}] pwd" oracle env sp (← run sp)
     pure rng
   | 4 =>
@@ -1660,22 +1978,27 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
         arr := arr.push a
         cur := r2
       return (arr, cur))
-    let sp : RunSpec := { program := probe, args := #[b "args"] ++ xs }
+    let (maxOutputBytes, rng) := genMaxOutput rng (some (renderNullArgs xs).size)
+    let sp : RunSpec := { program := probe, args := #[b "args"] ++ xs, maxOutputBytes }
     expectStep s!"rand[{idx}] args" oracle env sp (← run sp)
     pure rng
   | 5 =>
     let (code, rng) := rng.nextNat 256
-    let sp : RunSpec := { program := probe, args := #[b "exit", b (toString code)] }
+    let (maxOutputBytes, rng) := genMaxOutput rng (some 0)
+    let sp : RunSpec := { program := probe, args := #[b "exit", b (toString code)], maxOutputBytes }
     expectStep s!"rand[{idx}] exit" oracle env sp (← run sp)
     pure rng
   | 6 =>
     let (isTerm, rng) := rng.nextBool
     let sig : Nat := if isTerm then 15 else 10
-    let sp : RunSpec := { program := probe, args := #[b "sig", b (toString sig)] }
+    let (maxOutputBytes, rng) := genMaxOutput rng (some 0)
+    let sp : RunSpec := { program := probe, args := #[b "sig", b (toString sig)], maxOutputBytes }
     expectStep s!"rand[{idx}] sig" oracle env sp (← run sp)
     pure rng
   | 7 =>
-    let (sp, rng) := (genRandInvalid probe).run rng
+    let (sp0, rng) := (genRandInvalid probe).run rng
+    let (maxOutputBytes, rng) := genMaxOutput rng none
+    let sp := { sp0 with maxOutputBytes }
     expectStep s!"rand[{idx}] invalid" rejectOracle env sp (← run sp)
     pure rng
   | _ =>
@@ -1726,7 +2049,9 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
       else baseProgPool
     let ((cwdOpt, cwdValid), rng) := rng.choose cwdPool (none, true)
     let ((prog, progOk), rng) := rng.choose progPool (probe, true)
-    let sp : RunSpec := { program := prog, args := #[b "pwd"], cwd := cwdOpt }
+    let bnd? := if cwdValid && progOk then resolvedCwdLen? env cwdOpt else none
+    let (maxOutputBytes, rng) := genMaxOutput rng bnd?
+    let sp : RunSpec := { program := prog, args := #[b "pwd"], cwd := cwdOpt, maxOutputBytes }
     let stepOracle := if cwdValid && progOk then oracle else rejectOracle
     expectStep s!"rand[{idx}] preexec" stepOracle env sp (← run sp)
     pure rng
@@ -1994,8 +2319,10 @@ private def runProcess (seed : UInt64) (steps : Nat) : IO Unit := do
       for idx in [:spawnSteps] do
         rng ← runRandomStep idx rng probe oracle fx dacMatch tmpCwdValid env
       for idx in [:steps] do
-        let (sp, r') := (genRandInvalid probe).run rng
-        rng := r'
+        let (sp0, r1) := (genRandInvalid probe).run rng
+        let (maxOutputBytes, r2) := genMaxOutput r1 none
+        rng := r2
+        let sp := { sp0 with maxOutputBytes }
         expectStep s!"rand_inv[{idx}]" rejectOracle env sp (← run sp)
     assertTrue s!"sigalrm fired (hits={hits})" (hits > 0)
   finally
