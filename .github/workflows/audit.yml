@@ -119,6 +119,76 @@ jobs:
       - name: Run audit scripts
         run: bash scripts/run_all.sh
 
+      - name: Enable unprivileged user namespaces
+        run: |
+          set -euo pipefail
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [ -f /proc/sys/kernel/unprivileged_userns_clone ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+          if ! command -v newuidmap >/dev/null || ! command -v newgidmap >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends uidmap
+          fi
+          probe_ns() {
+            unshare -rm --map-users=auto --map-groups=auto -- python3 - <<'PY'
+          import sys
+          def covers(path, max_id):
+              ranges = []
+              with open(path, encoding="ascii") as f:
+                  for line in f:
+                      toks = line.split()
+                      if not toks:
+                          continue
+                      if len(toks) != 3:
+                          return False
+                      lo, _, ln = (int(t, 10) for t in toks)
+                      ranges.append((lo, ln))
+              return all(any(lo <= i < lo + ln for lo, ln in ranges) for i in range(max_id + 1))
+          sys.exit(0 if covers("/proc/self/uid_map", 2) and covers("/proc/self/gid_map", 3) else 1)
+          PY
+          }
+          if ! probe_ns >/dev/null 2>&1; then
+            user="$(id -un)"
+            uid="$(id -u)"
+            gid="$(id -g)"
+            sudo python3 - "$user" "$uid" "$gid" <<'PY'
+          import os, sys, tempfile
+
+          user, uid, gid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          if not user or any(c in user for c in ":\r\n\0"):
+              raise SystemExit(f"invalid runner username: {user!r}")
+          targets = [
+              ("/etc/subuid", 200000 if 100000 <= uid < 165536 else 100000),
+              ("/etc/subgid", 200000 if 100000 <= gid < 165536 else 100000),
+          ]
+          for path, _ in targets:
+              if os.path.isdir(path) and not os.path.islink(path):
+                  raise SystemExit(f"refusing to replace directory: {path}")
+          staged = []
+          try:
+              for path, start in targets:
+                  fd, tmp = tempfile.mkstemp(dir="/etc", prefix=os.path.basename(path) + ".")
+                  staged.append((tmp, path))
+                  with os.fdopen(fd, "wb") as f:
+                      f.write(os.fsencode(user) + f":{start}:65536\n".encode("ascii"))
+                      f.flush()
+                      os.fsync(f.fileno())
+                  os.chown(tmp, 0, 0)
+                  os.chmod(tmp, 0o644)
+              for tmp, path in staged:
+                  os.replace(tmp, path)
+          except BaseException:
+              for tmp, _ in staged:
+                  if os.path.exists(tmp):
+                      os.unlink(tmp)
+              raise
+          PY
+            probe_ns
+          fi
+
       - name: Run fuzz harness check
         run: |
           set -euo pipefail
@@ -133,7 +203,7 @@ jobs:
               raise SystemExit(f"SUITE_PARITY_MISMATCH: binary={sorted(raw)} json={expected}")
           print(f"FUZZ_SUITES_PARITY: ok count={len(raw)}")
           '
-          harness/.lake/build/bin/leanswe-fuzz --all --steps 500
+          LEANSWE_FS_REQUIRE_NS=1 harness/.lake/build/bin/leanswe-fuzz --all --steps 500
 
       - name: Save build folder cache
         if: >-
