@@ -145,12 +145,13 @@ def mayBeTooBig (em : ExecMeta) (spec : RunSpec) (effEnv : Array EnvEntry) : Boo
     let n := e.key.size + e.value.size + 2
     (max m n, s + n)
   let count := 1 + spec.args.size + effEnv.size
-  let strBytes := progNul + argBytes + envBytes + spec.program.size + 32
+  let stackBytes := progNul + argBytes + envBytes + 4128 + 64
   let (argLimit, stackOk) : Nat × Bool := match em.rlimStack with
     | none => (6291456, true)
     | some r =>
-      (max (min (r / 4) 6291456) 131072, strBytes + 8 <= max em.pageSize (r - r % em.pageSize))
-  maxStr > 32 * em.pageSize || strBytes + count * 8 > argLimit || !stackOk
+      (max (min (r / 4) 6291456) 131072,
+       stackBytes <= max em.pageSize (r - r % em.pageSize))
+  maxStr > 32 * em.pageSize || stackBytes + count * 8 + em.pageSize > argLimit || !stackOk
 
 def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
     (out : Except ProcessError RunResult) (w' : World) : Bool :=

@@ -81,6 +81,23 @@ target «leanswe-process-probe» pkg : System.FilePath := do
       args := flags ++ #["-o", binFile.toString, srcFile.toString]
     }
 
+target rlimit.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "rlimit.o"
+  let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Process" / "rlimit.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
+  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
+
+@[default_target]
+extern_lib libleanswe_process_rlimit pkg := do
+  let oJob ← rlimit.o.fetch
+  let name := nameToStaticLib "leanswe_process_rlimit"
+  buildStaticLib (pkg.staticLibDir / name) #[oJob]
+
+@[default_target]
+lean_exe «leanswe-process-rlimit» where
+  root := `Fuzz.Process.RlimitProbe
+
 target stdio_fuzz.o pkg : System.FilePath := do
   let oFile := pkg.buildDir / "c" / "stdio_fuzz.o"
   let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Stdio" / "stdio_fuzz.c"
@@ -101,4 +118,4 @@ lean_exe «leanswe-stdio-probe» where
 @[default_target]
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
-  needs := #[«leanswe-envvars-probe», «leanswe-process-probe», «leanswe-stdio-probe», «leanswe-fs-probe»]
+  needs := #[«leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-stdio-probe», «leanswe-fs-probe»]
