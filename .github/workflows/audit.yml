@@ -132,61 +132,42 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends uidmap
           fi
-          probe_ns() {
-            unshare -rm --map-users=auto --map-groups=auto -- python3 - <<'PY'
-          import sys
-          def covers(path, max_id):
-              ranges = []
-              with open(path, encoding="ascii") as f:
-                  for line in f:
-                      toks = line.split()
-                      if not toks:
-                          continue
-                      if len(toks) != 3:
-                          return False
-                      lo, _, ln = (int(t, 10) for t in toks)
-                      ranges.append((lo, ln))
-              return all(any(lo <= i < lo + ln for lo, ln in ranges) for i in range(max_id + 1))
-          sys.exit(0 if covers("/proc/self/uid_map", 2) and covers("/proc/self/gid_map", 3) else 1)
-          PY
-          }
-          if ! probe_ns >/dev/null 2>&1; then
-            user="$(id -un)"
-            uid="$(id -u)"
-            gid="$(id -g)"
-            sudo python3 - "$user" "$uid" "$gid" <<'PY'
-          import os, sys, tempfile
+          if ! err="$(LC_ALL=C LANGUAGE= unshare -rm --map-users=auto --map-groups=auto -- true 2>&1)"; then
+            printf '%s\n' "$err" >&2
+            case "$err" in
+              *"/etc/subuid"*|*"/etc/subgid"*|*"newuidmap: "*" not allowed"*|*"newgidmap: "*" not allowed"*|*"subuid overflow"*|*"subgid overflow"*|*"failed to parse subid map"*)
+                user="$(id -un)"
+                uid="$(id -u)"
+                gid="$(id -g)"
+                sudo python3 - "$user" "$uid" "$gid" <<'PY'
+          import os, sys
 
           user, uid, gid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-          if not user or any(c in user for c in ":\r\n\0"):
+          if not user or user[0] in "+-" or any(c in user for c in ":\r\n"):
               raise SystemExit(f"invalid runner username: {user!r}")
-          targets = [
-              ("/etc/subuid", 200000 if 100000 <= uid < 165536 else 100000),
-              ("/etc/subgid", 200000 if 100000 <= gid < 165536 else 100000),
-          ]
-          for path, _ in targets:
-              if os.path.isdir(path) and not os.path.islink(path):
-                  raise SystemExit(f"refusing to replace directory: {path}")
-          staged = []
-          try:
-              for path, start in targets:
-                  fd, tmp = tempfile.mkstemp(dir="/etc", prefix=os.path.basename(path) + ".")
-                  staged.append((tmp, path))
-                  with os.fdopen(fd, "wb") as f:
-                      f.write(os.fsencode(user) + f":{start}:65536\n".encode("ascii"))
-                      f.flush()
-                      os.fsync(f.fileno())
-                  os.chown(tmp, 0, 0)
-                  os.chmod(tmp, 0o644)
-              for tmp, path in staged:
-                  os.replace(tmp, path)
-          except BaseException:
-              for tmp, _ in staged:
-                  if os.path.exists(tmp):
-                      os.unlink(tmp)
-              raise
+          user_b = os.fsencode(user)
+          for path, self_id in (("/etc/subuid", uid), ("/etc/subgid", gid)):
+              start = 200000 if 100000 <= self_id < 165536 else 100000
+              try:
+                  with open(path, "rb") as f:
+                      data = f.read()
+              except FileNotFoundError:
+                  data = b""
+              lines = data.split(b"\n")
+              if lines and lines[-1] == b"":
+                  lines.pop()
+              kept = [ln for ln in lines if b":" not in ln or ln.split(b":", 1)[0] != user_b]
+              entry = user_b + f":{start}:65536".encode("ascii")
+              with open(path, "wb") as f:
+                  f.write(b"\n".join([entry] + kept) + b"\n")
+              os.chmod(path, 0o644)
           PY
-            probe_ns
+                LC_ALL=C LANGUAGE= unshare -rm --map-users=auto --map-groups=auto -- true
+                ;;
+              *)
+                exit 1
+                ;;
+            esac
           fi
 
       - name: Run fuzz harness check
