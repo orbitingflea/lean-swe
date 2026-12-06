@@ -176,6 +176,14 @@ private def trackChmod (tag : String) (env : Env) (path : ByteArray) (mode : UIn
   checkValid tag env'
   pure env'
 
+private def trackUnlink (tag : String) (env : Env) (path : ByteArray) : IO Env := do
+  let some (w', fsMeta') := Fs.Model.step env.1 env.2.fs (.unlink path) .unit
+    | throw (IO.userError s!"trackUnlink model mismatch ({tag})")
+  fsOk tag <| LeanSwe.Io.Fs.unlink path
+  let env' : Env := (w', { env.2 with fs := fsMeta' })
+  checkValid tag env'
+  pure env'
+
 private def renderEnvEntries (es : Array EnvEntry) : ByteArray :=
   es.foldl (init := ByteArray.empty) fun acc e =>
     (acc ++ e.key).push 0x3d ++ e.value |>.push 0
@@ -330,11 +338,150 @@ private def expectStep (tag : String) (oracle : ChildOracle) (env : Env) (spec :
 private def rejectOracle : ChildOracle :=
   fun _ => .exec fun _ _ => false
 
-private def errOracle (allowed : List ProcessError) : ChildOracle :=
-  fun _ => .loadErr allowed
+private def emptyOk : RunResult :=
+  { status := .exited 0, stdout := ByteArray.empty, stderr := ByteArray.empty }
 
-private def okExactOracle (res : RunResult) : ChildOracle :=
-  fun _ => ExecPlan.exact res
+private def exitTwo : RunResult :=
+  { status := .exited 2, stdout := ByteArray.empty, stderr := ByteArray.empty }
+
+private def assertEmptyOk (tag : String) (out : Except ProcessError RunResult) : IO Unit := do
+  match out with
+  | .ok r =>
+    if r != emptyOk then
+      throw (IO.userError
+        s!"process fuzz unexpected result ({tag}): status={repr r.status} out={r.stdout.size} err={r.stderr.size}")
+  | .error e =>
+    throw (IO.userError s!"process fuzz unexpected error ({tag}): {repr e}")
+
+private def parseU64Bytes? (bs : ByteArray) : Option Nat := Id.run do
+  if bs.isEmpty then return none
+  let mut acc : Nat := 0
+  for i in [:bs.size] do
+    let c := bs.get! i
+    if c < 0x30 || c > 0x39 then return none
+    let d := (c - 0x30).toNat
+    if acc * 10 + d >= UInt64.size then return none
+    acc := acc * 10 + d
+  return some acc
+
+private def freshCreateTarget? (call : ExecCall) (raw : ByteArray) : Option AbsPath := do
+  let tp ← Fs.Model.parseCanonical? raw
+  let base :: revPar := tp.segments.reverse | none
+  let w : World := { fs := call.fs }
+  match Fs.Model.resolveParent w call.host.fs revPar.reverse base with
+  | .ok par parMode base' _ false =>
+    let resolved : AbsPath := ⟨par.segments ++ [base']⟩
+    if !Fs.Model.permDenied call.host.fs par parMode 3 &&
+        !Fs.Model.existsAt w call.host.fs resolved then
+      some resolved
+    else none
+  | _ => none
+
+private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
+  if call.programData != probeBytes then
+    .loadErr [.notExecutable]
+  else if call.args.isEmpty then
+    ExecPlan.exact exitTwo
+  else
+    let cmd := call.args[0]!
+    if cmd == b "echo" then
+      ExecPlan.exact { emptyOk with stdout := call.stdin }
+    else if cmd == b "argv0" then
+      ExecPlan.exact { emptyOk with stdout := call.argv0 }
+    else if cmd == b "args" then
+      ExecPlan.exact { emptyOk with stdout := renderNullArgs (call.args.extract 1 call.args.size) }
+    else if cmd == b "pwd" then
+      let rendered := Fs.Model.renderAbsPath call.childCwd
+      if (call.host.fs.cwd matches .alive) && rendered.size < 4096 then
+        ExecPlan.exact { emptyOk with stdout := rendered }
+      else
+        .exec fun _ _ => false
+    else if cmd == b "env" then
+      ExecPlan.exact { emptyOk with stdout := renderEnvEntries call.env }
+    else if cmd == b "dual" then
+      if call.args.size == 3 then
+        match parseU64Bytes? call.args[1]!, parseU64Bytes? call.args[2]! with
+        | some no, some ne =>
+          if no < USize.size && ne < USize.size then
+            .exec fun r _ =>
+              r.status == .exited 0 &&
+                checkDualPattern r.stdout no 0 &&
+                checkDualPattern r.stderr ne 127
+          else
+            ExecPlan.exact exitTwo
+        | _, _ => ExecPlan.exact exitTwo
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "exit" then
+      if call.args.size == 2 then
+        match parseU64Bytes? call.args[1]! with
+        | some c =>
+          if c <= 255 then ExecPlan.exact { emptyOk with status := .exited c.toUInt8 }
+          else ExecPlan.exact exitTwo
+        | none => ExecPlan.exact exitTwo
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "sig" then
+      if call.args.size == 2 then
+        match parseU64Bytes? call.args[1]! with
+        | some s =>
+          if s == 0 || s > 64 then ExecPlan.exact exitTwo
+          else if s == 10 || s == 15 then
+            ExecPlan.exact { emptyOk with status := .signaled s.toUInt32 }
+          else
+            .exec fun _ _ => false
+        | none => ExecPlan.exact exitTwo
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "close_stdin_sleep" then
+      if call.args.size == 2 && (parseU64Bytes? call.args[1]!).isSome then
+        ExecPlan.exact emptyOk
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "close_out_read_stdin" then
+      if call.args.size == 2 then
+        match freshCreateTarget? call call.args[1]! with
+        | some sp =>
+          .exec fun r w' =>
+            r == emptyOk && match w'.fs.nodes.get? sp with
+              | some (.file d _) => d == call.stdin
+              | _ => false
+        | none => .exec fun _ _ => false
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "flood_while_stdin" then
+      .exec fun r _ =>
+        r.status == .exited 0 &&
+          r.stderr == b (toString call.stdin.size) &&
+          allByte r.stdout 0x46
+    else if cmd == b "touch" then
+      if call.args.size == 2 then
+        match freshCreateTarget? call call.args[1]! with
+        | some tp =>
+          .exec fun r w' =>
+            r == emptyOk && match w'.fs.nodes.get? tp with
+              | some (.file d _) => d.isEmpty
+              | _ => false
+        | none => .exec fun _ _ => false
+      else
+        ExecPlan.exact exitTwo
+    else
+      ExecPlan.exact exitTwo
+
+private structure RandFixtures where
+  tmpDir : ByteArray
+  subDir : ByteArray
+  noPermDir : ByteArray
+  regFile : ByteArray
+  noExecFile : ByteArray
+  emptyExecFile : ByteArray
+  corruptElfFile : ByteArray
+  loopA : ByteArray
+  probeLink : ByteArray
+  symRegSlash : ByteArray
+  symDirSlash : ByteArray
+  symLongSeg : ByteArray
+  symMissing : ByteArray
 
 private def checkPureModel : IO Unit := do
   let dPath : AbsPath := ⟨[b "tmp", b "d"]⟩
@@ -369,6 +516,7 @@ private def checkPureModel : IO Unit := do
     ({ emNoPerm with pageSize := 65536 }).isValid wNoPerm
 
   let okRes : RunResult := { status := .exited 0, stdout := b "ok", stderr := ByteArray.empty }
+  let okOracle : ChildOracle := fun _ => ExecPlan.exact okRes
   let cwdOracle : ChildOracle := fun call =>
     if call.childCwd == dPath && call.host.fs.cwd == .alive then ExecPlan.exact okRes
     else .loadErr [.invalidInput]
@@ -414,14 +562,14 @@ private def checkPureModel : IO Unit := do
     step rejectOracle wNoPerm emNoPerm { program := b "/bin/noexec" }
       (.error .permissionDenied) wNoPerm
   assertTrue "pure exec 0644 unpriv rejects ok" <|
-    !step (okExactOracle okRes) wNoPerm emNoPerm { program := b "/bin/noexec" } (.ok okRes) wNoPerm
+    !step okOracle wNoPerm emNoPerm { program := b "/bin/noexec" } (.ok okRes) wNoPerm
   assertTrue "pure exec 0644 root denied" <|
     step rejectOracle wNoPerm emRoot { program := b "/bin/noexec" }
       (.error .permissionDenied) wNoPerm
   assertTrue "pure exec 0644 root rejects ok" <|
-    !step (okExactOracle okRes) wNoPerm emRoot { program := b "/bin/noexec" } (.ok okRes) wNoPerm
+    !step okOracle wNoPerm emRoot { program := b "/bin/noexec" } (.ok okRes) wNoPerm
   assertTrue "pure exec 0100 root ok" <|
-    step (okExactOracle okRes) wNoPerm emRoot { program := b "/bin/ownerx" } (.ok okRes) wNoPerm
+    step okOracle wNoPerm emRoot { program := b "/bin/ownerx" } (.ok okRes) wNoPerm
   assertTrue "pure exec 0100 non-owner denied" <|
     step rejectOracle wNoPerm emNoPerm { program := b "/bin/ownerx" }
       (.error .permissionDenied) wNoPerm
@@ -496,13 +644,13 @@ private def checkPureModel : IO Unit := do
     step rejectOracle wProt emProt { program := b "/tmp/sticky/lp" }
       (.error .permissionDenied) wProt
   assertTrue "pure trailing protected symlink rejects ok" <|
-    !step (okExactOracle okRes) wProt emProt { program := b "/tmp/sticky/lp" } (.ok okRes) wProt
+    !step okOracle wProt emProt { program := b "/tmp/sticky/lp" } (.ok okRes) wProt
   assertTrue "pure trailing symlink ok when unprotected" <|
-    step (okExactOracle okRes) wProt emNoProt { program := b "/tmp/sticky/lp" } (.ok okRes) wProt
+    step okOracle wProt emNoProt { program := b "/tmp/sticky/lp" } (.ok okRes) wProt
   assertTrue "pure non-trailing protected symlink allows ok" <|
-    step (okExactOracle okRes) wProt emProt { program := b "/tmp/sticky/lb/p" } (.ok okRes) wProt
+    step okOracle wProt emProt { program := b "/tmp/sticky/lb/p" } (.ok okRes) wProt
   assertTrue "pure non-trailing protected symlink allows denied" <|
-    step (okExactOracle okRes) wProt emProt { program := b "/tmp/sticky/lb/p" }
+    step okOracle wProt emProt { program := b "/tmp/sticky/lb/p" }
       (.error .permissionDenied) wProt
   assertTrue "pure non-trailing protected symlink + trail allows notDir" <|
     step rejectOracle wProt emProt { program := b "/tmp/sticky/ld/pslash" }
@@ -511,14 +659,14 @@ private def checkPureModel : IO Unit := do
     step rejectOracle wProt emProt { program := b "/tmp/sticky/ld/pslash" }
       (.error .permissionDenied) wProt
   assertTrue "pure non-trailing protected symlink + trail rejects ok" <|
-    !step (okExactOracle okRes) wProt emProt { program := b "/tmp/sticky/ld/pslash" }
+    !step okOracle wProt emProt { program := b "/tmp/sticky/ld/pslash" }
       (.ok okRes) wProt
   assertTrue "pure non-trailing protected cwd allows denied on exec" <|
-    step (okExactOracle okRes) wProt emProt
+    step okOracle wProt emProt
       { program := b "/bin/p", cwd := some (b "/tmp/sticky/ld/sub") }
       (.error .permissionDenied) wProt
   assertTrue "pure non-trailing protected cwd allows ok on exec" <|
-    step (okExactOracle okRes) wProt emProt
+    step okOracle wProt emProt
       { program := b "/bin/p", cwd := some (b "/tmp/sticky/ld/sub") }
       (.ok okRes) wProt
   assertTrue "pure fifo program permissionDenied" <|
@@ -544,7 +692,7 @@ private def checkPureModel : IO Unit := do
   assertTrue "pure isTooBig 4088 ok" (!isTooBig emStack4k spec4088 #[])
   assertTrue "pure isTooBig 4089 big" (isTooBig emStack4k spec4089 #[])
   assertTrue "pure step 4088 ok" <|
-    step (okExactOracle okRes) wNoPerm emStack4k spec4088 (.ok okRes) wNoPerm
+    step okOracle wNoPerm emStack4k spec4088 (.ok okRes) wNoPerm
   assertTrue "pure step 4089 invalidInput" <|
     step rejectOracle wNoPerm emStack4k spec4089 (.error .invalidInput) wNoPerm
   assertTrue "pure isTooBig 8184 ok" (!isTooBig emStack8k spec8184 #[])
@@ -618,9 +766,9 @@ private def checkPureModel : IO Unit := do
   let wBadEnv : World := { wB with procs := ProcsState.single 0 { cwd := dirB, env := #[⟨b "A", b "2"⟩] } }
   assertTrue "pure dir swap passes externalStep" (World.externalStep wA wB)
   assertTrue "pure dir swap passes model" <|
-    step (okExactOracle okRes) wA emA { program := b "/bin/swap" } (.ok okRes) wB
+    step okOracle wA emA { program := b "/bin/swap" } (.ok okRes) wB
   assertTrue "pure env mutation rejected" <|
-    !step (okExactOracle okRes) wA emA { program := b "/bin/swap" } (.ok okRes) wBadEnv
+    !step okOracle wA emA { program := b "/bin/swap" } (.ok okRes) wBadEnv
 
   let flagPath : AbsPath := ⟨[b "tmp", b "flag"]⟩
   let fsOracle : ChildOracle := fun call =>
@@ -637,8 +785,120 @@ private def checkPureModel : IO Unit := do
   assertTrue "pure multi-step after flag rejects err" <|
     !step fsOracle wWithFlag emWithFlag { program := b "/bin/f" } (.error .notFound) wWithFlag
 
-private def checkDirected (seed : UInt64) (probe : ByteArray) (tmpDir noPermDir : ByteArray)
-    (parentCwd : ByteArray) (env0 : Env) (capEff : UInt64) : IO Env := do
+  let fakeProbe := b "FAKE_PROBE"
+  let pOracle := probeOracle fakeProbe
+  let envFake := setNode envRecreated progP (.file fakeProbe 0o755) (0, 0)
+  let (wFake, emFake) := envFake
+  checkValid "pure wFake" envFake
+
+  let emFakeDead : ExecMeta := { emFake with fs := { emFake.fs with cwd := deadCwd } }
+  checkValid "pure fake dead cwd" (wFake, emFakeDead)
+  let pwdRes : RunResult := { emptyOk with stdout := b "/tmp/d" }
+  assertTrue "pure probeOracle pwd rejects dead cwd" <|
+    !step pOracle wFake emFakeDead { program := b "/bin/p", args := #[b "pwd"], cwd := none }
+      (.ok pwdRes) wFake
+  assertTrue "pure probeOracle pwd accepts chdir to alive" <|
+    step pOracle wFake emFakeDead
+      { program := b "/bin/p", args := #[b "pwd"], cwd := some (b "/tmp/d") }
+      (.ok pwdRes) wFake
+
+  let tp : AbsPath := ⟨[b "tmp", b "d", b "new"]⟩
+  let touchNewSpec : RunSpec := { program := b "/bin/p", args := #[b "touch", b "/tmp/d/new"] }
+  let envTouchOk := setNode envFake tp (.file ByteArray.empty 0o600) (1000, 1000)
+  let envTouchDir := setNode envFake tp (.dir 0o755) (1000, 1000)
+  let envTouchSym := setNode envFake tp (.symlink (b "target")) (1000, 1000)
+  let envTouchNonEmpty := setNode envFake tp (.file (b "abc") 0o600) (1000, 1000)
+  checkValid "pure touch ok" envTouchOk
+  checkValid "pure touch dir" envTouchDir
+  checkValid "pure touch sym" envTouchSym
+  checkValid "pure touch nonempty" envTouchNonEmpty
+  assertTrue "pure probeOracle touch accepts empty file" <|
+    step pOracle wFake emFake touchNewSpec (.ok emptyOk) envTouchOk.1
+  assertTrue "pure probeOracle touch rejects dir" <|
+    !step pOracle wFake emFake touchNewSpec (.ok emptyOk) envTouchDir.1
+  assertTrue "pure probeOracle touch rejects symlink" <|
+    !step pOracle wFake emFake touchNewSpec (.ok emptyOk) envTouchSym.1
+  assertTrue "pure probeOracle touch rejects non-empty file" <|
+    !step pOracle wFake emFake touchNewSpec (.ok emptyOk) envTouchNonEmpty.1
+
+  let createCmds : Array (String × ByteArray) :=
+    #[("touch", b "touch"), ("close_out_read_stdin", b "close_out_read_stdin")]
+  let gpA : AbsPath := ⟨[b "a"]⟩
+  let gpB : AbsPath := ⟨[b "a", b "b"]⟩
+  let gpFile : AbsPath := ⟨[b "a", b "b", b "f"]⟩
+  let envGp := setNode (setNode envFake gpA (.dir 0o000) (1000, 1000)) gpB (.dir 0o755) (1000, 1000)
+  let envGpAfter := setNode envGp gpFile (.file ByteArray.empty 0o600) (1000, 1000)
+  checkValid "pure gp" envGp
+  checkValid "pure gp after" envGpAfter
+  let wProtFake : World :=
+    { wProt with fs := { wProt.fs with nodes := wProt.fs.nodes.insert progP (.file fakeProbe 0o755) } }
+  let wProtFakeAfter : World :=
+    { wProtFake with fs := { wProtFake.fs with nodes := wProtFake.fs.nodes.insert tp (.file ByteArray.empty 0o600) } }
+  let emProtAfter : ExecMeta :=
+    { emProt with fs := { emProt.fs with owners := emProt.fs.owners.insert tp (1000, 1000) } }
+  checkValid "pure prot fake" (wProtFake, emProt)
+  checkValid "pure prot fake after" (wProtFakeAfter, emProtAfter)
+  for (lbl, cmd) in createCmds do
+    let spGp : RunSpec := { program := b "/bin/p", args := #[cmd, b "/a/b/f"] }
+    assertTrue s!"pure probeOracle {lbl} rejects 0000 grandparent" <|
+      !step pOracle envGp.1 envGp.2 spGp (.ok emptyOk) envGpAfter.1
+    let spExists : RunSpec := { program := b "/bin/p", args := #[cmd, b "/tmp/d/new"] }
+    assertTrue s!"pure probeOracle {lbl} rejects existing target" <|
+      !step pOracle envTouchOk.1 envTouchOk.2 spExists (.ok emptyOk) envTouchOk.1
+    let spRel : RunSpec := { program := b "/bin/p", args := #[cmd, b "rel"] }
+    assertTrue s!"pure probeOracle {lbl} rejects relative path" <|
+      !step pOracle wFake emFake spRel (.ok emptyOk) envTouchOk.1
+    let spRoot : RunSpec := { program := b "/bin/p", args := #[cmd, b "/"] }
+    assertTrue s!"pure probeOracle {lbl} rejects root path" <|
+      !step pOracle wFake emFake spRoot (.ok emptyOk) wFake
+    let spProt : RunSpec := { program := b "/bin/p", args := #[cmd, b "/tmp/sticky/ld/new"] }
+    assertTrue s!"pure probeOracle {lbl} rejects mayProt" <|
+      !step pOracle wProtFake emProt spProt (.ok emptyOk) wProtFakeAfter
+    assertTrue s!"pure probeOracle {lbl} accepts unprotected symlink parent" <|
+      step pOracle wProtFake emNoProt spProt (.ok emptyOk) wProtFakeAfter
+
+  let sig1Spec : RunSpec := { program := b "/bin/p", args := #[b "sig", b "1"] }
+  assertTrue "pure probeOracle sig 1 rejects signaled 1" <|
+    !step pOracle wFake emFake sig1Spec (.ok (mkSig 1)) wFake
+  assertTrue "pure probeOracle sig 1 rejects exit 2" <|
+    !step pOracle wFake emFake sig1Spec (.ok exitTwo) wFake
+  for (lbl, args) in #[
+    ("sig 0", #[b "sig", b "0"]),
+    ("sig 65", #[b "sig", b "65"]),
+    ("empty args", #[]),
+    ("exit wrong arity", #[b "exit"]),
+    ("dual wrong arity", #[b "dual", b "1"]),
+    ("touch wrong arity", #[b "touch"]),
+    ("close_out wrong arity", #[b "close_out_read_stdin"]),
+    ("close_stdin wrong arity", #[b "close_stdin_sleep"]),
+    ("close_stdin u64 overflow", #[b "close_stdin_sleep", b "18446744073709551616"]),
+    ("sig wrong arity", #[b "sig"]),
+    ("unknown cmd", #[b "unknown_cmd"])
+  ] do
+    assertTrue s!"pure probeOracle {lbl} accepts exit 2" <|
+      step pOracle wFake emFake { program := b "/bin/p", args } (.ok exitTwo) wFake
+  assertTrue "pure probeOracle close_stdin u64 max accepts ok" <|
+    step pOracle wFake emFake
+      { program := b "/bin/p", args := #[b "close_stdin_sleep", b "18446744073709551615"] }
+      (.ok emptyOk) wFake
+  assertTrue "pure probeOracle exit leading zeros accepts ok" <|
+    step pOracle wFake emFake
+      { program := b "/bin/p", args := #[b "exit", b "007"] }
+      (.ok { emptyOk with status := .exited 7 }) wFake
+
+  assertTrue "pure probeOracle non-probe returns notExecutable" <|
+    step pOracle envRecreated.1 envRecreated.2 { program := b "/bin/p" }
+      (.error .notExecutable) envRecreated.1
+  assertTrue "pure probeOracle non-probe rejects ok" <|
+    !step pOracle envRecreated.1 envRecreated.2 { program := b "/bin/p" }
+      (.ok exitTwo) envRecreated.1
+  assertTrue "pure probeOracle non-probe rejects permissionDenied" <|
+    !step pOracle envRecreated.1 envRecreated.2 { program := b "/bin/p" }
+      (.error .permissionDenied) envRecreated.1
+
+private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle : ChildOracle)
+    (tmpDir noPermDir parentCwd : ByteArray) (env0 : Env) (dacMatch : Bool) :
+    IO (Env × RandFixtures) := do
   let subDir := joinPath tmpDir (b "sub")
   let regFile := joinPath tmpDir (b "reg")
   let noExecFile := joinPath tmpDir (b "noexec")
@@ -647,8 +907,14 @@ private def checkDirected (seed : UInt64) (probe : ByteArray) (tmpDir noPermDir 
   let loopA := joinPath tmpDir (b "loop_a")
   let loopB := joinPath tmpDir (b "loop_b")
   let probeLink := joinPath tmpDir (b "probe_link")
+  let symRegSlash := joinPath tmpDir (b "sym_reg_slash")
+  let symDirSlash := joinPath tmpDir (b "sym_dir_slash")
+  let symLongSeg := joinPath tmpDir (b "sym_long_seg")
+  let symMissing := joinPath tmpDir (b "sym_missing")
   let sinkFile := joinPath tmpDir (b "stdin_sink")
   let touchFile := joinPath tmpDir (b "touched")
+  let corruptElfData : ByteArray := ⟨#[0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]⟩
+  assertTrue "corrupt elf differs from probe" (corruptElfData != probeBytes)
 
   let mut env := env0
   env ← trackMkdir "mkdir sub" env subDir
@@ -659,12 +925,15 @@ private def checkDirected (seed : UInt64) (probe : ByteArray) (tmpDir noPermDir 
   env ← trackChmod "chmod noexec" env noExecFile 0o644
   env ← trackWriteFile "write empty_exec" env emptyExecFile ByteArray.empty
   env ← trackChmod "chmod empty_exec" env emptyExecFile 0o755
-  env ← trackWriteFile "write corrupt_elf" env corruptElfFile
-    ⟨#[0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]⟩
+  env ← trackWriteFile "write corrupt_elf" env corruptElfFile corruptElfData
   env ← trackChmod "chmod corrupt_elf" env corruptElfFile 0o755
   env ← trackSymlink "symlink loopA" env loopB loopA
   env ← trackSymlink "symlink loopB" env loopA loopB
   env ← trackSymlink "symlink probeLink" env probe probeLink
+  env ← trackSymlink "symlink symRegSlash" env (b "reg/") symRegSlash
+  env ← trackSymlink "symlink symDirSlash" env (b "sub/") symDirSlash
+  env ← trackSymlink "symlink symLongSeg" env (repByte 0x61 256) symLongSeg
+  env ← trackSymlink "symlink symMissing" env (b "dangling") symMissing
 
   let path4096 ← makeExactLenPath tmpDir 4096
   let path4095 ← makeExactLenPath tmpDir 4095
@@ -717,6 +986,8 @@ private def checkDirected (seed : UInt64) (probe : ByteArray) (tmpDir noPermDir 
   expectStep "notFound" rejectOracle env missProg (← run missProg)
   let dirProg : RunSpec := { program := b "/tmp" }
   expectStep "dir /tmp" rejectOracle env dirProg (← run dirProg)
+  let tmpDirProg : RunSpec := { program := tmpDir }
+  expectStep "dir tmpDir" rejectOracle env tmpDirProg (← run tmpDirProg)
   let noExecSpec : RunSpec := { program := noExecFile }
   expectStep "noexec 0644" rejectOracle env noExecSpec (← run noExecSpec)
   let notDirSpec : RunSpec := { program := joinPath regFile (b "child") }
@@ -724,9 +995,17 @@ private def checkDirected (seed : UInt64) (probe : ByteArray) (tmpDir noPermDir 
   let emptyExecSpec : RunSpec := { program := emptyExecFile }
   expectStep "empty +x" rejectOracle env emptyExecSpec (← run emptyExecSpec)
   let corruptElfSpec : RunSpec := { program := corruptElfFile }
-  expectStep "corrupt elf" (errOracle [.notExecutable]) env corruptElfSpec (← run corruptElfSpec)
+  expectStep "corrupt elf" oracle env corruptElfSpec (← run corruptElfSpec)
   let loopProgSpec : RunSpec := { program := loopA }
   expectStep "symlinkLoop prog" rejectOracle env loopProgSpec (← run loopProgSpec)
+  let symRegProg : RunSpec := { program := symRegSlash }
+  expectStep "symRegSlash prog" rejectOracle env symRegProg (← run symRegProg)
+  let symDirProg : RunSpec := { program := symDirSlash }
+  expectStep "symDirSlash prog" rejectOracle env symDirProg (← run symDirProg)
+  let symLongProg : RunSpec := { program := symLongSeg }
+  expectStep "symLongSeg prog" rejectOracle env symLongProg (← run symLongProg)
+  let symMissProg : RunSpec := { program := symMissing }
+  expectStep "symMissing prog" rejectOracle env symMissProg (← run symMissProg)
 
   let cwdMiss : RunSpec := { program := probe, args := #[b "pwd"], cwd := some (joinPath tmpDir (b "no_dir")) }
   expectStep "cwd notFound" rejectOracle env cwdMiss (← run cwdMiss)
@@ -734,49 +1013,55 @@ private def checkDirected (seed : UInt64) (probe : ByteArray) (tmpDir noPermDir 
   expectStep "cwd notDir" rejectOracle env cwdNotDir (← run cwdNotDir)
   let cwdLoop : RunSpec := { program := probe, args := #[b "pwd"], cwd := some loopA }
   expectStep "cwd symlinkLoop" rejectOracle env cwdLoop (← run cwdLoop)
-  let euid := env.2.fs.euid
-  let dacMatch := (capEff &&& 0x6) == (if euid == 0 then 0x6 else 0)
-  if dacMatch && euid != 0 then
-    let cwdDenied : RunSpec := { program := probe, args := #[b "pwd"], cwd := some noPermDir }
-    expectStep "cwd permissionDenied" rejectOracle env cwdDenied (← run cwdDenied)
+  let cwdSymReg : RunSpec := { program := probe, args := #[b "pwd"], cwd := some symRegSlash }
+  expectStep "cwd symRegSlash" rejectOracle env cwdSymReg (← run cwdSymReg)
+  let cwdSymLong : RunSpec := { program := probe, args := #[b "pwd"], cwd := some symLongSeg }
+  expectStep "cwd symLongSeg" rejectOracle env cwdSymLong (← run cwdSymLong)
+  let cwdSymMiss : RunSpec := { program := probe, args := #[b "pwd"], cwd := some symMissing }
+  expectStep "cwd symMissing" rejectOracle env cwdSymMiss (← run cwdSymMiss)
+  let chdirBeforeMiss : RunSpec := { program := loopA, cwd := some (joinPath tmpDir (b "no_dir")) }
+  let chdirBeforeMissOut ← run chdirBeforeMiss
+  assertTrue "chdir before execve missing" (chdirBeforeMissOut matches .error .notFound)
+  expectStep "chdir before execve missing" rejectOracle env chdirBeforeMiss chdirBeforeMissOut
+  let chdirBeforeNotDir : RunSpec := { program := joinPath tmpDir (b "missing"), cwd := some regFile }
+  let chdirBeforeNotDirOut ← run chdirBeforeNotDir
+  assertTrue "chdir before execve notDir" (chdirBeforeNotDirOut matches .error .notDir)
+  expectStep "chdir before execve notDir" rejectOracle env chdirBeforeNotDir chdirBeforeNotDirOut
+  if dacMatch then
+    let cwdNoPerm : RunSpec := { program := probe, args := #[b "pwd"], cwd := some noPermDir }
+    if env.2.fs.euid == 0 then
+      expectStep "cwd noperm root" oracle env cwdNoPerm (← run cwdNoPerm)
+    else
+      expectStep "cwd permissionDenied" rejectOracle env cwdNoPerm (← run cwdNoPerm)
 
   let e2bigSpec : RunSpec := { program := probe, args := #[b "echo", repByte 0x41 4194304] }
   expectStep "e2big 4MiB" rejectOracle env e2bigSpec (← run e2bigSpec)
 
+  let unknownCmdSpec : RunSpec := { program := probe, args := #[b "unknown_cmd"] }
+  expectStep "unknown command" oracle env unknownCmdSpec (← run unknownCmdSpec)
+
   let argv0Spec : RunSpec := { program := probe, args := #[b "argv0"] }
-  expectStep "argv0 direct"
-    (okExactOracle { status := .exited 0, stdout := probe, stderr := ByteArray.empty })
-    env argv0Spec (← run argv0Spec)
+  expectStep "argv0 direct" oracle env argv0Spec (← run argv0Spec)
   let argv0LinkSpec : RunSpec := { program := probeLink, args := #[b "argv0"] }
-  expectStep "argv0 symlink"
-    (okExactOracle { status := .exited 0, stdout := probeLink, stderr := ByteArray.empty })
-    env argv0LinkSpec (← run argv0LinkSpec)
+  expectStep "argv0 symlink" oracle env argv0LinkSpec (← run argv0LinkSpec)
 
   let sampleArgs : Array ByteArray := #[b "", b "hello", ⟨#[0x01, 0x7f, 0x80, 0xfe, 0xff]⟩, b ""]
   let argsSpec : RunSpec := { program := probe, args := #[b "args"] ++ sampleArgs }
-  expectStep "args empty+binary"
-    (okExactOracle { status := .exited 0, stdout := renderNullArgs sampleArgs, stderr := ByteArray.empty })
-    env argsSpec (← run argsSpec)
+  expectStep "args empty+binary" oracle env argsSpec (← run argsSpec)
 
   let pwdInhSpec : RunSpec := { program := probe, args := #[b "pwd"], cwd := none }
-  expectStep "pwd inherit"
-    (okExactOracle { status := .exited 0, stdout := parentCwd, stderr := ByteArray.empty })
-    env pwdInhSpec (← run pwdInhSpec)
+  expectStep "pwd inherit" oracle env pwdInhSpec (← run pwdInhSpec)
   let pwdSubSpec : RunSpec := { program := probe, args := #[b "pwd"], cwd := some subDir }
-  expectStep "pwd explicit sub"
-    (okExactOracle { status := .exited 0, stdout := subDir, stderr := ByteArray.empty })
-    env pwdSubSpec (← run pwdSubSpec)
+  expectStep "pwd explicit sub" oracle env pwdSubSpec (← run pwdSubSpec)
+  let pwdSymDirSpec : RunSpec := { program := probe, args := #[b "pwd"], cwd := some symDirSlash }
+  expectStep "pwd symDirSlash" oracle env pwdSymDirSpec (← run pwdSymDirSpec)
   let parentAfter ← fsOk "parent cwd unchanged" LeanSwe.Io.Fs.cwd
   assertTrue "parent cwd unchanged after sub" (parentAfter == parentCwd)
   let pwdRootSpec : RunSpec := { program := probe, args := #[b "pwd"], cwd := some (b "/") }
-  expectStep "pwd root"
-    (okExactOracle { status := .exited 0, stdout := b "/", stderr := ByteArray.empty })
-    env pwdRootSpec (← run pwdRootSpec)
+  expectStep "pwd root" oracle env pwdRootSpec (← run pwdRootSpec)
   let parentAfterRoot ← fsOk "parent cwd unchanged root" LeanSwe.Io.Fs.cwd
   assertTrue "parent cwd unchanged after root" (parentAfterRoot == parentCwd)
 
-  let envOracle : ChildOracle := fun call =>
-    ExecPlan.exact { status := .exited 0, stdout := renderEnvEntries call.env, stderr := ByteArray.empty }
   let explicitEnv : Array (ByteArray × ByteArray) := #[
     (b "EMPTY", b ""),
     (b "WITH_EQ", b "a=b=c"),
@@ -787,22 +1072,18 @@ private def checkDirected (seed : UInt64) (probe : ByteArray) (tmpDir noPermDir 
     (⟨#[0x80, 0xfe, 0x4b]⟩, ⟨#[0xff, 0x01, 0x7f]⟩)
   ]
   let envExpSpec : RunSpec := { program := probe, args := #[b "env"], env := some explicitEnv }
-  expectStep "env explicit+dup" envOracle env envExpSpec (← run envExpSpec)
+  expectStep "env explicit+dup" oracle env envExpSpec (← run envExpSpec)
   let envEmptySpec : RunSpec := { program := probe, args := #[b "env"], env := some #[] }
-  expectStep "env empty" envOracle env envEmptySpec (← run envEmptySpec)
+  expectStep "env empty" oracle env envEmptySpec (← run envEmptySpec)
   let envInhSpec : RunSpec := { program := probe, args := #[b "env"], env := none }
-  expectStep "env inherit" envOracle env envInhSpec (← run envInhSpec)
+  expectStep "env inherit" oracle env envInhSpec (← run envInhSpec)
 
   let allBytes := ByteArray.mk (Array.ofFn fun (i : Fin 256) => i.val.toUInt8)
   let binStdin := repPat allBytes 4096
   let echoEmpty : RunSpec := { program := probe, args := #[b "echo"], stdin := ByteArray.empty }
-  expectStep "echo empty"
-    (okExactOracle { status := .exited 0, stdout := ByteArray.empty, stderr := ByteArray.empty })
-    env echoEmpty (← run echoEmpty)
+  expectStep "echo empty" oracle env echoEmpty (← run echoEmpty)
   let echoBin : RunSpec := { program := probe, args := #[b "echo"], stdin := binStdin }
-  expectStep "echo binary NUL"
-    (okExactOracle { status := .exited 0, stdout := binStdin, stderr := ByteArray.empty })
-    env echoBin (← run echoBin)
+  expectStep "echo binary NUL" oracle env echoBin (← run echoBin)
 
   let (pat, _) := (Rng.seed (seed ^^^ 0x50524f43)).nextBytes 251
   let twoMiB := repPat pat 2097152
@@ -812,75 +1093,79 @@ private def checkDirected (seed : UInt64) (probe : ByteArray) (tmpDir noPermDir 
     args := #[b "close_stdin_sleep", b "10"]
     stdin := twoMiB
   }
-  expectStep "2MiB close_stdin_sleep"
-    (okExactOracle { status := .exited 0, stdout := ByteArray.empty, stderr := ByteArray.empty })
-    env earlyCloseSpec (← run earlyCloseSpec)
+  expectStep "2MiB close_stdin_sleep" oracle env earlyCloseSpec (← run earlyCloseSpec)
 
+  let sinkAbs ← requireCanonical "sinkFile" sinkFile
   let closeOutSpec : RunSpec := {
     program := probe
     args := #[b "close_out_read_stdin", sinkFile]
     stdin := twoMiB
   }
-  expectStep "2MiB close_out_read_stdin"
-    (okExactOracle { status := .exited 0, stdout := ByteArray.empty, stderr := ByteArray.empty })
-    env closeOutSpec (← run closeOutSpec)
+  let sinkOut ← run closeOutSpec
+  assertEmptyOk "2MiB close_out_read_stdin" sinkOut
   let sinkData ← fsOk "read sink" (LeanSwe.Io.Fs.readFile sinkFile)
-  assertTrue "2MiB sink exact match" (sinkData == twoMiB)
+  let (smd, suid, sgid) ← requireLstatMeta "sink" sinkFile
+  assertTrue "lstat sink regular"
+    ((← fsOk "lstat sink" (LeanSwe.Io.Fs.lstat sinkFile)) == .file sinkData.size smd)
+  let envSink := setNode env sinkAbs (.file sinkData smd) (suid, sgid)
+  checkValid "sink" envSink
+  expectStep "2MiB close_out_read_stdin" oracle env closeOutSpec sinkOut envSink.1
+  env ← trackUnlink "unlink sink" envSink sinkFile
 
   let floodSpec : RunSpec := {
     program := probe
     args := #[b "flood_while_stdin"]
     stdin := twoMiB
   }
-  let floodOracle : ChildOracle := fun _ =>
-    .exec fun r _ =>
-      r.status == .exited 0 &&
-        r.stderr == b "2097152" &&
-        allByte r.stdout 0x46
-  expectStep "2MiB flood_while_stdin" floodOracle env floodSpec (← run floodSpec)
+  expectStep "2MiB flood_while_stdin" oracle env floodSpec (← run floodSpec)
   assertTrue "flood oracle accepts empty stdout" <|
-    step floodOracle env.1 env.2 floodSpec
+    step oracle env.1 env.2 floodSpec
       (.ok { status := .exited 0, stdout := ByteArray.empty, stderr := b "2097152" }) env.1
 
   let dualSpec : RunSpec := {
     program := probe
     args := #[b "dual", b "2097152", b "2097152"]
   }
-  let dualOracle : ChildOracle := fun _ =>
-    .exec fun r _ =>
-      r.status == .exited 0 &&
-        checkDualPattern r.stdout 2097152 0 &&
-        checkDualPattern r.stderr 2097152 127
-  expectStep "dual 2MiB" dualOracle env dualSpec (← run dualSpec)
+  expectStep "dual 2MiB" oracle env dualSpec (← run dualSpec)
 
   for code in [:256] do
     let sp : RunSpec := { program := probe, args := #[b "exit", b (toString code)] }
-    expectStep s!"exit {code}"
-      (okExactOracle { status := .exited code.toUInt8, stdout := ByteArray.empty, stderr := ByteArray.empty })
-      env sp (← run sp)
+    expectStep s!"exit {code}" oracle env sp (← run sp)
 
   for sig in #[10, 15] do
     let sp : RunSpec := { program := probe, args := #[b "sig", b (toString sig)] }
-    expectStep s!"sig {sig}"
-      (okExactOracle { status := .signaled sig.toUInt32, stdout := ByteArray.empty, stderr := ByteArray.empty })
-      env sp (← run sp)
+    expectStep s!"sig {sig}" oracle env sp (← run sp)
 
   let targetAbs ← requireCanonical "touchFile" touchFile
   let touchSpec : RunSpec := { program := probe, args := #[b "touch", touchFile] }
   let touchOut ← run touchSpec
-  let _ ← fsOk "stat touched" (LeanSwe.Io.Fs.stat touchFile)
-  let wTouched : World := {
-    env.1 with fs := { env.1.fs with nodes := env.1.fs.nodes.insert targetAbs (.file ByteArray.empty 0o600) }
-  }
-  let touchOracle : ChildOracle := fun _ =>
-    .exec fun r w' =>
-      r == { status := .exited 0, stdout := ByteArray.empty, stderr := ByteArray.empty } &&
-        w'.fs.nodes.contains targetAbs
-  expectStep "touch accepts wTouched" touchOracle env touchSpec touchOut wTouched
-  assertTrue "touch rejects w0" (!step touchOracle env.1 env.2 touchSpec touchOut env.1)
+  assertEmptyOk "touch" touchOut
+  let (tmd, tuid, tgid) ← requireLstatMeta "touched" touchFile
+  assertTrue "lstat touched empty regular"
+    ((← fsOk "lstat touched" (LeanSwe.Io.Fs.lstat touchFile)) == .file 0 tmd)
+  let envTouched := setNode env targetAbs (.file ByteArray.empty tmd) (tuid, tgid)
+  checkValid "touched" envTouched
+  expectStep "touch accepts wTouched" oracle env touchSpec touchOut envTouched.1
+  assertTrue "touch rejects w0" (!step oracle env.1 env.2 touchSpec touchOut env.1)
   assertTrue "touch rejects FsState.empty"
-    (!step touchOracle env.1 env.2 touchSpec touchOut { env.1 with fs := FsState.empty })
-  pure env
+    (!step oracle env.1 env.2 touchSpec touchOut { env.1 with fs := FsState.empty })
+  env ← trackUnlink "unlink touched" envTouched touchFile
+  let fx : RandFixtures := {
+    tmpDir
+    subDir
+    noPermDir
+    regFile
+    noExecFile
+    emptyExecFile
+    corruptElfFile
+    loopA
+    probeLink
+    symRegSlash
+    symDirSlash
+    symLongSeg
+    symMissing
+  }
+  pure (env, fx)
 
 private def genNonNulBytes (len : Nat) (allowEq : Bool) : Gen ByteArray := do
   let mut out := ByteArray.emptyWithCapacity len
@@ -933,28 +1218,21 @@ private def genRandInvalid (probe : ByteArray) : Gen RunSpec := do
       | _ => (b "A", b "x" |>.push 0)
     pure { program := probe, args := #[b "env"], env := some #[pair] }
 
-private def runRandomStep (idx : Nat) (rng : Rng) (probe tmpDir subDir parentCwd : ByteArray)
-    (env : Env) : IO Rng := do
-  let (kind, rng) := rng.nextNat 8
+private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : ChildOracle)
+    (fx : RandFixtures) (dacMatch tmpCwdValid : Bool) (env : Env) : IO Rng := do
+  let (kind, rng) := rng.nextNat 10
   match kind with
   | 0 =>
     let (n, rng) := rng.nextRange 0 8192
     let (data, rng) := rng.nextBytes n
     let sp : RunSpec := { program := probe, args := #[b "echo"], stdin := data }
-    expectStep s!"rand[{idx}] echo"
-      (okExactOracle { status := .exited 0, stdout := data, stderr := ByteArray.empty })
-      env sp (← run sp)
+    expectStep s!"rand[{idx}] echo" oracle env sp (← run sp)
     pure rng
   | 1 =>
     let (no, rng) := rng.nextRange 0 8192
     let (ne, rng) := rng.nextRange 0 8192
     let sp : RunSpec := { program := probe, args := #[b "dual", b (toString no), b (toString ne)] }
-    let orc : ChildOracle := fun _ =>
-      .exec fun r _ =>
-        r.status == .exited 0 &&
-          checkDualPattern r.stdout no 0 &&
-          checkDualPattern r.stderr ne 127
-    expectStep s!"rand[{idx}] dual" orc env sp (← run sp)
+    expectStep s!"rand[{idx}] dual" oracle env sp (← run sp)
     pure rng
   | 2 =>
     let (inherit, rng) := rng.nextBool
@@ -964,21 +1242,15 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe tmpDir subDir parentCwd
         let (ps, r') := genEnvPairs.run rng
         (some ps, r')
     let sp : RunSpec := { program := probe, args := #[b "env"], env := envOpt }
-    let orc : ChildOracle := fun call =>
-      ExecPlan.exact { status := .exited 0, stdout := renderEnvEntries call.env, stderr := ByteArray.empty }
-    expectStep s!"rand[{idx}] env" orc env sp (← run sp)
+    expectStep s!"rand[{idx}] env" oracle env sp (← run sp)
     pure rng
   | 3 =>
-    let (pick, rng) := rng.nextNat 4
-    let (cwdOpt, want) := match pick with
-      | 0 => (none, parentCwd)
-      | 1 => (some tmpDir, tmpDir)
-      | 2 => (some subDir, subDir)
-      | _ => (some (b "/"), b "/")
+    let baseCwds : Array (Option ByteArray) :=
+      #[none, some fx.tmpDir, some fx.subDir, some (b "/"), some fx.symDirSlash]
+    let cwdChoices := if tmpCwdValid then baseCwds.push (some (b "/tmp")) else baseCwds
+    let (cwdOpt, rng) := rng.choose cwdChoices none
     let sp : RunSpec := { program := probe, args := #[b "pwd"], cwd := cwdOpt }
-    expectStep s!"rand[{idx}] pwd"
-      (okExactOracle { status := .exited 0, stdout := want, stderr := ByteArray.empty })
-      env sp (← run sp)
+    expectStep s!"rand[{idx}] pwd" oracle env sp (← run sp)
     pure rng
   | 4 =>
     let (ac, rng) := rng.nextRange 0 8
@@ -992,28 +1264,63 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe tmpDir subDir parentCwd
         cur := r2
       return (arr, cur))
     let sp : RunSpec := { program := probe, args := #[b "args"] ++ xs }
-    expectStep s!"rand[{idx}] args"
-      (okExactOracle { status := .exited 0, stdout := renderNullArgs xs, stderr := ByteArray.empty })
-      env sp (← run sp)
+    expectStep s!"rand[{idx}] args" oracle env sp (← run sp)
     pure rng
   | 5 =>
     let (code, rng) := rng.nextNat 256
     let sp : RunSpec := { program := probe, args := #[b "exit", b (toString code)] }
-    expectStep s!"rand[{idx}] exit"
-      (okExactOracle { status := .exited code.toUInt8, stdout := ByteArray.empty, stderr := ByteArray.empty })
-      env sp (← run sp)
+    expectStep s!"rand[{idx}] exit" oracle env sp (← run sp)
     pure rng
   | 6 =>
     let (isTerm, rng) := rng.nextBool
     let sig : Nat := if isTerm then 15 else 10
     let sp : RunSpec := { program := probe, args := #[b "sig", b (toString sig)] }
-    expectStep s!"rand[{idx}] sig"
-      (okExactOracle { status := .signaled sig.toUInt32, stdout := ByteArray.empty, stderr := ByteArray.empty })
-      env sp (← run sp)
+    expectStep s!"rand[{idx}] sig" oracle env sp (← run sp)
     pure rng
-  | _ =>
+  | 7 =>
     let (sp, rng) := (genRandInvalid probe).run rng
     expectStep s!"rand[{idx}] invalid" rejectOracle env sp (← run sp)
+    pure rng
+  | _ =>
+    let baseCwdPool : Array (Option ByteArray × Bool) := #[
+      (none, true),
+      (some (b "/"), true),
+      (some fx.tmpDir, true),
+      (some fx.subDir, true),
+      (some fx.symDirSlash, true),
+      (some (b "/tmp"), tmpCwdValid),
+      (some (joinPath fx.tmpDir (b "no_dir")), false),
+      (some fx.regFile, false),
+      (some fx.loopA, false),
+      (some fx.symRegSlash, false),
+      (some fx.symLongSeg, false),
+      (some fx.symMissing, false)
+    ]
+    let cwdPool :=
+      if dacMatch then baseCwdPool.push (some fx.noPermDir, env.2.fs.euid == 0)
+      else baseCwdPool
+    let progPool : Array (ByteArray × Bool) := #[
+      (probe, true),
+      (fx.probeLink, true),
+      (fx.corruptElfFile, true),
+      (b "/", false),
+      (b "/tmp", false),
+      (fx.tmpDir, false),
+      (joinPath fx.tmpDir (b "missing"), false),
+      (joinPath fx.regFile (b "child"), false),
+      (fx.noExecFile, false),
+      (fx.emptyExecFile, false),
+      (fx.loopA, false),
+      (fx.symRegSlash, false),
+      (fx.symDirSlash, false),
+      (fx.symLongSeg, false),
+      (fx.symMissing, false)
+    ]
+    let ((cwdOpt, cwdValid), rng) := rng.choose cwdPool (none, true)
+    let ((prog, progOk), rng) := rng.choose progPool (probe, true)
+    let sp : RunSpec := { program := prog, args := #[b "pwd"], cwd := cwdOpt }
+    let stepOracle := if cwdValid && progOk then oracle else rejectOracle
+    expectStep s!"rand[{idx}] preexec" stepOracle env sp (← run sp)
     pure rng
 
 private def runProcess (seed : UInt64) (steps : Nat) : IO Unit := do
@@ -1056,9 +1363,19 @@ private def runProcess (seed : UInt64) (steps : Nat) : IO Unit := do
   let (envWithDir, tmpDir) ← makeTempDir env realTmpAbs seed
   env := envWithDir
   let noPermDir := joinPath tmpDir (b "noperm")
-  let subDir := joinPath tmpDir (b "sub")
+  let oracle := probeOracle probeBytes
+  let dacMatch := (capEff &&& 0x6) == (if euid == 0 then 0x6 else 0)
   try
-    env ← checkDirected seed probe tmpDir noPermDir parentCwd env capEff
+    let (envDirected, fx) ←
+      checkDirected seed probe probeBytes oracle tmpDir noPermDir parentCwd env dacMatch
+    env := envDirected
+    let tmpCwdValid : Bool :=
+      match Fs.Model.resolvePath env.1 env.2.fs ⟨[b "tmp"]⟩ .followFinal with
+      | .found target _ req _ =>
+        match Fs.Model.expectDir env.1 env.2.fs target req with
+        | .ok _ req' => (Fs.Model.flushPerms env.1 env.2.fs req' []).isEmpty
+        | .err _ _ => false
+      | _ => false
     let spawnSteps := (steps + 9) / 10
     let (_, hits) ← withSigalrm 200_000 do
       let warm : RunSpec := {
@@ -1066,12 +1383,10 @@ private def runProcess (seed : UInt64) (steps : Nat) : IO Unit := do
         args := #[b "close_stdin_sleep", b "10"]
         stdin := repByte 0x5a 1024
       }
-      expectStep "sigalrm warm"
-        (okExactOracle { status := .exited 0, stdout := ByteArray.empty, stderr := ByteArray.empty })
-        env warm (← run warm)
+      expectStep "sigalrm warm" oracle env warm (← run warm)
       let mut rng := Rng.seed (seed ^^^ 0x9e3779b97f4a7c15)
       for idx in [:spawnSteps] do
-        rng ← runRandomStep idx rng probe tmpDir subDir parentCwd env
+        rng ← runRandomStep idx rng probe oracle fx dacMatch tmpCwdValid env
       for idx in [:steps] do
         let (sp, r') := (genRandInvalid probe).run rng
         rng := r'
