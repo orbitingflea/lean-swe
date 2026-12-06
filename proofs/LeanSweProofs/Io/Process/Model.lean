@@ -138,14 +138,19 @@ private def resolveFollow (w : World) (m : Fs.Model.HostMeta) (raw : ByteArray) 
 
 def mayBeTooBig (em : ExecMeta) (spec : RunSpec) (effEnv : Array EnvEntry) : Bool :=
   let progNul := spec.program.size + 1
-  let argBytes := spec.args.foldl (init := 0) fun acc a => acc + a.size + 1
-  let envBytes := effEnv.foldl (init := 0) fun acc e => acc + e.key.size + e.value.size + 2
+  let (maxArg, argBytes) := spec.args.foldl (init := (progNul, 0)) fun (m, s) a =>
+    let n := a.size + 1
+    (max m n, s + n)
+  let (maxStr, envBytes) := effEnv.foldl (init := (maxArg, 0)) fun (m, s) e =>
+    let n := e.key.size + e.value.size + 2
+    (max m n, s + n)
   let count := 1 + spec.args.size + effEnv.size
-  let needed := progNul + argBytes + envBytes + count * 8 + 4128 + em.pageSize
-  let budget := match em.rlimStack with
-    | none => 131072
-    | some r => min r 131072
-  needed > budget
+  let strBytes := progNul + argBytes + envBytes + spec.program.size + 32
+  let (argLimit, stackOk) : Nat × Bool := match em.rlimStack with
+    | none => (6291456, true)
+    | some r =>
+      (max (min (r / 4) 6291456) 131072, strBytes + 8 <= max em.pageSize (r - r % em.pageSize))
+  maxStr > 32 * em.pageSize || strBytes + count * 8 > argLimit || !stackOk
 
 def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
     (out : Except ProcessError RunResult) (w' : World) : Bool :=
