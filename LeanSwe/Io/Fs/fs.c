@@ -273,10 +273,9 @@ static int walk_deep_cwd(lean_obj_res *out) {
     int same_dev = (cur_st.st_dev == par_st.st_dev);
     int use_dino = same_dev;
     int found = 0;
-    int dino_eacces = 0;
     int dino_err = 0;
-    int saw_eacces = 0;
     int first_err = 0;
+    int saw_eacces = 0;
     for (int pass = 0; pass < 2 && !found; pass++) {
       if (pass == 1) {
         if (!use_dino) break;
@@ -303,14 +302,9 @@ static int walk_deep_cwd(lean_obj_res *out) {
           if (use_dino) continue;
           int fe = errno;
           if (fe == ENOENT || fe == ENOTDIR) continue;
-          int is_dino = same_dev && de->d_ino == cur_st.st_ino;
-          if (fe == EACCES) {
-            if (is_dino) dino_eacces = 1;
-            else saw_eacces = 1;
-            continue;
-          }
+          if (fe == EACCES) { saw_eacces = 1; continue; }
           int pe = (fe > 0) ? fe : EIO;
-          if (is_dino) {
+          if (same_dev && de->d_ino == cur_st.st_ino) {
             if (dino_err == 0) dino_err = pe;
           } else if (first_err == 0) {
             first_err = pe;
@@ -343,10 +337,9 @@ static int walk_deep_cwd(lean_obj_res *out) {
       (void)closedir(dir);
       close_ignore(cur_fd);
       free(buf);
-      if (dino_eacces) { *out = mk_fs_err(FS_PERMISSION_DENIED); return 0; }
       if (dino_err != 0) return dino_err;
-      if (saw_eacces) { *out = mk_fs_err(FS_PERMISSION_DENIED); return 0; }
-      return first_err != 0 ? first_err : EAGAIN;
+      if (first_err != 0) return first_err;
+      return saw_eacces ? EACCES : EAGAIN;
     }
     int next_fd = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
     if (next_fd < 0) {
@@ -386,7 +379,9 @@ LEAN_EXPORT lean_obj_res leanswe_fs_cwd(void) {
     if (se == ENOENT) return mk_fs_err(FS_NOT_FOUND);
     if (se == EACCES) return mk_fs_err(FS_PERMISSION_DENIED);
     if (se != ENAMETOOLONG && se != ERANGE) return mk_io_err(se);
-    if (attempt == FS_CWD_MAX_RETRIES) return mk_io_err(retry_err);
+    if (attempt == FS_CWD_MAX_RETRIES) {
+      return retry_err == EACCES ? mk_fs_err(FS_PERMISSION_DENIED) : mk_io_err(retry_err);
+    }
 
     lean_obj_res res = NULL;
     retry_err = walk_deep_cwd(&res);
