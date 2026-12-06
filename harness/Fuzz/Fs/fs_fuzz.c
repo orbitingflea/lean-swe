@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <lean/lean.h>
 #include <limits.h>
 #include <poll.h>
@@ -89,6 +90,68 @@ static int resolve_sandbox_path(b_lean_obj_arg obj, char **out) {
   }
   *out = resolved;
   return 0;
+}
+
+static int resolve_sandbox_nofollow(b_lean_obj_arg obj, char **out) {
+  char *raw = to_cstr(obj);
+  if (raw == NULL) return EINVAL;
+  if (!is_sandbox_root(raw) || !no_dotdot(raw)) {
+    free(raw);
+    return EPERM;
+  }
+  char *slash = strrchr(raw, '/');
+  if (slash == NULL || slash == raw) {
+    free(raw);
+    return EINVAL;
+  }
+  const char *base = slash + 1;
+  if (base[0] == '\0' || strcmp(base, ".") == 0) {
+    free(raw);
+    return EINVAL;
+  }
+  *slash = '\0';
+  if (!is_sandbox_root(raw)) {
+    free(raw);
+    return EPERM;
+  }
+  char *rpar = realpath(raw, NULL);
+  int e = errno;
+  if (rpar == NULL) {
+    free(raw);
+    return e != 0 ? e : EIO;
+  }
+  if (!is_sandbox_root(rpar)) {
+    free(rpar);
+    free(raw);
+    return EPERM;
+  }
+  size_t rlen = strlen(rpar);
+  size_t blen = strlen(base);
+  if (rlen > SIZE_MAX - 2 - blen) {
+    free(rpar);
+    free(raw);
+    return ENOMEM;
+  }
+  char *joined = malloc(rlen + 1 + blen + 1);
+  if (joined == NULL) {
+    free(rpar);
+    free(raw);
+    return ENOMEM;
+  }
+  memcpy(joined, rpar, rlen);
+  joined[rlen] = '/';
+  memcpy(joined + rlen + 1, base, blen + 1);
+  free(rpar);
+  free(raw);
+  *out = joined;
+  return 0;
+}
+
+static lean_obj_res drop_cred_err(int e) {
+  if (e == EPERM || e == EACCES || e == EINVAL || e == ENOSYS) {
+    return lean_io_result_mk_ok(lean_box(0));
+  }
+  return mk_err(e);
 }
 
 static int rm_rec(const char *path) {
@@ -380,4 +443,38 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_bind_mount(b_lean_obj_arg src_obj,
   if (rc == 0) return lean_io_result_mk_ok(lean_box(1));
   if (e == EPERM || e == EACCES || e == ENOSYS) return lean_io_result_mk_ok(lean_box(0));
   return mk_err(e);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_lchown(b_lean_obj_arg path_obj,
+                                                uint32_t uid, uint32_t gid) {
+  if (uid == UINT32_MAX || gid == UINT32_MAX) return mk_err(EINVAL);
+  char *path = NULL;
+  int err = resolve_sandbox_nofollow(path_obj, &path);
+  if (err != 0) return mk_err(err);
+  int rc;
+  do {
+    rc = lchown(path, (uid_t)uid, (gid_t)gid);
+  } while (rc != 0 && errno == EINTR);
+  int e = errno;
+  free(path);
+  if (rc == 0) return lean_io_result_mk_ok(lean_box(1));
+  if (e == EPERM || e == EINVAL) return lean_io_result_mk_ok(lean_box(0));
+  return mk_err(e);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_drop_creds(uint32_t uid, uint32_t gid,
+                                                    b_lean_obj_arg groups_obj) {
+  if (uid == UINT32_MAX || gid == UINT32_MAX) return mk_err(EINVAL);
+  size_t n = lean_array_size(groups_obj);
+  if (n > 64) return mk_err(EINVAL);
+  gid_t gs[64] = {0};
+  for (size_t i = 0; i < n; i++) {
+    uint32_t g = lean_unbox_uint32(lean_array_get_core(groups_obj, i));
+    if (g == UINT32_MAX) return mk_err(EINVAL);
+    gs[i] = (gid_t)g;
+  }
+  if (setgroups(n, gs) != 0) return drop_cred_err(errno);
+  if (setresgid((gid_t)gid, (gid_t)gid, (gid_t)gid) != 0) return drop_cred_err(errno);
+  if (setresuid((uid_t)uid, (uid_t)uid, (uid_t)uid) != 0) return drop_cred_err(errno);
+  return lean_io_result_mk_ok(lean_box(1));
 }
