@@ -40,8 +40,14 @@ private opaque rawLstatMeta (path : @& ByteArray) : IO (Option (UInt32 × UInt32
 @[extern "leanswe_fuzz_fs_open_fifo"]
 private opaque rawOpenFifo (path : @& ByteArray) (rdwr : Bool) : IO UInt32
 
-@[extern "leanswe_fuzz_fs_read_eof_close"]
-private opaque rawReadEofClose (fd : UInt32) : IO Bool
+@[extern "leanswe_fuzz_fs_read_eof"]
+private opaque rawReadEof (fd : UInt32) : IO Bool
+
+@[extern "leanswe_fuzz_fs_is_rdonly"]
+private opaque rawIsRdonly (path : @& ByteArray) : IO Bool
+
+@[extern "leanswe_fuzz_fs_chgrp"]
+private opaque rawChgrp (path : @& ByteArray) (gid : UInt32) : IO Bool
 
 @[extern "leanswe_fuzz_fs_close_fd"]
 private opaque rawCloseFd (fd : UInt32) : IO Unit
@@ -62,69 +68,112 @@ private def checkValid (tag : String) (env : Env) : IO Unit := do
   assertTrue s!"{tag}: world invalid" env.1.isValid
   assertTrue s!"{tag}: meta invalid" (env.2.isValid env.1)
 
-private def runOp (op : Op) : IO (Outcome × Option UInt32) := do
+private inductive ObsMeta where
+  | empty
+  | chmod (mode : UInt32)
+  | write (mode uid gid : UInt32)
+  | mkdir (mode uid gid : UInt32)
+  | symlink (uid gid : UInt32)
+  deriving Repr
+
+private def ObsMeta.stepMode? : ObsMeta → Option UInt32
+  | .chmod m | .write m _ _ => some m
+  | .empty | .mkdir .. | .symlink .. => Option.none
+
+private def runOp (op : Op) : IO (Outcome × ObsMeta) := do
   match op with
   | .cwd =>
     match ← cwd with
-    | .error e => pure (.err e, none)
-    | .ok bs => pure (.bytes bs, none)
+    | .error e => pure (.err e, .empty)
+    | .ok bs => pure (.bytes bs, .empty)
   | .readFile p =>
     match ← readFile p with
-    | .error e => pure (.err e, none)
-    | .ok bs => pure (.bytes bs, none)
+    | .error e => pure (.err e, .empty)
+    | .ok bs => pure (.bytes bs, .empty)
   | .writeFile p data =>
     match ← writeFile p data with
-    | .error e => pure (.err e, none)
+    | .error e => pure (.err e, .empty)
     | .ok () =>
-      let obs? := (← rawStatMeta p).map Prod.fst
-      pure (.unit, obs?)
+      let some (md, uid, gid) ← rawStatMeta p
+        | throw (IO.userError "writeFile succeeded without stat metadata")
+      pure (.unit, .write md uid gid)
   | .mkdir p =>
     match ← mkdir p with
-    | .error e => pure (.err e, none)
-    | .ok () => pure (.unit, none)
+    | .error e => pure (.err e, .empty)
+    | .ok () =>
+      let some (md, uid, gid) ← rawLstatMeta p
+        | throw (IO.userError "mkdir succeeded without lstat metadata")
+      pure (.unit, .mkdir md uid gid)
   | .unlink p =>
     match ← unlink p with
-    | .error e => pure (.err e, none)
-    | .ok () => pure (.unit, none)
+    | .error e => pure (.err e, .empty)
+    | .ok () => pure (.unit, .empty)
   | .rmdir p =>
     match ← rmdir p with
-    | .error e => pure (.err e, none)
-    | .ok () => pure (.unit, none)
+    | .error e => pure (.err e, .empty)
+    | .ok () => pure (.unit, .empty)
   | .rename s d =>
     match ← rename s d with
-    | .error e => pure (.err e, none)
-    | .ok () => pure (.unit, none)
+    | .error e => pure (.err e, .empty)
+    | .ok () => pure (.unit, .empty)
   | .listDir p =>
     match ← listDir p with
-    | .error e => pure (.err e, none)
-    | .ok xs => pure (.entries xs, none)
+    | .error e => pure (.err e, .empty)
+    | .ok xs => pure (.entries xs, .empty)
   | .stat p =>
     match ← stat p with
-    | .error e => pure (.err e, none)
-    | .ok info => pure (.info info, none)
+    | .error e => pure (.err e, .empty)
+    | .ok info => pure (.info info, .empty)
   | .lstat p =>
     match ← lstat p with
-    | .error e => pure (.err e, none)
-    | .ok info => pure (.info info, none)
+    | .error e => pure (.err e, .empty)
+    | .ok info => pure (.info info, .empty)
   | .symlink target linkPath =>
     match ← symlink target linkPath with
-    | .error e => pure (.err e, none)
-    | .ok () => pure (.unit, none)
+    | .error e => pure (.err e, .empty)
+    | .ok () =>
+      let some (_, uid, gid) ← rawLstatMeta linkPath
+        | throw (IO.userError "symlink succeeded without lstat metadata")
+      pure (.unit, .symlink uid gid)
   | .readLink p =>
     match ← readLink p with
-    | .error e => pure (.err e, none)
-    | .ok bs => pure (.bytes bs, none)
+    | .error e => pure (.err e, .empty)
+    | .ok bs => pure (.bytes bs, .empty)
   | .chmod p mode =>
     let fd? ← if mode <= modeBitsMask && validateAbsPath p then rawOpenPath p else pure none
     try
       match ← chmod p mode with
-      | .error e => pure (.err e, none)
+      | .error e => pure (.err e, .empty)
       | .ok () =>
         let some fd := fd? | throw (IO.userError "chmod succeeded without O_PATH fd")
         let actual ← rawFstatMode fd
-        pure (.unit, some actual)
+        pure (.unit, .chmod actual)
     finally
       if let some fd := fd? then rawCloseFd fd
+
+private def resolvedOwnerTarget? (env : Env) (op : Op) : Option AbsPath :=
+  match op with
+  | .writeFile p _ =>
+    match parseCanonical? p with
+    | none => none
+    | some abs =>
+      match resolvePath env.1 env.2 abs .followFinal with
+      | .missing _ child _ _ _ | .found child _ _ _ => some child
+      | .err _ _ _ _ => none
+  | .mkdir p | .symlink _ p =>
+    match parseCanonical? p with
+    | none => none
+    | some abs =>
+      match abs.segments.reverse with
+      | [] => none
+      | base :: revPar =>
+        match resolveParent env.1 env.2 revPar.reverse base with
+        | .ok par _ name _ _ => some ⟨par.segments ++ [name]⟩
+        | .err _ _ _ => none
+  | _ => none
+
+private def expectDirMode (env : Env) (parent : ByteArray) (base : UInt32) : UInt32 :=
+  base ||| ((parseCanonical? parent >>= modeAt? env.1 env.2).getD 0 &&& 0o2000)
 
 private def fmtOut : Outcome → String
   | .err e => s!"err({repr e})"
@@ -134,12 +183,26 @@ private def fmtOut : Outcome → String
   | .info i => s!"info({repr i})"
 
 private def execStep (tag : String) (env : Env) (op : Op) : IO (Env × Outcome) := do
-  let (out, obs?) ← runOp op
-  match step env.1 env.2 op out obs? with
+  let (out, obs) ← runOp op
+  match step env.1 env.2 op out obs.stepMode? with
   | none =>
-    throw (IO.userError s!"fs model mismatch ({tag}): out={fmtOut out} obs={repr obs?}")
+    throw (IO.userError s!"fs model mismatch ({tag}): out={fmtOut out} obs={repr obs}")
   | some env' =>
     checkValid tag env'
+    match obs with
+    | .write _ uid gid | .symlink uid gid =>
+      let some target := resolvedOwnerTarget? env op
+        | throw (IO.userError s!"{tag}: unresolved owner target")
+      assertTrue s!"{tag}: owner got ({uid}, {gid}) want {repr (env'.2.owners.get? target)}"
+        (env'.2.owners.get? target == some (uid, gid))
+    | .mkdir md uid gid =>
+      let some target := resolvedOwnerTarget? env op
+        | throw (IO.userError s!"{tag}: unresolved owner target")
+      assertTrue s!"{tag}: owner got ({uid}, {gid}) want {repr (env'.2.owners.get? target)}"
+        (env'.2.owners.get? target == some (uid, gid))
+      assertTrue s!"{tag}: mkdir mode got {md} want {repr (modeAt? env'.1 env'.2 target)}"
+        (modeAt? env'.1 env'.2 target == some md)
+    | .empty | .chmod _ => pure ()
     pure (env', out)
 
 private def execExpect (tag : String) (env : Env) (op : Op) (want : Outcome) : IO Env := do
@@ -1196,7 +1259,7 @@ private def runSymlinks (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO En
   env ← execExpect "sym.tf.ls" env (.lstat lTrailF) (.info (.symlink 7))
   env ← execExpect "sym.tf.ld" env (.listDir lTrailF) (.err .notDir)
   env ← execExpectAny "sym.tf.w" env (.writeFile lTrailF (b "x")) [.err .isDir, .err .notDir]
-  env ← execExpect "sym.td.s" env (.stat lTrailD) (.info (.dir 0o755))
+  env ← execExpect "sym.td.s" env (.stat lTrailD) (.info (.dir (expectDirMode env sDir 0o755)))
   env ← execExpect "sym.td.ld" env (.listDir lTrailD) (.entries #[])
   env ← execExpect "sym.td.r" env (.readFile lTrailD) (.err .isDir)
   env ← execExpect "sym.td.w" env (.writeFile lTrailD (b "x")) (.err .isDir)
@@ -1280,58 +1343,59 @@ private def runSymlinks (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO En
   execExpect "chain.41.rl_mid" env (.readLink (join (join cDir (b "h41")) (b "x")))
     (.err .symlinkLoop)
 
-private def runPerms (sandbox : ByteArray) (env0 : Env) : IO Env := do
+private def runPerms (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env := do
   let mut env := env0
   let pDir := join sandbox (b "perm")
   env ← execExpect "perm.mkdir" env (.mkdir pDir) .unit
-  let pf := join pDir (b "f")
-  env ← execExpect "perm.wf" env (.writeFile pf (b "secret")) .unit
-  (env, _) ← setupChmod "perm.f000" env pf 0o000
-  env ← execExpect "perm.f000.r" env (.readFile pf) (.err .permissionDenied)
-  env ← execExpect "perm.f000.w" env (.writeFile pf (b "z")) (.err .permissionDenied)
-  env ← execExpect "perm.f000.s" env (.stat pf) (.info (.file 6 0o000))
-  env ← execExpect "perm.f000.rl" env (.readLink pf) (.err .invalidInput)
-  (env, _) ← setupChmod "perm.f444" env pf 0o444
-  env ← execExpect "perm.f444.r" env (.readFile pf) (.bytes (b "secret"))
-  env ← execExpect "perm.f444.w" env (.writeFile pf (b "z")) (.err .permissionDenied)
-  (env, _) ← setupChmod "perm.f222" env pf 0o222
-  env ← execExpect "perm.f222.r" env (.readFile pf) (.err .permissionDenied)
-  env ← execExpect "perm.f222.w" env (.writeFile pf (b "new")) .unit
-  let roDir := join pDir (b "ro")
-  let roChild := join roDir (b "c")
-  let roOther := join pDir (b "other")
-  env ← execExpect "perm.ro.mk" env (.mkdir roDir) .unit
-  env ← execExpect "perm.oth.mk" env (.mkdir roOther) .unit
-  env ← execExpect "perm.ro.wc" env (.writeFile roChild (b "hi")) .unit
-  (env, _) ← setupChmod "perm.ro.555" env roDir 0o555
-  env ← execExpect "perm.ro.mknew" env (.mkdir (join roDir (b "n"))) (.err .permissionDenied)
-  env ← execExpect "perm.ro.mkdup" env (.mkdir roChild) (.err .alreadyExists)
-  env ← execExpect "perm.ro.un" env (.unlink roChild) (.err .permissionDenied)
-  env ← execExpect "perm.ro.wnew" env (.writeFile (join roDir (b "n")) (b "x"))
-    (.err .permissionDenied)
-  env ← execExpect "perm.ro.wex" env (.writeFile roChild (b "ok")) .unit
-  env ← execExpect "perm.ro.ren_cross" env (.rename roDir (join roOther (b "moved")))
-    (.err .permissionDenied)
-  (env, _) ← setupChmod "perm.ro.111" env roDir 0o111
-  env ← execExpect "perm.111.ld" env (.listDir roDir) (.err .permissionDenied)
-  env ← execExpect "perm.111.rdir" env (.readFile roDir) (.err .permissionDenied)
-  env ← execExpect "perm.111.rc" env (.readFile roChild) (.bytes (b "ok"))
-  (env, _) ← setupChmod "perm.ro.444" env roDir 0o444
-  env ← execExpect "perm.444.ld" env (.listDir roDir) (.entries #[b "c"])
-  env ← execExpect "perm.444.rc" env (.readFile roChild) (.err .permissionDenied)
-  (env, _) ← setupChmod "perm.ro.000" env roDir 0o000
-  env ← execExpect "perm.000.ld" env (.listDir roDir) (.err .permissionDenied)
-  env ← execExpect "perm.000.s" env (.stat roChild) (.err .permissionDenied)
-  env ← execExpect "perm.000.rl_dir" env (.readLink roDir) (.err .invalidInput)
-  env ← execExpect "perm.000.rl_child" env (.readLink roChild) (.err .permissionDenied)
-  (env, _) ← setupChmod "perm.ro.755" env roDir 0o755
-  let roLink := join roDir (b "sl")
-  env ← execExpect "perm.ro.sl" env (.symlink (b "c") roLink) .unit
-  (env, _) ← setupChmod "perm.ro.sl111" env roDir 0o111
-  env ← execExpect "perm.111.rl" env (.readLink roLink) (.bytes (b "c"))
-  (env, _) ← setupChmod "perm.ro.sl444" env roDir 0o444
-  env ← execExpect "perm.444.rl" env (.readLink roLink) (.err .permissionDenied)
-  (env, _) ← setupChmod "perm.ro.sl755" env roDir 0o755
+  if !priv then
+    let pf := join pDir (b "f")
+    env ← execExpect "perm.wf" env (.writeFile pf (b "secret")) .unit
+    (env, _) ← setupChmod "perm.f000" env pf 0o000
+    env ← execExpect "perm.f000.r" env (.readFile pf) (.err .permissionDenied)
+    env ← execExpect "perm.f000.w" env (.writeFile pf (b "z")) (.err .permissionDenied)
+    env ← execExpect "perm.f000.s" env (.stat pf) (.info (.file 6 0o000))
+    env ← execExpect "perm.f000.rl" env (.readLink pf) (.err .invalidInput)
+    (env, _) ← setupChmod "perm.f444" env pf 0o444
+    env ← execExpect "perm.f444.r" env (.readFile pf) (.bytes (b "secret"))
+    env ← execExpect "perm.f444.w" env (.writeFile pf (b "z")) (.err .permissionDenied)
+    (env, _) ← setupChmod "perm.f222" env pf 0o222
+    env ← execExpect "perm.f222.r" env (.readFile pf) (.err .permissionDenied)
+    env ← execExpect "perm.f222.w" env (.writeFile pf (b "new")) .unit
+    let roDir := join pDir (b "ro")
+    let roChild := join roDir (b "c")
+    let roOther := join pDir (b "other")
+    env ← execExpect "perm.ro.mk" env (.mkdir roDir) .unit
+    env ← execExpect "perm.oth.mk" env (.mkdir roOther) .unit
+    env ← execExpect "perm.ro.wc" env (.writeFile roChild (b "hi")) .unit
+    (env, _) ← setupChmod "perm.ro.555" env roDir 0o555
+    env ← execExpect "perm.ro.mknew" env (.mkdir (join roDir (b "n"))) (.err .permissionDenied)
+    env ← execExpect "perm.ro.mkdup" env (.mkdir roChild) (.err .alreadyExists)
+    env ← execExpect "perm.ro.un" env (.unlink roChild) (.err .permissionDenied)
+    env ← execExpect "perm.ro.wnew" env (.writeFile (join roDir (b "n")) (b "x"))
+      (.err .permissionDenied)
+    env ← execExpect "perm.ro.wex" env (.writeFile roChild (b "ok")) .unit
+    env ← execExpect "perm.ro.ren_cross" env (.rename roDir (join roOther (b "moved")))
+      (.err .permissionDenied)
+    (env, _) ← setupChmod "perm.ro.111" env roDir 0o111
+    env ← execExpect "perm.111.ld" env (.listDir roDir) (.err .permissionDenied)
+    env ← execExpect "perm.111.rdir" env (.readFile roDir) (.err .permissionDenied)
+    env ← execExpect "perm.111.rc" env (.readFile roChild) (.bytes (b "ok"))
+    (env, _) ← setupChmod "perm.ro.444" env roDir 0o444
+    env ← execExpect "perm.444.ld" env (.listDir roDir) (.entries #[b "c"])
+    env ← execExpect "perm.444.rc" env (.readFile roChild) (.err .permissionDenied)
+    (env, _) ← setupChmod "perm.ro.000" env roDir 0o000
+    env ← execExpect "perm.000.ld" env (.listDir roDir) (.err .permissionDenied)
+    env ← execExpect "perm.000.s" env (.stat roChild) (.err .permissionDenied)
+    env ← execExpect "perm.000.rl_dir" env (.readLink roDir) (.err .invalidInput)
+    env ← execExpect "perm.000.rl_child" env (.readLink roChild) (.err .permissionDenied)
+    (env, _) ← setupChmod "perm.ro.755" env roDir 0o755
+    let roLink := join roDir (b "sl")
+    env ← execExpect "perm.ro.sl" env (.symlink (b "c") roLink) .unit
+    (env, _) ← setupChmod "perm.ro.sl111" env roDir 0o111
+    env ← execExpect "perm.111.rl" env (.readLink roLink) (.bytes (b "c"))
+    (env, _) ← setupChmod "perm.ro.sl444" env roDir 0o444
+    env ← execExpect "perm.444.rl" env (.readLink roLink) (.err .permissionDenied)
+    (env, _) ← setupChmod "perm.ro.sl755" env roDir 0o755
   let fSuid := join pDir (b "suid")
   let fSgidX := join pDir (b "sgidx")
   let fSgidN := join pDir (b "sgidn")
@@ -1351,7 +1415,37 @@ private def runPerms (sandbox : ByteArray) (env0 : Env) : IO Env := do
   let sgSub := join sgDir (b "child")
   env ← execExpect "perm.sgsub.mk" env (.mkdir sgSub) .unit
   let wantMode := (0o777 &&& ~~~env.2.umask) ||| (sgAct &&& 0o2000)
-  execExpect "perm.sgsub.s" env (.stat sgSub) (.info (.dir wantMode))
+  env ← execExpect "perm.sgsub.s" env (.stat sgSub) (.info (.dir wantMode))
+  let sgGrpDir := join pDir (b "sggrp")
+  env ← execExpect "perm.sggrp.mk" env (.mkdir sgGrpDir) .unit
+  let some sgGrpAbs := parseCanonical? sgGrpDir
+    | throw (IO.userError "perm.sggrp: bad path")
+  let curGid := (ownerOf env.2 sgGrpAbs).2
+  let sorted := env.2.groups.toArray.qsort (· < ·)
+  let cands :=
+    sorted.filter (fun g => g != env.2.egid && g != curGid) ++
+    sorted.filter (fun g => g != env.2.egid && g == curGid)
+  let mut chosen? : Option UInt32 := none
+  for g in cands do
+    if ← rawChgrp sgGrpDir g then
+      chosen? := some g
+      break
+  if let some g := chosen? then
+    let some (gm, guid, ggid) ← rawLstatMeta sgGrpDir
+      | throw (IO.userError "perm.sggrp: lstat after chgrp")
+    assertTrue "perm.sggrp.owner" (guid == env.2.euid && ggid == g)
+    assertTrue "perm.sggrp.mode" (modeAt? env.1 env.2 sgGrpAbs == some gm)
+    env := (env.1, { env.2 with owners := env.2.owners.insert sgGrpAbs (guid, ggid) })
+    checkValid "perm.sggrp.chgrp" env
+    (env, _) ← setupChmod "perm.sggrp.m" env sgGrpDir 0o2755
+    env ← execExpect "perm.sggrp.sub" env (.mkdir (join sgGrpDir (b "sub"))) .unit
+    env ← execExpect "perm.sggrp.f" env (.writeFile (join sgGrpDir (b "f")) (b "g")) .unit
+    env ← execExpect "perm.sggrp.l" env (.symlink (b "f") (join sgGrpDir (b "l"))) .unit
+    for name in [b "sub", b "f", b "l"] do
+      let childAbs : AbsPath := ⟨sgGrpAbs.segments ++ [name]⟩
+      assertTrue "perm.sggrp.child_owner"
+        (env.2.owners.get? childAbs == some (env.2.euid, g))
+  pure env
 
 private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env := do
   let mut env ← setupUmask env0 0o077
@@ -1360,7 +1454,7 @@ private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO 
   env ← execExpect "umask.wf" env (.writeFile uFile (b "u")) .unit
   env ← execExpect "umask.sf" env (.stat uFile) (.info (.file 1 0o600))
   env ← execExpect "umask.md" env (.mkdir uDir) .unit
-  env ← execExpect "umask.sd" env (.stat uDir) (.info (.dir 0o700))
+  env ← execExpect "umask.sd" env (.stat uDir) (.info (.dir (expectDirMode env sandbox 0o700)))
   env ← setupUmask env 0o022
   let fifo := join sandbox (b "pipe1")
   let fifo2 := join sandbox (b "pipe2")
@@ -1374,10 +1468,11 @@ private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO 
   env ← execExpect "fifo.rm" env (.rmdir fifo) (.err .notDir)
   let rfd ← rawOpenFifo fifo false
   try
+    assertTrue "fifo.w.rd.pre_eof" (!(← rawReadEof rfd))
     env ← execExpect "fifo.w.rd" env (.writeFile fifo (b "abc")) (.err .invalidInput)
+    assertTrue "fifo.w.rd.eof" (← rawReadEof rfd)
   finally
-    let gotEof ← rawReadEofClose rfd
-    assertTrue "fifo.w.rd.eof" gotEof
+    rawCloseFd rfd
   let rwfd ← rawOpenFifo fifo true
   try
     env ← execExpect "fifo.r.rw" env (.readFile fifo) (.err .invalidInput)
@@ -1558,7 +1653,8 @@ private def runChmod (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env :
   env ← execExpect "chmod.ldangt" env (.chmod lDangTrail 0o600) (.err .notFound)
   env ← execExpect "chmod.lselft" env (.chmod lSelfTrail 0o600) (.err .symlinkLoop)
   if !priv && !isOwned env.2 .root then
-    env ← execExpect "chmod.root" env (.chmod (b "/") 0o755) (.err .permissionDenied)
+    if !(← rawIsRdonly (b "/")) then
+      env ← execExpect "chmod.root" env (.chmod (b "/") 0o755) (.err .permissionDenied)
   let selfDir := join cDir (b "selfd")
   let selfLnk := join selfDir (b "lnk")
   env ← execExpect "chmod.selfd.mk" env (.mkdir selfDir) .unit
@@ -1605,7 +1701,7 @@ private def runDirected (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO En
   let env1 ← runInvalidPaths sandbox env0
   let env2 ← runCoreOps sandbox env1
   let env3 ← runSymlinks sandbox env2 priv
-  let env4 ← if priv then pure env3 else runPerms sandbox env3
+  let env4 ← runPerms sandbox env3 priv
   let env5 ← runChmod sandbox env4 priv
   runFifoAndCwd sandbox env5 priv
 

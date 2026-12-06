@@ -5,16 +5,18 @@
 #include <fcntl.h>
 #include <lean/lean.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(uid_t) == 4 && sizeof(gid_t) == 4, "uid_t and gid_t must be 32-bit");
 
 static lean_obj_res mk_err(int err) {
-  return lean_io_result_mk_error(lean_decode_io_error(err != 0 ? err : EIO, NULL));
+  return lean_io_result_mk_error(lean_decode_io_error(err > 0 ? err : EIO, NULL));
 }
 
 static lean_obj_res mk_pair(lean_obj_arg a, lean_obj_arg b) {
@@ -249,15 +251,59 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_open_fifo(b_lean_obj_arg path_obj, uint
   return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
 }
 
-LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_read_eof_close(uint32_t fd_u) {
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_read_eof(uint32_t fd_u) {
+  if (fd_u > (uint32_t)INT_MAX) return mk_err(EBADF);
   int fd = (int)fd_u;
+  struct pollfd pfd;
+  int prc;
+  do {
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    prc = poll(&pfd, 1, 0);
+  } while (prc < 0 && errno == EINTR);
+  if (prc < 0) return mk_err(errno);
+  if ((pfd.revents & POLLNVAL) != 0) return mk_err(EBADF);
+  if ((pfd.revents & POLLERR) != 0) return mk_err(EIO);
+  if (prc == 0 || (pfd.revents & POLLHUP) == 0 || (pfd.revents & POLLIN) != 0) {
+    return lean_io_result_mk_ok(lean_box(0));
+  }
   uint8_t b = 0;
   ssize_t got;
   do {
     got = read(fd, &b, 1);
   } while (got < 0 && errno == EINTR);
-  (void)close(fd);
+  if (got < 0) return mk_err(errno);
   return lean_io_result_mk_ok(lean_box(got == 0 ? 1 : 0));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_is_rdonly(b_lean_obj_arg path_obj) {
+  char *path = to_cstr(path_obj);
+  if (path == NULL) return mk_err(EINVAL);
+  struct statvfs sv;
+  int rc;
+  do {
+    rc = statvfs(path, &sv);
+  } while (rc != 0 && errno == EINTR);
+  int e = errno;
+  free(path);
+  if (rc != 0) return mk_err(e);
+  return lean_io_result_mk_ok(lean_box((sv.f_flag & ST_RDONLY) != 0 ? 1 : 0));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_chgrp(b_lean_obj_arg path_obj, uint32_t gid) {
+  if (gid == UINT32_MAX) return lean_io_result_mk_ok(lean_box(0));
+  char *path = to_cstr(path_obj);
+  if (path == NULL) return mk_err(EINVAL);
+  int rc;
+  do {
+    rc = chown(path, (uid_t)-1, (gid_t)gid);
+  } while (rc != 0 && errno == EINTR);
+  int e = errno;
+  free(path);
+  if (rc == 0) return lean_io_result_mk_ok(lean_box(1));
+  if (e == EPERM || e == EINVAL) return lean_io_result_mk_ok(lean_box(0));
+  return mk_err(e);
 }
 
 LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_close_fd(uint32_t fd_u) {
