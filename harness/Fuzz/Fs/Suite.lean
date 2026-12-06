@@ -1972,27 +1972,23 @@ private def syncMounted (tag : String) (env : Env) (p : ByteArray) (isDir : Bool
   checkValid tag (w', m')
   pure (w', m')
 
+private def nsSkip (mode reason : String) : IO UInt32 := do
+  IO.eprintln s!"fs ns {mode} skip: {reason}"
+  pure 77
+
 private def runNsMount (nsRoot : ByteArray) : IO UInt32 := do
   let some rootAbs := parseCanonical? nsRoot | throw (IO.userError "ns.mount: bad root path")
   discard <| rawSetUmask 0o022
-  if !(← rawMountTmpfs nsRoot 0o755) then return 77
+  if !(← rawMountTmpfs nsRoot 0o755) then return ← nsSkip "mount" "tmpfs_root_denied"
   let env0 ← initEnv nsRoot 0o022 (← rawGetCreds)
   let mut env : Env := (env0.1, { env0.2 with mounts := env0.2.mounts.insert rootAbs })
   checkValid "ns.mount.init" env
   let m1 := join nsRoot (b "m1")
   let dEmpty := join nsRoot (b "d_empty")
-  let bfSrc := join nsRoot (b "bf_src")
-  let bfDst := join nsRoot (b "bf_dst")
-  let dFile := join nsRoot (b "d_file")
   env ← execExpect "ns.mkdir.m1" env (.mkdir m1) .unit
   env ← execExpect "ns.mkdir.d_empty" env (.mkdir dEmpty) .unit
-  env ← execExpect "ns.write.bf_src" env (.writeFile bfSrc ByteArray.empty) .unit
-  env ← execExpect "ns.write.bf_dst" env (.writeFile bfDst ByteArray.empty) .unit
-  env ← execExpect "ns.write.d_file" env (.writeFile dFile ByteArray.empty) .unit
-  if !(← rawMountTmpfs m1 0o755) then return 77
+  if !(← rawMountTmpfs m1 0o755) then return ← nsSkip "mount" "tmpfs_m1_denied"
   env ← syncMounted "ns.m1" env m1 true
-  if !(← rawBindMount bfSrc bfDst) then return 77
-  env ← syncMounted "ns.bf" env bfDst false
   let m1f := join m1 (b "f")
   let m1d := join m1 (b "d")
   env ← execExpect "ns.write.m1_f" env (.writeFile m1f (b "x")) .unit
@@ -2008,12 +2004,20 @@ private def runNsMount (nsRoot : ByteArray) : IO UInt32 := do
   env ← execExpect "ns.unlink.m1_f" env (.unlink m1f) .unit
   env ← execExpect "ns.rmdir.m1_d" env (.rmdir m1d) .unit
   env ← execExpect "ns.busy.rmdir_m1" env (.rmdir m1) (.err .busy)
-  env ← execExpect "ns.busy.unlink_bf" env (.unlink bfDst) (.err .busy)
   env ← execExpect "ns.busy.ren_m1_src" env (.rename m1 (join nsRoot (b "m1_new"))) (.err .busy)
   env ← execExpect "ns.busy.ren_m1_dst" env (.rename dEmpty m1) (.err .busy)
+  env ← execExpectAny "ns.busy.ren_m1_self" env (.rename m1 m1) [.unit, .err .busy]
+  let bfSrc := join nsRoot (b "bf_src")
+  let bfDst := join nsRoot (b "bf_dst")
+  let dFile := join nsRoot (b "d_file")
+  env ← execExpect "ns.write.bf_src" env (.writeFile bfSrc ByteArray.empty) .unit
+  env ← execExpect "ns.write.bf_dst" env (.writeFile bfDst ByteArray.empty) .unit
+  env ← execExpect "ns.write.d_file" env (.writeFile dFile ByteArray.empty) .unit
+  if !(← rawBindMount bfSrc bfDst) then return ← nsSkip "mount" "bind_mount_denied"
+  env ← syncMounted "ns.bf" env bfDst false
+  env ← execExpect "ns.busy.unlink_bf" env (.unlink bfDst) (.err .busy)
   env ← execExpect "ns.busy.ren_bf_src" env (.rename bfDst (join nsRoot (b "bf_new"))) (.err .busy)
-  env ← execExpect "ns.busy.ren_bf_dst" env (.rename dFile bfDst) (.err .busy)
-  discard <| execExpectAny "ns.busy.ren_m1_self" env (.rename m1 m1) [.unit, .err .busy]
+  discard <| execExpect "ns.busy.ren_bf_dst" env (.rename dFile bfDst) (.err .busy)
   pure 0
 
 private def parseDecNat? (tok : String) : Option Nat :=
@@ -2081,10 +2085,10 @@ private def mkFixture (rootAbs : AbsPath) (spec : FixtureSpec) : IO Bool := do
   pure true
 
 private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
-  if !(← idMapCovers "/proc/self/uid_map" 2) then return 77
-  if !(← idMapCovers "/proc/self/gid_map" 3) then return 77
+  if !(← idMapCovers "/proc/self/uid_map" 2) then return ← nsSkip "multiuid" "uid_map_too_small"
+  if !(← idMapCovers "/proc/self/gid_map" 3) then return ← nsSkip "multiuid" "gid_map_too_small"
   let some rootAbs := parseCanonical? nsRoot | throw (IO.userError "ns.mu: bad root path")
-  if !(← rawMountTmpfs nsRoot 0o755) then return 77
+  if !(← rawMountTmpfs nsRoot 0o755) then return ← nsSkip "multiuid" "tmpfs_root_denied"
   assertTrue "ns.mu.cd0" (← rawChdir nsRoot)
   discard <| rawSetUmask 0o000
   let tgtF := join nsRoot (b "tgt_f")
@@ -2134,10 +2138,10 @@ private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
     ⟨["st_gw", "sym_u2"], 2, 2, .symlink tgtF⟩
   ]
   for spec in fixtures do
-    if !(← mkFixture rootAbs spec) then return 77
+    if !(← mkFixture rootAbs spec) then return ← nsSkip "multiuid" "fixture_setup_denied"
   discard <| rawSetUmask 0o022
-  if !(← rawDropCreds 1 1 #[3]) then return 77
-  if (← rawLstatMeta nsRoot).isNone then return 77
+  if !(← rawDropCreds 1 1 #[3]) then return ← nsSkip "multiuid" "drop_creds_denied"
+  if (← rawLstatMeta nsRoot).isNone then return ← nsSkip "multiuid" "root_unsearchable_after_drop"
   let creds ← rawGetCreds
   assertTrue s!"ns.mu.creds got {repr creds}" (creds == (1, 1, #[3]))
   let env0 ← initEnv nsRoot 0o022 creds
@@ -2247,34 +2251,111 @@ def probeMain (args : List String) : IO UInt32 := do
   | ["multiuid", rootStr] => runNsMultiUid (b rootStr)
   | _ => throw (IO.userError s!"unexpected fs probe args: {repr args}")
 
-private def runNsLayer (probe mode : String) (flags : Array String) (strictExec : Bool) : IO Bool := do
+private def hasSub (s sub : String) : Bool :=
+  sub.isEmpty || (s.splitOn sub).length > 1
+
+private def cLocaleEnv : Array (String × Option String) :=
+  #[("LC_ALL", some "C"), ("LANGUAGE", none)]
+
+private def fsRequireNs : IO Bool := do
+  match ← IO.getEnv "LEANSWE_FS_REQUIRE_NS" with
+  | none | some "" | some "0" => pure false
+  | some "1" => pure true
+  | some v => throw (IO.userError s!"invalid LEANSWE_FS_REQUIRE_NS value: {v}")
+
+private def fmtProcOut (out : IO.Process.Output) : String :=
+  let parts := [out.stderr.trimAscii.toString, out.stdout.trimAscii.toString].filter (!·.isEmpty)
+  if parts.isEmpty then "(no output)" else " ".intercalate parts
+
+private def pingSkipReason? (allowSubid : Bool) (out : IO.Process.Output) : Option String :=
+  if !out.stdout.isEmpty then
+    none
+  else
+    let lines := (out.stderr.splitOn "\n").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+    if lines.isEmpty then
+      none
+    else
+      let permErr (l : String) : Bool :=
+        [": Operation not permitted", ": Permission denied", ": Function not implemented",
+          ": No space left on device", ": Too many users"].any (hasSub l)
+      let isUsernsSkip (l : String) : Bool :=
+        l.startsWith "unshare: " && !hasSub l "failed to execute " && !hasSub l "/etc/sub" &&
+          (permErr l || hasSub l "unshare failed: Invalid argument" ||
+            ((hasSub l "failed to write " || hasSub l "write failed ") &&
+              hasSub l ": Invalid argument"))
+      let isSubidSkip (l : String) : Bool :=
+        (l.startsWith "unshare: no line matching user " &&
+          (hasSub l "/etc/subuid" || hasSub l "/etc/subgid")) ||
+        ((l.startsWith "unshare: could not open '/etc/subuid': " ||
+            l.startsWith "unshare: could not open '/etc/subgid': ") &&
+          (l.endsWith ": No such file or directory" || l.endsWith ": Permission denied")) ||
+        (l.startsWith "unshare: you (user " && hasSub l "don't exist") ||
+        ((l.startsWith "newuidmap: " || l.startsWith "newgidmap: ") &&
+          (permErr l || hasSub l " not allowed" ||
+            l.endsWith ": cannot open /etc/subuid: No such file or directory" ||
+            l.endsWith ": cannot open /etc/subgid: No such file or directory" ||
+            l.endsWith ": Could not set caps"))
+      let isHelperPfx (l : String) : Bool :=
+        l.startsWith "unshare: failed to execute newuidmap: " ||
+        l.startsWith "unshare: failed to execute newgidmap: "
+      let ok := match out.exitCode with
+        | 1 => lines.all fun l => isUsernsSkip l || (allowSubid && isSubidSkip l)
+        | 127 => allowSubid && lines.all fun l =>
+            isHelperPfx l && l.endsWith ": No such file or directory"
+        | 126 => allowSubid && lines.all fun l =>
+            isHelperPfx l &&
+              (l.endsWith ": Permission denied" || l.endsWith ": Operation not permitted")
+        | _ => false
+      if ok then some ("; ".intercalate lines) else none
+
+private def runNsLayer (probe mode : String) (flags : Array String)
+    (allowSubid requireNs : Bool) : IO Bool := do
+  let skipOrThrow (reason : String) (ret : Bool) : IO Bool := do
+    if requireNs then
+      throw (IO.userError s!"fs ns {mode} required but skipped: {reason}")
+    IO.eprintln s!"fs ns {mode} skipped: {reason}"
+    pure ret
   let ping? ← try
-    let out ← IO.Process.output { cmd := "unshare", args := flags ++ #["--", probe, "ping"] }
+    let out ← IO.Process.output {
+      cmd := "unshare"
+      args := flags ++ #["--", probe, "ping"]
+      env := cLocaleEnv
+    }
     pure (some out)
   catch
     | .noFileOrDirectory .. => pure none
     | e => throw e
-  let some ping := ping? | return false
-  if strictExec && (ping.exitCode == 126 || ping.exitCode == 127) then
-    throw (IO.userError s!"fs ns {mode} probe exec failed exit={ping.exitCode}: {ping.stderr.trimAscii.toString} {ping.stdout.trimAscii.toString}")
-  if ping.exitCode != 0 then return false
+  let some ping := ping? | return ← skipOrThrow "unshare not found" false
+  if ping.exitCode != 0 then
+    if let some reason := pingSkipReason? allowSubid ping then
+      return ← skipOrThrow reason false
+    throw (IO.userError s!"fs ns {mode} ping failed exit={ping.exitCode}: {fmtProcOut ping}")
   let nsRoot ← rawMkdtemp
   try
-    let some rootStr := String.fromUTF8? nsRoot | return false
-    let r ← IO.Process.output { cmd := "unshare", args := flags ++ #["--", probe, mode, rootStr] }
-    if r.exitCode == 0 || r.exitCode == 77 then return true
-    throw (IO.userError s!"fs ns {mode} probe failed exit={r.exitCode}: {r.stderr.trimAscii.toString} {r.stdout.trimAscii.toString}")
+    let some rootStr := String.fromUTF8? nsRoot
+      | return ← skipOrThrow "sandbox path is not valid UTF-8" false
+    let r ← IO.Process.output {
+      cmd := "unshare"
+      args := flags ++ #["--", probe, mode, rootStr]
+      env := cLocaleEnv
+    }
+    if r.exitCode == 0 then return true
+    if r.exitCode == 77 then
+      return ← skipOrThrow s!"probe exit 77 ({fmtProcOut r})" true
+    throw (IO.userError s!"fs ns {mode} probe failed exit={r.exitCode}: {fmtProcOut r}")
   finally
     rawRmtree nsRoot
 
-private def runNsParent : IO Unit := do
+private def runNsParent (requireNs : Bool) : IO Unit := do
   let probe := ((← IO.appDir) / "leanswe-fs-probe").toString
   let selfPing ← IO.Process.output { cmd := probe, args := #["ping"] }
   assertTrue s!"fs probe ping failed exit={selfPing.exitCode}" (selfPing.exitCode == 0)
-  if ← runNsLayer probe "mount" #["-rm"] true then
-    discard <| runNsLayer probe "multiuid" #["-rm", "--map-users=auto", "--map-groups=auto"] false
+  if ← runNsLayer probe "mount" #["-rm"] false requireNs then
+    discard <| runNsLayer probe "multiuid"
+      #["-rm", "--map-users=auto", "--map-groups=auto"] true requireNs
 
 private def runFs (seed : UInt64) (steps : Nat) : IO Unit := do
+  let requireNs ← fsRequireNs
   checkModelRules
   let origCwd ← match ← cwd with
     | .ok bs => pure bs
@@ -2291,7 +2372,7 @@ private def runFs (seed : UInt64) (steps : Nat) : IO Unit := do
     discard <| rawSetUmask origUmask
     discard <| rawChdir origCwd
     rawRmtree sandbox
-  runNsParent
+  runNsParent requireNs
 
 def suite : FuzzSuite := { name := "fs", run := runFs }
 
