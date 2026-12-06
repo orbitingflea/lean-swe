@@ -52,6 +52,12 @@ private opaque rawChgrp (path : @& ByteArray) (gid : UInt32) : IO Bool
 @[extern "leanswe_fuzz_fs_close_fd"]
 private opaque rawCloseFd (fd : UInt32) : IO Unit
 
+@[extern "leanswe_fuzz_fs_mount_tmpfs"]
+private opaque rawMountTmpfs (path : @& ByteArray) (mode : UInt32) : IO Bool
+
+@[extern "leanswe_fuzz_fs_bind_mount"]
+private opaque rawBindMount (src dst : @& ByteArray) : IO Bool
+
 private abbrev Env := World × HostMeta
 
 private def b (s : String) : ByteArray := s.toUTF8
@@ -1949,6 +1955,90 @@ private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 
       env := env'
   pure env
 
+private def syncMounted (tag : String) (env : Env) (p : ByteArray) (isDir : Bool) : IO Env := do
+  let some abs := parseCanonical? p | throw (IO.userError s!"{tag}: bad mount path")
+  let some (md, uid, gid) ← rawLstatMeta p | throw (IO.userError s!"{tag}: lstat mount")
+  let node := if isDir then Node.dir md else Node.file ByteArray.empty md
+  let w' := { env.1 with fs := { env.1.fs with nodes := env.1.fs.nodes.insert abs node } }
+  let m' := { env.2 with
+    mounts := env.2.mounts.insert abs
+    owners := env.2.owners.insert abs (uid, gid) }
+  checkValid tag (w', m')
+  pure (w', m')
+
+private def runNsMount (nsRoot : ByteArray) : IO UInt32 := do
+  let some rootAbs := parseCanonical? nsRoot | throw (IO.userError "ns.mount: bad root path")
+  discard <| rawSetUmask 0o022
+  if !(← rawMountTmpfs nsRoot 0o755) then return 77
+  let env0 ← initEnv nsRoot 0o022 (← rawGetCreds)
+  let mut env : Env := (env0.1, { env0.2 with mounts := env0.2.mounts.insert rootAbs })
+  checkValid "ns.mount.init" env
+  let m1 := join nsRoot (b "m1")
+  let dEmpty := join nsRoot (b "d_empty")
+  let bfSrc := join nsRoot (b "bf_src")
+  let bfDst := join nsRoot (b "bf_dst")
+  let dFile := join nsRoot (b "d_file")
+  env ← execExpect "ns.mkdir.m1" env (.mkdir m1) .unit
+  env ← execExpect "ns.mkdir.d_empty" env (.mkdir dEmpty) .unit
+  env ← execExpect "ns.write.bf_src" env (.writeFile bfSrc ByteArray.empty) .unit
+  env ← execExpect "ns.write.bf_dst" env (.writeFile bfDst ByteArray.empty) .unit
+  env ← execExpect "ns.write.d_file" env (.writeFile dFile ByteArray.empty) .unit
+  if !(← rawMountTmpfs m1 0o755) then return 77
+  env ← syncMounted "ns.m1" env m1 true
+  if !(← rawBindMount bfSrc bfDst) then return 77
+  env ← syncMounted "ns.bf" env bfDst false
+  let m1f := join m1 (b "f")
+  let m1d := join m1 (b "d")
+  env ← execExpect "ns.write.m1_f" env (.writeFile m1f (b "x")) .unit
+  env ← execExpect "ns.mkdir.m1_d" env (.mkdir m1d) .unit
+  let xf := join nsRoot (b "xf")
+  let xd := join nsRoot (b "xd")
+  env ← execExpect "ns.xdev.file" env (.rename m1f xf) (.err .crossDevice)
+  env ← execExpect "ns.xdev.dir" env (.rename m1d xd) (.err .crossDevice)
+  env ← execExpectAny "ns.xdev.missing" env (.rename (join m1 (b "missing")) xf)
+    [.err .crossDevice, .err .notFound]
+  env ← execExpectAny "ns.xdev.isdir" env (.rename m1f dEmpty)
+    [.err .crossDevice, .err .isDir]
+  env ← execExpect "ns.unlink.m1_f" env (.unlink m1f) .unit
+  env ← execExpect "ns.rmdir.m1_d" env (.rmdir m1d) .unit
+  env ← execExpect "ns.busy.rmdir_m1" env (.rmdir m1) (.err .busy)
+  env ← execExpect "ns.busy.unlink_bf" env (.unlink bfDst) (.err .busy)
+  env ← execExpect "ns.busy.ren_m1_src" env (.rename m1 (join nsRoot (b "m1_new"))) (.err .busy)
+  env ← execExpect "ns.busy.ren_m1_dst" env (.rename dEmpty m1) (.err .busy)
+  env ← execExpect "ns.busy.ren_bf_src" env (.rename bfDst (join nsRoot (b "bf_new"))) (.err .busy)
+  env ← execExpect "ns.busy.ren_bf_dst" env (.rename dFile bfDst) (.err .busy)
+  discard <| execExpectAny "ns.busy.ren_m1_self" env (.rename m1 m1) [.unit, .err .busy]
+  pure 0
+
+def probeMain (args : List String) : IO UInt32 := do
+  match args with
+  | ["ping"] => pure 0
+  | ["mount", rootStr] => runNsMount (b rootStr)
+  | _ => throw (IO.userError s!"unexpected fs probe args: {repr args}")
+
+private def runNsMountParent : IO Unit := do
+  let probe := ((← IO.appDir) / "leanswe-fs-probe").toString
+  let selfPing ← IO.Process.output { cmd := probe, args := #["ping"] }
+  assertTrue s!"fs probe ping failed exit={selfPing.exitCode}" (selfPing.exitCode == 0)
+  let ping? ← try
+    let out ← IO.Process.output { cmd := "unshare", args := #["-rm", "--", probe, "ping"] }
+    pure (some out)
+  catch
+    | .noFileOrDirectory .. => pure none
+    | e => throw e
+  let some ping := ping? | return
+  if ping.exitCode == 126 || ping.exitCode == 127 then
+    throw (IO.userError s!"fs ns probe exec failed exit={ping.exitCode}: {ping.stderr.trimAscii.toString} {ping.stdout.trimAscii.toString}")
+  if ping.exitCode != 0 then return
+  let nsRoot ← rawMkdtemp
+  try
+    let some rootStr := String.fromUTF8? nsRoot | return
+    let r ← IO.Process.output { cmd := "unshare", args := #["-rm", "--", probe, "mount", rootStr] }
+    if r.exitCode == 0 || r.exitCode == 77 then return
+    throw (IO.userError s!"fs ns mount probe failed exit={r.exitCode}: {r.stderr.trimAscii.toString} {r.stdout.trimAscii.toString}")
+  finally
+    rawRmtree nsRoot
+
 private def runFs (seed : UInt64) (steps : Nat) : IO Unit := do
   checkModelRules
   let origCwd ← match ← cwd with
@@ -1966,6 +2056,7 @@ private def runFs (seed : UInt64) (steps : Nat) : IO Unit := do
     discard <| rawSetUmask origUmask
     discard <| rawChdir origCwd
     rawRmtree sandbox
+  runNsMountParent
 
 def suite : FuzzSuite := { name := "fs", run := runFs }
 

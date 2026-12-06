@@ -66,6 +66,10 @@ extern_lib libleanswe_fs_fuzz pkg := do
   buildStaticLib (pkg.staticLibDir / name) #[oJob]
 
 @[default_target]
+lean_exe «leanswe-fs-probe» where
+  root := `Fuzz.Fs.Probe
+
+@[default_target]
 target «leanswe-process-probe» pkg : System.FilePath := do
   let binFile := pkg.binDir / "leanswe-process-probe"
   let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Process" / "probe.c"
@@ -97,4 +101,4 @@ lean_exe «leanswe-stdio-probe» where
 @[default_target]
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
-  needs := #[«leanswe-envvars-probe», «leanswe-process-probe», «leanswe-stdio-probe»]
+  needs := #[«leanswe-envvars-probe», «leanswe-process-probe», «leanswe-stdio-probe», «leanswe-fs-probe»]
