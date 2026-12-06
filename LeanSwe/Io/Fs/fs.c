@@ -38,7 +38,7 @@ enum fs_map_flags {
 };
 
 static lean_obj_res mk_io_err(int err) {
-  return lean_io_result_mk_error(lean_decode_io_error(err != 0 ? err : EIO, NULL));
+  return lean_io_result_mk_error(lean_decode_io_error(err > 0 ? err : EIO, NULL));
 }
 
 static lean_obj_res mk_fs_err(enum fs_err tag) {
@@ -232,7 +232,7 @@ static int walk_deep_cwd(lean_obj_res *out) {
       close_ignore(cur_fd);
       free(buf);
       if (e == EACCES) { *out = mk_fs_err(FS_PERMISSION_DENIED); return 0; }
-      if (e == ENOENT) return 1;
+      if (e == ENOENT) return EAGAIN;
       *out = mk_io_err(e);
       return 0;
     }
@@ -270,14 +270,17 @@ static int walk_deep_cwd(lean_obj_res *out) {
       *out = mk_io_err(e);
       return 0;
     }
-    int use_dino = (cur_st.st_dev == par_st.st_dev);
+    int same_dev = (cur_st.st_dev == par_st.st_dev);
+    int use_dino = same_dev;
     int found = 0;
+    int dino_eacces = 0;
+    int dino_err = 0;
     int saw_eacces = 0;
+    int first_err = 0;
     for (int pass = 0; pass < 2 && !found; pass++) {
       if (pass == 1) {
         if (!use_dino) break;
         use_dino = 0;
-        saw_eacces = 0;
         rewinddir(dir);
       }
       for (;;) {
@@ -285,10 +288,11 @@ static int walk_deep_cwd(lean_obj_res *out) {
         struct dirent *de = readdir(dir);
         if (de == NULL) {
           int re = errno;
-          if (re == 0 || re == ENOENT) break;
+          if (re == 0) break;
           (void)closedir(dir);
           close_ignore(cur_fd);
           free(buf);
+          if (re == ENOENT) return EAGAIN;
           *out = mk_io_err(re);
           return 0;
         }
@@ -296,14 +300,22 @@ static int walk_deep_cwd(lean_obj_res *out) {
         if (use_dino && de->d_ino != cur_st.st_ino) continue;
         struct stat est;
         if (fstatat(dfd, de->d_name, &est, AT_SYMLINK_NOFOLLOW) != 0) {
+          if (use_dino) continue;
           int fe = errno;
-          if (fe == EACCES) { saw_eacces = 1; continue; }
           if (fe == ENOENT || fe == ENOTDIR) continue;
-          (void)closedir(dir);
-          close_ignore(cur_fd);
-          free(buf);
-          *out = mk_io_err(fe);
-          return 0;
+          int is_dino = same_dev && de->d_ino == cur_st.st_ino;
+          if (fe == EACCES) {
+            if (is_dino) dino_eacces = 1;
+            else saw_eacces = 1;
+            continue;
+          }
+          int pe = (fe > 0) ? fe : EIO;
+          if (is_dino) {
+            if (dino_err == 0) dino_err = pe;
+          } else if (first_err == 0) {
+            first_err = pe;
+          }
+          continue;
         }
         if (S_ISDIR(est.st_mode) && est.st_dev == cur_st.st_dev && est.st_ino == cur_st.st_ino) {
           size_t nlen = strlen(de->d_name);
@@ -331,8 +343,10 @@ static int walk_deep_cwd(lean_obj_res *out) {
       (void)closedir(dir);
       close_ignore(cur_fd);
       free(buf);
+      if (dino_eacces) { *out = mk_fs_err(FS_PERMISSION_DENIED); return 0; }
+      if (dino_err != 0) return dino_err;
       if (saw_eacces) { *out = mk_fs_err(FS_PERMISSION_DENIED); return 0; }
-      return 1;
+      return first_err != 0 ? first_err : EAGAIN;
     }
     int next_fd = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
     if (next_fd < 0) {
@@ -356,6 +370,7 @@ static int walk_deep_cwd(lean_obj_res *out) {
 }
 
 LEAN_EXPORT lean_obj_res leanswe_fs_cwd(void) {
+  int retry_err = EAGAIN;
   for (int attempt = 0; ; attempt++) {
     char sbuf[FS_PATH_LIMIT];
     long n = syscall(SYS_getcwd, sbuf, sizeof(sbuf));
@@ -371,10 +386,11 @@ LEAN_EXPORT lean_obj_res leanswe_fs_cwd(void) {
     if (se == ENOENT) return mk_fs_err(FS_NOT_FOUND);
     if (se == EACCES) return mk_fs_err(FS_PERMISSION_DENIED);
     if (se != ENAMETOOLONG && se != ERANGE) return mk_io_err(se);
-    if (attempt == FS_CWD_MAX_RETRIES) return mk_io_err(EAGAIN);
+    if (attempt == FS_CWD_MAX_RETRIES) return mk_io_err(retry_err);
 
     lean_obj_res res = NULL;
-    if (walk_deep_cwd(&res) == 0) return res;
+    retry_err = walk_deep_cwd(&res);
+    if (retry_err == 0) return res;
   }
 }
 
