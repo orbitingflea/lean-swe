@@ -29,24 +29,27 @@ Invalid specification fields return `.error .invalidInput` before any allocation
 leaving world state unchanged. Post-validation errors map as follows: `E2BIG` and post-symlink
 `ENAMETOOLONG` to `.invalidInput`; `ENOENT` to `.notFound`; `EACCES` (and `EISDIR` on `execve(2)`)
 to `.permissionDenied`; `ENOTDIR` to `.notDir`; `ENOEXEC`, corrupt-ELF `EINVAL`, and `ELIBBAD` on
-`execve(2)` to `.notExecutable`; `ELOOP` to `.symlinkLoop`. On Linux `5.0+` (when byte-exact
-`bprm->argmin` argument stack limits took effect; 32-bit, 64-bit, and 32-bit compat on 64-bit
-kernels) with `PAGE_SIZE` in `{4096, 16384, 65536}`, for direct execution passing `program`, an
-open file descriptor (`/dev/fd/%d` or `/proc/self/fd/%d`), or a relative path of length at most
-`program.size` (via `execveat(2)` `/dev/fd/%d/%s` or `/proc/self/fd/%d/%s`), pre-exec argument and
-environment copying does not fail with `E2BIG` when all three conditions hold, where `effEnv` is
-the effective environment (`env = some pairs`, or filtered inherited `environ` when `env = none`):
+`execve(2)` to `.notExecutable`; `ELOOP` to `.symlinkLoop`. On Linux `4.13+` with downward-growing
+stacks (`x86_64` and `aarch64`, 4-byte or 8-byte pointers, excluding `CONFIG_STACK_GROWSUP`) and
+`PAGE_SIZE` in `{4096, 16384, 65536}`, pre-exec argument and environment copying does not fail
+with `E2BIG` for any valid `execve(2)` or `execveat(2)` path encoding when all three conditions
+hold, where `effEnv` is the effective environment (`env = some pairs`, or filtered inherited
+`environ` when `env = none`):
 (1) every string including its NUL terminator (`program.size + 1`, each `a.size + 1`, and each
 `k.size + v.size + 2`) is at most `32 * PAGE_SIZE` (`MAX_ARG_STRLEN`);
-(2) `strBytes + count * 8 <= argLimit`, where
-`strBytes = (program.size + 1) + sum(a.size + 1) + sum(k.size + v.size + 2) + program.size + 32`,
-`count = 1 + args.size + effEnv.size`, and `argLimit` is `6291456` when the soft `RLIMIT_STACK`
-limit `rlim_cur` is unlimited and `max(min(floor(rlim_cur / 4), 6291456), 131072)` otherwise
-(integer floor division); and
+(2) `stackBytes + count * 8 + PAGE_SIZE <= argLimit`, where
+`stackBytes = (program.size + 1) + sum(a.size + 1) + sum(k.size + v.size + 2) + 4128 + 64`
+(`4128` bytes bounds any kernel filename string up to
+`/proc/thread-self/fd/<INT_MAX>/<4095-byte-path>\0`, and `64` bytes covers initial stack slot and
+alignment slack), `count = 1 + args.size + effEnv.size`, `PAGE_SIZE` absorbs page-rounded VMA
+accounting on Linux `4.13` through `4.20`, and `argLimit` is `6291456` when the soft
+`RLIMIT_STACK` limit `rlim_cur` is unlimited and `max(min(floor(rlim_cur / 4), 6291456), 131072)`
+otherwise (integer floor division); and
 (3) when `rlim_cur` is finite,
-`strBytes + 8 <= max(PAGE_SIZE, rlim_cur - (rlim_cur mod PAGE_SIZE))`, so the copy fits either in
-Linux's initial single stack page without expansion or in whole pages within `rlim_cur`. Pre-`5.0`
-kernels (EOL) and `/proc/thread-self/fd/%d/%s` paths are out of scope. Calls violating any
+`stackBytes <= max(PAGE_SIZE, rlim_cur - (rlim_cur mod PAGE_SIZE))`, so the copy fits either in
+the initial single stack page without expansion or in whole pages within `rlim_cur` (on
+`4096`-byte pages with `rlim_cur < 8192`, fixed headroom exceeds one page, so this condition is
+false). Pre-`4.13` kernels and `CONFIG_STACK_GROWSUP` are out of scope. Calls violating any
 condition may either execute normally or return `.error .invalidInput`, leaving world state
 unchanged. Below this bound, `run` can still return `.error .invalidInput` from loader-phase
 `E2BIG` during interpreter rewriting for `#!` scripts or `binfmt_misc`.
