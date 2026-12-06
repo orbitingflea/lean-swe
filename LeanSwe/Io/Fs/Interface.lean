@@ -16,9 +16,11 @@ Invalid paths or targets return `.error .invalidInput` with unchanged filesystem
 resolution allows at most `40` total symbolic link expansions per path argument (`rename` enforces
 this limit independently on `src` and `dst`); exceeding `40` expansions returns
 `.error .symlinkLoop`. Permission checks follow effective UID, effective GID, supplementary groups,
-and host `fs.protected_symlinks` (checked on trailing symlink expansion), `fs.protected_regular`,
-and `fs.protected_fifos` sysctls (`writeFile` opens with `O_CREAT`, applying sticky-directory open
-restrictions to existing entries). When multiple modeled error conditions hold simultaneously on an
+and host `fs.protected_symlinks` (enforced on trailing symlink expansion, and permitted to deny
+non-trailing or parent symlink expansion), `fs.protected_regular`, and `fs.protected_fifos` sysctls
+(`writeFile` opens with `O_CREAT`, applying sticky-directory open restrictions to existing entries,
+including non-FIFO special files in world-writable sticky directories even when
+`fs.protected_fifos = 0`). When multiple modeled error conditions hold simultaneously on an
 operation, any applicable `FsError` may be returned without a fixed check order.
 
 Modeled outcomes return `Except FsError`. Fatal host, quota, mount, and link-limit errors
