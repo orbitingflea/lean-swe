@@ -80,7 +80,7 @@ structure ExecCall where
 
 inductive ExecPlan where
   | loadErr (allowed : List ProcessError)
-  | exec (accept : RunResult → World → Bool)
+  | exec (accept : RunResult → World → Bool) (mayLoadErr : List ProcessError := [])
 
 instance : Inhabited ExecPlan := ⟨.loadErr []⟩
 
@@ -136,24 +136,16 @@ private def resolveFollow (w : World) (m : Fs.Model.HostMeta) (raw : ByteArray) 
     | .missing _ _ _ req mp => .fail (failWith w m req [.notFound] (mayProtErrs mp))
     | .found target trail req mp => .ok target trail req (mayProtErrs mp)
 
-def isTooBig (em : ExecMeta) (spec : RunSpec) (effEnv : Array EnvEntry) : Bool :=
-  let argc := 1 + spec.args.size
-  let envc := effEnv.size
+def mayBeTooBig (em : ExecMeta) (spec : RunSpec) (effEnv : Array EnvEntry) : Bool :=
   let progNul := spec.program.size + 1
   let argBytes := spec.args.foldl (init := 0) fun acc a => acc + a.size + 1
   let envBytes := effEnv.foldl (init := 0) fun acc e => acc + e.key.size + e.value.size + 2
-  let strBytes := 2 * progNul + argBytes + envBytes
-  let maxArg := spec.args.foldl (init := progNul) fun acc a => max acc (a.size + 1)
-  let maxStr := effEnv.foldl (init := maxArg) fun acc e => max acc (e.key.size + e.value.size + 2)
-  let ptrBytes := (argc + envc) * 8
-  let stackLimit := match em.rlimStack with
-    | none => 6291456
-    | some r => max (min 6291456 (r / 4)) 131072
-  let vmaBytes := ((strBytes + 8 + em.pageSize - 1) / em.pageSize) * em.pageSize
-  let smallStack := match em.rlimStack with
-    | none => false
-    | some r => vmaBytes > em.pageSize && vmaBytes > r
-  maxStr > 32 * em.pageSize || ptrBytes + strBytes > stackLimit || smallStack
+  let count := 1 + spec.args.size + effEnv.size
+  let needed := progNul + argBytes + envBytes + count * 8 + 4128 + em.pageSize
+  let budget := match em.rlimStack with
+    | none => 131072
+    | some r => min r 131072
+  needed > budget
 
 def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
     (out : Except ProcessError RunResult) (w' : World) : Bool :=
@@ -185,14 +177,14 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
         | .error allowed => acceptErr allowed
         | .ok (childCwd, childHost, may1) =>
           let effEnv := effectiveEnv self spec
-          let tooBig := isTooBig em spec effEnv
-          let bigMay : List ProcessError := if tooBig then [.invalidInput] else []
+          let bigMay : List ProcessError :=
+            if mayBeTooBig em spec effEnv then [.invalidInput] else []
           match resolveFollow w em.fs spec.program with
           | .fail allowed => acceptErr (mergeErrs (mergeErrs allowed may1) bigMay)
           | .ok target trail req may2 =>
-            let may12 := mergeErrs may1 may2
+            let mayExec := mergeErrs (mergeErrs may1 may2) bigMay
             let failProg (es : List FsError) : Bool :=
-              acceptErr (failWith w em.fs req es (mergeErrs may12 bigMay))
+              acceptErr (failWith w em.fs req es mayExec)
             match w.fs.nodes.get? target with
             | some (.file data mode) =>
               if trail then failProg [.notDir]
@@ -203,11 +195,9 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                 let must := mapFsErrs (Fs.Model.flushPerms w em.fs req
                   (if denied then [.permissionDenied] else []))
                 if !must.isEmpty then
-                  acceptErr (mergeErrs must (mergeErrs may12 bigMay))
-                else if tooBig then
-                  acceptErr (pushErr may12 .invalidInput)
+                  acceptErr (mergeErrs must mayExec)
                 else if data.isEmpty then
-                  acceptErr (pushErr may12 .notExecutable)
+                  acceptErr (pushErr mayExec .notExecutable)
                 else
                   let call : ExecCall := {
                     fs := w.fs
@@ -221,10 +211,10 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                     stdin := spec.stdin
                   }
                   match oracle call with
-                  | .loadErr allowed => acceptErr (mergeErrs allowed may12)
-                  | .exec accept =>
+                  | .loadErr allowed => acceptErr (mergeErrs allowed mayExec)
+                  | .exec accept mayLoad =>
                     match out with
-                    | .error e => worldEq w w' && may12.contains e
+                    | .error e => worldEq w w' && (mergeErrs mayExec mayLoad).contains e
                     | .ok r => validExitStatus r.status && World.externalStep w w' && accept r w'
             | some (.dir _) => failProg [.permissionDenied]
             | some (.symlink _) => failProg [.symlinkLoop]

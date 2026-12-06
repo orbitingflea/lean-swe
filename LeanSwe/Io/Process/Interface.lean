@@ -26,11 +26,21 @@ already has a process-directed `SIGPIPE` pending skips draining and can retain a
 thread-directed `SIGPIPE` queued on `EPIPE`. A pre-existing thread-directed `SIGPIPE` coalesces.
 
 Invalid specification fields return `.error .invalidInput` before any allocation or syscall,
-leaving world state unchanged. Post-validation errors map as follows: `E2BIG` (bounded by host
-`PAGE_SIZE`, `MAX_ARG_STRLEN = 32 * PAGE_SIZE`, and `RLIMIT_STACK`) and post-symlink `ENAMETOOLONG`
-to `.invalidInput`; `ENOENT` to `.notFound`; `EACCES` (and `EISDIR` on `execve(2)`) to
-`.permissionDenied`; `ENOTDIR` to `.notDir`; `ENOEXEC`, corrupt-ELF `EINVAL`, and `ELIBBAD` on
-`execve(2)` to `.notExecutable`; `ELOOP` to `.symlinkLoop`.
+leaving world state unchanged. Post-validation errors map as follows: `E2BIG` and post-symlink
+`ENAMETOOLONG` to `.invalidInput`; `ENOENT` to `.notFound`; `EACCES` (and `EISDIR` on `execve(2)`)
+to `.permissionDenied`; `ENOTDIR` to `.notDir`; `ENOEXEC`, corrupt-ELF `EINVAL`, and `ELIBBAD` on
+`execve(2)` to `.notExecutable`; `ELOOP` to `.symlinkLoop`. On 32-bit and 64-bit Linux (including
+32-bit compat on 64-bit kernels) with `PAGE_SIZE >= 4096`, pre-exec argument and environment
+copying does not fail with `E2BIG` when
+`(program.size + 1) + sum(a.size + 1) + sum(k.size + v.size + 2) + (1 + args.size + effEnv.size) * 8 + 4128 + PAGE_SIZE <= budget`,
+where `budget` is `131072` when the soft `RLIMIT_STACK` limit `rlim_cur` is unlimited and
+`min(rlim_cur, 131072)` otherwise, and `effEnv` is the effective environment (`env = some pairs`,
+or filtered inherited `environ` when `env = none`). Because `PAGE_SIZE >= 4096`, this bound also
+keeps every individual string strictly below `MAX_ARG_STRLEN = 32 * PAGE_SIZE`. Larger calls and
+calls under a soft `RLIMIT_STACK` limit `rlim_cur` below `4128 + PAGE_SIZE + 10` may either
+execute normally or return `.error .invalidInput`, leaving world state unchanged. Below this
+bound, `run` can still return `.error .invalidInput` from loader-phase `E2BIG` during interpreter
+rewriting for `#!` scripts or `binfmt_misc`.
 
 Fatal host errors (`ENOMEM`, `EAGAIN`, `EMFILE`, `ENFILE`, `EIO`, `ETXTBSY`, `EFAULT`, `ECHILD`,
 `poll(2)` or `pthread_sigmask(3)` failures, child descriptor setup errors, truncated or oversized
