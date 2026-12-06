@@ -2023,9 +2023,38 @@ private def runNsMount (nsRoot : ByteArray) : IO UInt32 := do
 private def parseDecNat? (tok : String) : Option Nat :=
   if !tok.isEmpty && tok.toList.all Char.isDigit then tok.toNat? else none
 
-private def idMapCovers (path : String) (maxId : Nat) : IO Bool := do
-  let raw? ← try pure (some (← IO.FS.readFile path)) catch _ => pure none
-  let some raw := raw? | return false
+private def rangesCover (ranges : Array (Nat × Nat)) (maxId : Nat) : Bool := Id.run do
+  let sorted := ranges.qsort fun a b => a.1 < b.1
+  let mut covered : Nat := 0
+  for (lo, len) in sorted do
+    if len == 0 then continue
+    if lo > covered then return false
+    let hi := lo + len
+    if hi > covered then
+      covered := hi
+      if covered > maxId then return true
+  pure false
+
+private def procEntryExists? (p : String) (follow : Bool := false) : IO (Option Bool) := do
+  try
+    discard <| if follow then System.FilePath.metadata p else System.FilePath.symlinkMetadata p
+    pure (some true)
+  catch
+    | .noFileOrDirectory .. => pure (some false)
+    | _ => pure none
+
+private def idMapCovers (path : String) (maxId : Nat)
+    (statusPath : String := "/proc/self/status")
+    (userNsPath : String := "/proc/self/ns/user") : IO Bool := do
+  let raw ← try
+    IO.FS.readFile path
+  catch
+    | .noFileOrDirectory .. =>
+      let missingMap := (← procEntryExists? path) == some false
+      let hasStatus := (← procEntryExists? statusPath true) == some true
+      let noUserNs := (← procEntryExists? userNsPath) == some false
+      return missingMap && hasStatus && noUserNs && maxId < 4294967295
+    | _ => return false
   let mut ranges : Array (Nat × Nat) := #[]
   for line in raw.splitOn "\n" do
     let toks := (((line.splitOn " ").flatMap (·.splitOn "\t")).flatMap (·.splitOn "\r")).filter
@@ -2037,8 +2066,7 @@ private def idMapCovers (path : String) (maxId : Nat) : IO Bool := do
         | return false
       ranges := ranges.push (lo, len)
     | _ => return false
-  pure <| (List.range (maxId + 1)).all fun i =>
-    ranges.any fun (lo, len) => lo <= i && i < lo + len
+  pure (rangesCover ranges maxId)
 
 private inductive FixtureKind where
   | file (data : ByteArray) (mode : UInt32)
@@ -2057,30 +2085,38 @@ private def mkFixture (rootAbs : AbsPath) (spec : FixtureSpec) : IO Bool := do
   let abs : AbsPath := ⟨rootAbs.segments ++ spec.rel.map b⟩
   let p := renderAbsPath abs
   let tag := ".".intercalate spec.rel
-  let expectOk (opName : String) (res : Except FsError Unit) : IO Unit := do
+  let expectOrDenied (opName : String) (res : Except FsError Unit) : IO Bool := do
     match res with
-    | .ok () => pure ()
+    | .ok () => pure true
+    | .error .permissionDenied => pure false
     | .error e => throw (IO.userError s!"ns.mu.setup.{opName}.{tag}: {repr e}")
+  let setMode (mode : UInt32) : IO Bool := do
+    if !(← expectOrDenied "chmod" (← chmod p mode)) then return false
+    if (mode &&& 0o6000) != 0 then
+      match ← rawLstatMeta p with
+      | some (md, _, _) => return md == mode
+      | none => return false
+    pure true
   match spec.kind with
   | .file data mode =>
-    expectOk "write" (← writeFile p data)
+    if !(← expectOrDenied "write" (← writeFile p data)) then return false
     if !(← rawLchown p spec.uid spec.gid) then return false
-    expectOk "chmod" (← chmod p mode)
+    if !(← setMode mode) then return false
   | .dir mode =>
-    expectOk "mkdir" (← mkdir p)
+    if !(← expectOrDenied "mkdir" (← mkdir p)) then return false
     if !(← rawLchown p spec.uid spec.gid) then return false
-    expectOk "chmod" (← chmod p mode)
+    if !(← setMode mode) then return false
   | .mountDir mode =>
-    expectOk "mkdir" (← mkdir p)
+    if !(← expectOrDenied "mkdir" (← mkdir p)) then return false
     if !(← rawMountTmpfs p mode) then return false
     if !(← rawLchown p spec.uid spec.gid) then return false
-    expectOk "chmod" (← chmod p mode)
+    if !(← setMode mode) then return false
   | .fifo mode =>
     assertTrue s!"ns.mu.setup.mkfifo.{tag}" (← rawMkfifo p mode)
     if !(← rawLchown p spec.uid spec.gid) then return false
-    expectOk "chmod" (← chmod p mode)
+    if !(← setMode mode) then return false
   | .symlink target =>
-    expectOk "symlink" (← symlink target p)
+    if !(← expectOrDenied "symlink" (← symlink target p)) then return false
     if !(← rawLchown p spec.uid spec.gid) then return false
   pure true
 
@@ -2251,9 +2287,6 @@ def probeMain (args : List String) : IO UInt32 := do
   | ["multiuid", rootStr] => runNsMultiUid (b rootStr)
   | _ => throw (IO.userError s!"unexpected fs probe args: {repr args}")
 
-private def hasSub (s sub : String) : Bool :=
-  sub.isEmpty || (s.splitOn sub).length > 1
-
 private def cLocaleEnv : Array (String × Option String) :=
   #[("LC_ALL", some "C"), ("LANGUAGE", none)]
 
@@ -2268,91 +2301,103 @@ private def fmtProcOut (out : IO.Process.Output) : String :=
   if parts.isEmpty then "(no output)" else " ".intercalate parts
 
 private def pingSkipReason? (allowSubid : Bool) (out : IO.Process.Output) : Option String :=
-  if !out.stdout.isEmpty then
+  let skippable := out.exitCode == 1 ||
+    (allowSubid && (out.exitCode == 126 || out.exitCode == 127))
+  if !out.stdout.isEmpty || !skippable then
     none
   else
     let lines := (out.stderr.splitOn "\n").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     if lines.isEmpty then
       none
     else
-      let permErr (l : String) : Bool :=
-        [": Operation not permitted", ": Permission denied", ": Function not implemented",
-          ": No space left on device", ": Too many users"].any (hasSub l)
-      let isUsernsSkip (l : String) : Bool :=
-        l.startsWith "unshare: " && !hasSub l "failed to execute " && !hasSub l "/etc/sub" &&
-          (permErr l || hasSub l "unshare failed: Invalid argument" ||
-            ((hasSub l "failed to write " || hasSub l "write failed ") &&
-              hasSub l ": Invalid argument"))
-      let isSubidSkip (l : String) : Bool :=
-        (l.startsWith "unshare: no line matching user " &&
-          (hasSub l "/etc/subuid" || hasSub l "/etc/subgid")) ||
-        ((l.startsWith "unshare: could not open '/etc/subuid': " ||
-            l.startsWith "unshare: could not open '/etc/subgid': ") &&
-          (l.endsWith ": No such file or directory" || l.endsWith ": Permission denied")) ||
-        (l.startsWith "unshare: you (user " && hasSub l "don't exist") ||
-        ((l.startsWith "newuidmap: " || l.startsWith "newgidmap: ") &&
-          (permErr l || hasSub l " not allowed" ||
-            l.endsWith ": cannot open /etc/subuid: No such file or directory" ||
-            l.endsWith ": cannot open /etc/subgid: No such file or directory" ||
-            l.endsWith ": Could not set caps"))
-      let isHelperPfx (l : String) : Bool :=
-        l.startsWith "unshare: failed to execute newuidmap: " ||
-        l.startsWith "unshare: failed to execute newgidmap: "
-      let ok := match out.exitCode with
-        | 1 => lines.all fun l => isUsernsSkip l || (allowSubid && isSubidSkip l)
-        | 127 => allowSubid && lines.all fun l =>
-            isHelperPfx l && l.endsWith ": No such file or directory"
-        | 126 => allowSubid && lines.all fun l =>
-            isHelperPfx l &&
-              (l.endsWith ": Permission denied" || l.endsWith ": Operation not permitted")
-        | _ => false
-      if ok then some ("; ".intercalate lines) else none
+      some ("; ".intercalate lines)
 
-private def runNsLayer (probe mode : String) (flags : Array String)
-    (allowSubid requireNs : Bool) : IO Bool := do
-  let skipOrThrow (reason : String) (ret : Bool) : IO Bool := do
-    if requireNs then
-      throw (IO.userError s!"fs ns {mode} required but skipped: {reason}")
-    IO.eprintln s!"fs ns {mode} skipped: {reason}"
-    pure ret
-  let ping? ← try
+private structure NsCandidate where
+  flags : Array String
+  allowSubid : Bool
+
+private inductive PingResult where
+  | ok
+  | noUnshare
+  | skip (reason : String)
+
+private def pingNs (probe mode : String) (cand : NsCandidate) : IO PingResult := do
+  let out? ← try
     let out ← IO.Process.output {
       cmd := "unshare"
-      args := flags ++ #["--", probe, "ping"]
+      args := cand.flags ++ #["--", probe, "ping"]
       env := cLocaleEnv
     }
     pure (some out)
   catch
     | .noFileOrDirectory .. => pure none
     | e => throw e
-  let some ping := ping? | return ← skipOrThrow "unshare not found" false
-  if ping.exitCode != 0 then
-    if let some reason := pingSkipReason? allowSubid ping then
-      return ← skipOrThrow reason false
-    throw (IO.userError s!"fs ns {mode} ping failed exit={ping.exitCode}: {fmtProcOut ping}")
-  let nsRoot ← rawMkdtemp
-  try
-    let some rootStr := String.fromUTF8? nsRoot
-      | return ← skipOrThrow "sandbox path is not valid UTF-8" false
-    let r ← IO.Process.output {
-      cmd := "unshare"
-      args := flags ++ #["--", probe, mode, rootStr]
-      env := cLocaleEnv
-    }
-    if r.exitCode == 0 then return true
-    if r.exitCode == 77 then
-      return ← skipOrThrow s!"probe exit 77 ({fmtProcOut r})" true
-    throw (IO.userError s!"fs ns {mode} probe failed exit={r.exitCode}: {fmtProcOut r}")
-  finally
-    rawRmtree nsRoot
+  let some out := out? | return .noUnshare
+  if out.exitCode == 0 then
+    pure .ok
+  else if let some reason := pingSkipReason? cand.allowSubid out then
+    pure (.skip reason)
+  else
+    throw (IO.userError s!"fs ns {mode} ping failed exit={out.exitCode}: {fmtProcOut out}")
+
+private def runNsLayer (probe mode : String) (cands : List NsCandidate)
+    (requireNs : Bool) : IO Bool := do
+  let mut reasons : Array String := #[]
+  let mut sawProbe77 := false
+  for cand in cands do
+    match ← pingNs probe mode cand with
+    | .noUnshare =>
+      reasons := reasons.push "unshare not found"
+      break
+    | .skip reason =>
+      reasons := reasons.push reason
+    | .ok =>
+      let nsRoot ← rawMkdtemp
+      let mut stopLoop := false
+      try
+        match String.fromUTF8? nsRoot with
+        | none =>
+          reasons := reasons.push "sandbox path is not valid UTF-8"
+          stopLoop := true
+        | some rootStr =>
+          let r ← IO.Process.output {
+            cmd := "unshare"
+            args := cand.flags ++ #["--", probe, mode, rootStr]
+            env := cLocaleEnv
+          }
+          if r.exitCode == 0 then return true
+          if r.exitCode == 77 then
+            sawProbe77 := true
+            reasons := reasons.push s!"probe exit 77 ({fmtProcOut r})"
+          else
+            throw (IO.userError s!"fs ns {mode} probe failed exit={r.exitCode}: {fmtProcOut r}")
+      finally
+        rawRmtree nsRoot
+      if stopLoop then break
+  let summary := if reasons.isEmpty then "no candidates" else " | ".intercalate reasons.toList
+  if requireNs then
+    throw (IO.userError s!"fs ns {mode} required but skipped: {summary}")
+  IO.eprintln s!"fs ns {mode} skipped: {summary}"
+  pure sawProbe77
 
 private def runNsParent (requireNs : Bool) : IO Unit := do
   let probe := ((← IO.appDir) / "leanswe-fs-probe").toString
   let selfPing ← IO.Process.output { cmd := probe, args := #["ping"] }
   assertTrue s!"fs probe ping failed exit={selfPing.exitCode}" (selfPing.exitCode == 0)
-  if ← runNsLayer probe "mount" #["-rm"] false requireNs then
-    discard <| runNsLayer probe "multiuid"
-      #["-rm", "--map-users=auto", "--map-groups=auto"] true requireNs
+  let (euid, _, _) ← rawGetCreds
+  let mOnly : NsCandidate := ⟨#["-m", "--propagation", "private"], false⟩
+  let rmUser : NsCandidate := ⟨#["-rm"], false⟩
+  let rmAuto : NsCandidate := ⟨#["-rm", "--map-users=auto", "--map-groups=auto"], true⟩
+  let mountCands := if euid == 0 then [mOnly, rmUser] else [rmUser]
+  let multiCands ←
+    if euid == 0 then
+      let hasIds := (← idMapCovers "/proc/self/uid_map" 2) &&
+        (← idMapCovers "/proc/self/gid_map" 3)
+      pure (if hasIds then [mOnly, rmAuto] else [rmAuto])
+    else
+      pure [rmAuto]
+  if ← runNsLayer probe "mount" mountCands requireNs then
+    discard <| runNsLayer probe "multiuid" multiCands requireNs
 
 private def runFs (seed : UInt64) (steps : Nat) : IO Unit := do
   let requireNs ← fsRequireNs
