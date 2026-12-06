@@ -58,6 +58,12 @@ private opaque rawMountTmpfs (path : @& ByteArray) (mode : UInt32) : IO Bool
 @[extern "leanswe_fuzz_fs_bind_mount"]
 private opaque rawBindMount (src dst : @& ByteArray) : IO Bool
 
+@[extern "leanswe_fuzz_fs_lchown"]
+private opaque rawLchown (path : @& ByteArray) (uid gid : UInt32) : IO Bool
+
+@[extern "leanswe_fuzz_fs_drop_creds"]
+private opaque rawDropCreds (uid gid : UInt32) (groups : @& Array UInt32) : IO Bool
+
 private abbrev Env := World × HostMeta
 
 private def b (s : String) : ByteArray := s.toUTF8
@@ -2010,34 +2016,263 @@ private def runNsMount (nsRoot : ByteArray) : IO UInt32 := do
   discard <| execExpectAny "ns.busy.ren_m1_self" env (.rename m1 m1) [.unit, .err .busy]
   pure 0
 
+private def parseDecNat? (tok : String) : Option Nat :=
+  if !tok.isEmpty && tok.toList.all Char.isDigit then tok.toNat? else none
+
+private def idMapCovers (path : String) (maxId : Nat) : IO Bool := do
+  let raw? ← try pure (some (← IO.FS.readFile path)) catch _ => pure none
+  let some raw := raw? | return false
+  let mut ranges : Array (Nat × Nat) := #[]
+  for line in raw.splitOn "\n" do
+    let toks := (((line.splitOn " ").flatMap (·.splitOn "\t")).flatMap (·.splitOn "\r")).filter
+      (!·.isEmpty)
+    if toks.isEmpty then continue
+    match toks with
+    | [sIn, sOut, sLen] =>
+      let (some lo, some _, some len) := (parseDecNat? sIn, parseDecNat? sOut, parseDecNat? sLen)
+        | return false
+      ranges := ranges.push (lo, len)
+    | _ => return false
+  pure <| (List.range (maxId + 1)).all fun i =>
+    ranges.any fun (lo, len) => lo <= i && i < lo + len
+
+private inductive FixtureKind where
+  | file (data : ByteArray) (mode : UInt32)
+  | dir (mode : UInt32)
+  | mountDir (mode : UInt32)
+  | fifo (mode : UInt32)
+  | symlink (target : ByteArray)
+
+private structure FixtureSpec where
+  rel : List String
+  uid : UInt32
+  gid : UInt32
+  kind : FixtureKind
+
+private def mkFixture (rootAbs : AbsPath) (spec : FixtureSpec) : IO Bool := do
+  let abs : AbsPath := ⟨rootAbs.segments ++ spec.rel.map b⟩
+  let p := renderAbsPath abs
+  let tag := ".".intercalate spec.rel
+  let expectOk (opName : String) (res : Except FsError Unit) : IO Unit := do
+    match res with
+    | .ok () => pure ()
+    | .error e => throw (IO.userError s!"ns.mu.setup.{opName}.{tag}: {repr e}")
+  match spec.kind with
+  | .file data mode =>
+    expectOk "write" (← writeFile p data)
+    if !(← rawLchown p spec.uid spec.gid) then return false
+    expectOk "chmod" (← chmod p mode)
+  | .dir mode =>
+    expectOk "mkdir" (← mkdir p)
+    if !(← rawLchown p spec.uid spec.gid) then return false
+    expectOk "chmod" (← chmod p mode)
+  | .mountDir mode =>
+    expectOk "mkdir" (← mkdir p)
+    if !(← rawMountTmpfs p mode) then return false
+    if !(← rawLchown p spec.uid spec.gid) then return false
+    expectOk "chmod" (← chmod p mode)
+  | .fifo mode =>
+    assertTrue s!"ns.mu.setup.mkfifo.{tag}" (← rawMkfifo p mode)
+    if !(← rawLchown p spec.uid spec.gid) then return false
+    expectOk "chmod" (← chmod p mode)
+  | .symlink target =>
+    expectOk "symlink" (← symlink target p)
+    if !(← rawLchown p spec.uid spec.gid) then return false
+  pure true
+
+private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
+  if !(← idMapCovers "/proc/self/uid_map" 2) then return 77
+  if !(← idMapCovers "/proc/self/gid_map" 3) then return 77
+  let some rootAbs := parseCanonical? nsRoot | throw (IO.userError "ns.mu: bad root path")
+  if !(← rawMountTmpfs nsRoot 0o755) then return 77
+  assertTrue "ns.mu.cd0" (← rawChdir nsRoot)
+  discard <| rawSetUmask 0o000
+  let tgtF := join nsRoot (b "tgt_f")
+  let tgtD := join nsRoot (b "tgt_d")
+  let fixtures : List FixtureSpec := [
+    ⟨["f_own_deny"], 1, 1, .file (b "a") 0o077⟩,
+    ⟨["f_egrp_ok"], 2, 1, .file (b "b") 0o040⟩,
+    ⟨["f_egrp_deny"], 2, 1, .file (b "c") 0o007⟩,
+    ⟨["f_sgrp_ok"], 2, 3, .file (b "d") 0o040⟩,
+    ⟨["f_sgrp_deny"], 2, 3, .file (b "e") 0o007⟩,
+    ⟨["f_oth_ok"], 2, 2, .file (b "f") 0o004⟩,
+    ⟨["f_oth_deny"], 2, 2, .file (b "g") 0o770⟩,
+    ⟨["f_nonown_w"], 2, 1, .file (b "h") 0o666⟩,
+    ⟨["d_sgrp_rx"], 2, 3, .dir 0o050⟩,
+    ⟨["d_sgrp_rx", "x"], 2, 3, .file (b "x") 0o040⟩,
+    ⟨["d_sgrp_rwx"], 2, 3, .dir 0o070⟩,
+    ⟨["ch_fg_f"], 1, 2, .file ByteArray.empty 0o644⟩,
+    ⟨["ch_fg_d"], 1, 2, .dir 0o755⟩,
+    ⟨["ch_sg_f"], 1, 3, .file ByteArray.empty 0o644⟩,
+    ⟨["ch_eg_f"], 1, 1, .file ByteArray.empty 0o644⟩,
+    ⟨["sg_fg"], 2, 2, .dir 0o2777⟩,
+    ⟨["tgt_f"], 0, 0, .file (b "hi") 0o644⟩,
+    ⟨["tgt_d"], 0, 0, .dir 0o755⟩,
+    ⟨["tgt_d", "c"], 0, 0, .file (b "hi") 0o644⟩,
+    ⟨["st_ww"], 0, 0, .dir 0o1777⟩,
+    ⟨["st_ww", "del_f2"], 2, 2, .file (b "u2") 0o666⟩,
+    ⟨["st_ww", "del_d2"], 2, 2, .dir 0o777⟩,
+    ⟨["st_ww", "del_s2"], 2, 2, .symlink tgtF⟩,
+    ⟨["st_ww", "del_f1"], 1, 1, .file (b "u1") 0o666⟩,
+    ⟨["st_ww", "ren_s1"], 1, 1, .file (b "r1") 0o666⟩,
+    ⟨["st_ww", "mp_u2"], 2, 2, .mountDir 0o755⟩,
+    ⟨["st_ww", "reg_u2"], 2, 2, .file (b "r2") 0o666⟩,
+    ⟨["st_ww", "reg_u0"], 0, 0, .file (b "r0") 0o666⟩,
+    ⟨["st_ww", "reg_u1"], 1, 1, .file (b "r1") 0o666⟩,
+    ⟨["st_ww", "fifo_u2"], 2, 2, .fifo 0o666⟩,
+    ⟨["st_ww", "fifo_u0"], 0, 0, .fifo 0o666⟩,
+    ⟨["st_ww", "sym_u2"], 2, 2, .symlink tgtF⟩,
+    ⟨["st_ww", "sym_u0"], 0, 0, .symlink tgtF⟩,
+    ⟨["st_ww", "sym_u1"], 1, 1, .symlink tgtF⟩,
+    ⟨["st_ww", "sym_d2"], 2, 2, .symlink tgtD⟩,
+    ⟨["st_own"], 1, 1, .dir 0o1777⟩,
+    ⟨["st_own", "f_u2"], 2, 2, .file (b "z") 0o666⟩,
+    ⟨["st_own", "d_u2"], 2, 2, .dir 0o777⟩,
+    ⟨["st_gw"], 0, 1, .dir 0o1770⟩,
+    ⟨["st_gw", "reg_u2"], 2, 2, .file (b "g2") 0o666⟩,
+    ⟨["st_gw", "fifo_u2"], 2, 2, .fifo 0o666⟩,
+    ⟨["st_gw", "sym_u2"], 2, 2, .symlink tgtF⟩
+  ]
+  for spec in fixtures do
+    if !(← mkFixture rootAbs spec) then return 77
+  discard <| rawSetUmask 0o022
+  if !(← rawDropCreds 1 1 #[3]) then return 77
+  if (← rawLstatMeta nsRoot).isNone then return 77
+  let creds ← rawGetCreds
+  assertTrue s!"ns.mu.creds got {repr creds}" (creds == (1, 1, #[3]))
+  let env0 ← initEnv nsRoot 0o022 creds
+  let mut nodes := env0.1.fs.nodes
+  let mut others := env0.2.others
+  let mut owners := env0.2.owners
+  let mut mounts := env0.2.mounts.insert rootAbs
+  for spec in fixtures do
+    let abs : AbsPath := ⟨rootAbs.segments ++ spec.rel.map b⟩
+    let p := renderAbsPath abs
+    let tag := ".".intercalate spec.rel
+    let some (md, uid, gid) ← rawLstatMeta p
+      | throw (IO.userError s!"ns.mu.meta.missing.{tag}")
+    assertTrue s!"ns.mu.meta.owner.{tag} got ({uid},{gid}) want ({spec.uid},{spec.gid})"
+      (uid == spec.uid && gid == spec.gid)
+    owners := owners.insert abs (uid, gid)
+    match spec.kind with
+    | .file data mode =>
+      assertTrue s!"ns.mu.meta.mode.{tag} got {md} want {mode}" (md == mode)
+      nodes := nodes.insert abs (.file data mode)
+    | .dir mode =>
+      assertTrue s!"ns.mu.meta.mode.{tag} got {md} want {mode}" (md == mode)
+      nodes := nodes.insert abs (.dir mode)
+    | .mountDir mode =>
+      assertTrue s!"ns.mu.meta.mode.{tag} got {md} want {mode}" (md == mode)
+      nodes := nodes.insert abs (.dir mode)
+      mounts := mounts.insert abs
+    | .fifo mode =>
+      assertTrue s!"ns.mu.meta.mode.{tag} got {md} want {mode}" (md == mode)
+      others := others.insert abs ⟨.fifo, mode⟩
+    | .symlink target =>
+      nodes := nodes.insert abs (.symlink target)
+  let mut env : Env := (
+    { env0.1 with fs := { env0.1.fs with nodes } },
+    { env0.2 with others, owners, mounts }
+  )
+  checkValid "ns.mu.init" env
+  let rel (segs : List String) : ByteArray := renderAbsPath ⟨rootAbs.segments ++ segs.map b⟩
+  env ← execExpect "ns.mu.dac.own_deny" env (.readFile (rel ["f_own_deny"])) (.err .permissionDenied)
+  env ← execExpect "ns.mu.dac.egrp_ok" env (.readFile (rel ["f_egrp_ok"])) (.bytes (b "b"))
+  env ← execExpect "ns.mu.dac.egrp_deny" env (.readFile (rel ["f_egrp_deny"])) (.err .permissionDenied)
+  env ← execExpect "ns.mu.dac.sgrp_ok" env (.readFile (rel ["f_sgrp_ok"])) (.bytes (b "d"))
+  env ← execExpect "ns.mu.dac.sgrp_deny" env (.readFile (rel ["f_sgrp_deny"])) (.err .permissionDenied)
+  env ← execExpect "ns.mu.dac.oth_ok" env (.readFile (rel ["f_oth_ok"])) (.bytes (b "f"))
+  env ← execExpect "ns.mu.dac.oth_deny" env (.readFile (rel ["f_oth_deny"])) (.err .permissionDenied)
+  env ← execExpect "ns.mu.dac.chmod_nonown" env (.chmod (rel ["f_nonown_w"]) 0o600) (.err .permissionDenied)
+  env ← execExpect "ns.mu.dac.sgrp_list" env (.listDir (rel ["d_sgrp_rx"])) (.entries #[b "x"])
+  env ← execExpect "ns.mu.dac.sgrp_read" env (.readFile (rel ["d_sgrp_rx", "x"])) (.bytes (b "x"))
+  env ← execExpect "ns.mu.dac.sgrp_w_deny" env (.writeFile (rel ["d_sgrp_rx", "n"]) (b "n")) (.err .permissionDenied)
+  env ← execExpect "ns.mu.dac.sgrp_mk_deny" env (.mkdir (rel ["d_sgrp_rx", "nd"])) (.err .permissionDenied)
+  env ← execExpect "ns.mu.dac.sgrp_w_ok" env (.writeFile (rel ["d_sgrp_rwx", "n"]) (b "n")) .unit
+  env ← execExpect "ns.mu.dac.sgrp_mk_ok" env (.mkdir (rel ["d_sgrp_rwx", "nd"])) .unit
+  env ← execExpect "ns.mu.sgid.ch_fg_f" env (.chmod (rel ["ch_fg_f"]) 0o2644) .unit
+  env ← execExpect "ns.mu.sgid.st_fg_f" env (.stat (rel ["ch_fg_f"])) (.info (.file 0 0o644))
+  env ← execExpect "ns.mu.sgid.ch_fg_d" env (.chmod (rel ["ch_fg_d"]) 0o2755) .unit
+  env ← execExpect "ns.mu.sgid.st_fg_d" env (.stat (rel ["ch_fg_d"])) (.info (.dir 0o755))
+  env ← execExpect "ns.mu.sgid.ch_sg_f" env (.chmod (rel ["ch_sg_f"]) 0o2644) .unit
+  env ← execExpect "ns.mu.sgid.st_sg_f" env (.stat (rel ["ch_sg_f"])) (.info (.file 0 0o2644))
+  env ← execExpect "ns.mu.sgid.ch_eg_f" env (.chmod (rel ["ch_eg_f"]) 0o2644) .unit
+  env ← execExpect "ns.mu.sgid.st_eg_f" env (.stat (rel ["ch_eg_f"])) (.info (.file 0 0o2644))
+  env ← execExpect "ns.mu.sgid.mk_file" env (.writeFile (rel ["sg_fg", "f"]) (b "k")) .unit
+  env ← execExpect "ns.mu.sgid.mk_dir" env (.mkdir (rel ["sg_fg", "d"])) .unit
+  env ← execExpect "ns.mu.sgid.mk_sym" env (.symlink (b "f") (rel ["sg_fg", "l"])) .unit
+  env ← execExpect "ns.mu.sticky.ul_f2" env (.unlink (rel ["st_ww", "del_f2"])) (.err .permissionDenied)
+  env ← execExpect "ns.mu.sticky.rm_d2" env (.rmdir (rel ["st_ww", "del_d2"])) (.err .permissionDenied)
+  env ← execExpect "ns.mu.sticky.ul_s2" env (.unlink (rel ["st_ww", "del_s2"])) (.err .permissionDenied)
+  env ← execExpect "ns.mu.sticky.ren_src" env (.rename (rel ["st_ww", "del_f2"]) (rel ["st_ww", "mv1"])) (.err .permissionDenied)
+  env ← execExpect "ns.mu.sticky.ren_dst" env (.rename (rel ["st_ww", "ren_s1"]) (rel ["st_ww", "del_f2"])) (.err .permissionDenied)
+  env ← execExpectAny "ns.mu.sticky.rm_mp" env (.rmdir (rel ["st_ww", "mp_u2"])) [.err .busy, .err .permissionDenied]
+  env ← execExpect "ns.mu.sticky.ul_f1" env (.unlink (rel ["st_ww", "del_f1"])) .unit
+  env ← execExpect "ns.mu.sticky.own_ul" env (.unlink (rel ["st_own", "f_u2"])) .unit
+  env ← execExpect "ns.mu.sticky.own_rm" env (.rmdir (rel ["st_own", "d_u2"])) .unit
+  env ← execExpect "ns.mu.prot.reg_ww_u2" env (.writeFile (rel ["st_ww", "reg_u2"]) (b "w"))
+    (if env.2.protectedRegular >= 1 then .err .permissionDenied else .unit)
+  env ← execExpect "ns.mu.prot.reg_gw_u2" env (.writeFile (rel ["st_gw", "reg_u2"]) (b "w"))
+    (if env.2.protectedRegular >= 2 then .err .permissionDenied else .unit)
+  env ← execExpect "ns.mu.prot.reg_ww_u0" env (.writeFile (rel ["st_ww", "reg_u0"]) (b "w")) .unit
+  env ← execExpect "ns.mu.prot.reg_ww_u1" env (.writeFile (rel ["st_ww", "reg_u1"]) (b "w")) .unit
+  for (tag, p, deny) in [
+    ("fifo_ww_u2", rel ["st_ww", "fifo_u2"], decide (env.2.protectedFifos >= 1)),
+    ("fifo_gw_u2", rel ["st_gw", "fifo_u2"], decide (env.2.protectedFifos >= 2)),
+    ("fifo_ww_u0", rel ["st_ww", "fifo_u0"], false)
+  ] do
+    let rfd ← rawOpenFifo p false
+    env ← try
+      execExpect s!"ns.mu.prot.{tag}" env (.writeFile p (b "w"))
+        (if deny then .err .permissionDenied else .err .invalidInput)
+    finally
+      rawCloseFd rfd
+  env ← execExpect "ns.mu.prot.sym_lstat" env (.lstat (rel ["st_ww", "sym_u2"])) (.info (.symlink tgtF.size))
+  env ← execExpect "ns.mu.prot.sym_rlink" env (.readLink (rel ["st_ww", "sym_u2"])) (.bytes tgtF)
+  env ← execExpect "ns.mu.prot.sym_stat_u2" env (.stat (rel ["st_ww", "sym_u2"]))
+    (if env.2.protectedSymlinks then .err .permissionDenied else .info (.file 2 0o644))
+  env ← execExpect "ns.mu.prot.sym_read_u2" env (.readFile (rel ["st_ww", "sym_u2"]))
+    (if env.2.protectedSymlinks then .err .permissionDenied else .bytes (b "hi"))
+  env ← execExpect "ns.mu.prot.sym_stat_u0" env (.stat (rel ["st_ww", "sym_u0"])) (.info (.file 2 0o644))
+  env ← execExpect "ns.mu.prot.sym_stat_u1" env (.stat (rel ["st_ww", "sym_u1"])) (.info (.file 2 0o644))
+  env ← execExpect "ns.mu.prot.sym_stat_gw" env (.stat (rel ["st_gw", "sym_u2"])) (.info (.file 2 0o644))
+  discard <| execExpectAny "ns.mu.prot.sym_dir_u2" env (.stat (rel ["st_ww", "sym_d2", "c"]))
+    (if env.2.protectedSymlinks then [.err .permissionDenied, .info (.file 2 0o644)] else [.info (.file 2 0o644)])
+  pure 0
+
 def probeMain (args : List String) : IO UInt32 := do
   match args with
   | ["ping"] => pure 0
   | ["mount", rootStr] => runNsMount (b rootStr)
+  | ["multiuid", rootStr] => runNsMultiUid (b rootStr)
   | _ => throw (IO.userError s!"unexpected fs probe args: {repr args}")
 
-private def runNsMountParent : IO Unit := do
-  let probe := ((← IO.appDir) / "leanswe-fs-probe").toString
-  let selfPing ← IO.Process.output { cmd := probe, args := #["ping"] }
-  assertTrue s!"fs probe ping failed exit={selfPing.exitCode}" (selfPing.exitCode == 0)
+private def runNsLayer (probe mode : String) (flags : Array String) (strictExec : Bool) : IO Bool := do
   let ping? ← try
-    let out ← IO.Process.output { cmd := "unshare", args := #["-rm", "--", probe, "ping"] }
+    let out ← IO.Process.output { cmd := "unshare", args := flags ++ #["--", probe, "ping"] }
     pure (some out)
   catch
     | .noFileOrDirectory .. => pure none
     | e => throw e
-  let some ping := ping? | return
-  if ping.exitCode == 126 || ping.exitCode == 127 then
-    throw (IO.userError s!"fs ns probe exec failed exit={ping.exitCode}: {ping.stderr.trimAscii.toString} {ping.stdout.trimAscii.toString}")
-  if ping.exitCode != 0 then return
+  let some ping := ping? | return false
+  if strictExec && (ping.exitCode == 126 || ping.exitCode == 127) then
+    throw (IO.userError s!"fs ns {mode} probe exec failed exit={ping.exitCode}: {ping.stderr.trimAscii.toString} {ping.stdout.trimAscii.toString}")
+  if ping.exitCode != 0 then return false
   let nsRoot ← rawMkdtemp
   try
-    let some rootStr := String.fromUTF8? nsRoot | return
-    let r ← IO.Process.output { cmd := "unshare", args := #["-rm", "--", probe, "mount", rootStr] }
-    if r.exitCode == 0 || r.exitCode == 77 then return
-    throw (IO.userError s!"fs ns mount probe failed exit={r.exitCode}: {r.stderr.trimAscii.toString} {r.stdout.trimAscii.toString}")
+    let some rootStr := String.fromUTF8? nsRoot | return false
+    let r ← IO.Process.output { cmd := "unshare", args := flags ++ #["--", probe, mode, rootStr] }
+    if r.exitCode == 0 || r.exitCode == 77 then return true
+    throw (IO.userError s!"fs ns {mode} probe failed exit={r.exitCode}: {r.stderr.trimAscii.toString} {r.stdout.trimAscii.toString}")
   finally
     rawRmtree nsRoot
+
+private def runNsParent : IO Unit := do
+  let probe := ((← IO.appDir) / "leanswe-fs-probe").toString
+  let selfPing ← IO.Process.output { cmd := probe, args := #["ping"] }
+  assertTrue s!"fs probe ping failed exit={selfPing.exitCode}" (selfPing.exitCode == 0)
+  if ← runNsLayer probe "mount" #["-rm"] true then
+    discard <| runNsLayer probe "multiuid" #["-rm", "--map-users=auto", "--map-groups=auto"] false
 
 private def runFs (seed : UInt64) (steps : Nat) : IO Unit := do
   checkModelRules
@@ -2056,7 +2291,7 @@ private def runFs (seed : UInt64) (steps : Nat) : IO Unit := do
     discard <| rawSetUmask origUmask
     discard <| rawChdir origCwd
     rawRmtree sandbox
-  runNsMountParent
+  runNsParent
 
 def suite : FuzzSuite := { name := "fs", run := runFs }
 
