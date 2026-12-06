@@ -38,7 +38,11 @@ error-pipe reads, and all unmapped errnos) throw `IO.Error`.
 
 Out of scope in this unit: timeouts, process-group killing, output size limits, streaming or PTYs,
 shells, `PATH` search, custom `argv[0]`, `SIGCHLD = SIG_IGN` or external `waitpid(-1, ...)`
-threads, and non-Linux hosts.
+threads, and non-Linux hosts. Unmodeled host and filesystem policies are also out of scope:
+`noexec` and `nosymfollow` mount flags, non-POSIX, case-folded, or synthetic virtual filesystems,
+`RLIMIT_AS`, `MCL_FUTURE` with `RLIMIT_MEMLOCK` or VM overcommit, split Linux capabilities,
+`fsuid != euid` or `fsgid != egid`, POSIX ACLs, SELinux or LSM policies, unmapped user-namespace
+IDs, and custom `binfmt_misc` rules on zero-byte files, including both extension and magic rules.
 -/
 
 namespace LeanSwe.Io.Process

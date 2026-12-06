@@ -17,7 +17,7 @@
       "fuzz_suite": "fs"
     },
     "LeanSwe.Io.Process": {
-      "deps": [],
+      "deps": ["LeanSwe.Io.Fs"],
       "external_boundary": true,
       "fuzz_suite": "process"
     },

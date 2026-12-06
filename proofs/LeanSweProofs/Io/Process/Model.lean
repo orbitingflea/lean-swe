@@ -1,36 +1,15 @@
 import LeanSwe.Io.Process.Types
+import LeanSweProofs.Io.Fs.Model
 import LeanSweProofs.World
 
 namespace LeanSweProofs.Io.Process.Model
 
-open LeanSwe.Io.Process LeanSweProofs.World
+open LeanSwe.Io.Process LeanSweProofs.World LeanSweProofs.Io
 
-private def slashByte : UInt8 := 0x2f
-private def dotSeg : ByteArray := ⟨#[0x2e]⟩
-private def dotDotSeg : ByteArray := ⟨#[0x2e, 0x2e]⟩
-private def pathLimit : Nat := 4096
-private def segLimit : Nat := 255
-
-private def splitSlash (p : ByteArray) (start : Nat) : List ByteArray := Id.run do
-  let mut out : Array ByteArray := #[]
-  let mut i := start
-  let mut segStart := start
-  while i < p.size do
-    if p.get! i == slashByte then
-      out := out.push (p.extract segStart i)
-      i := i + 1
-      segStart := i
-    else
-      i := i + 1
-  out := out.push (p.extract segStart p.size)
-  return out.toList
+private abbrev FsError := LeanSwe.Io.Fs.FsError
 
 def validateAbsPath (p : ByteArray) : Bool :=
-  if p.isEmpty || p.get! 0 != slashByte || p.size >= pathLimit || p.data.contains 0 then false
-  else if p.size == 1 then true
-  else if p.get! (p.size - 1) == slashByte then false
-  else (splitSlash p 1).all fun seg =>
-    !seg.isEmpty && seg.size <= segLimit && seg != dotSeg && seg != dotDotSeg
+  Fs.Model.validateAbsPath p
 
 def validateArg (a : ByteArray) : Bool :=
   !a.data.contains 0
@@ -71,42 +50,186 @@ private def fsEq (a b : FsState) : Bool :=
 private def worldEq (w w' : World) : Bool :=
   fsEq w.fs w'.fs && w.procs.self == w'.procs.self && mapEq (· == ·) w.procs.table w'.procs.table
 
+structure ExecMeta where
+  fs : Fs.Model.HostMeta := {}
+  pageSize : Nat := 4096
+  rlimStack : Option Nat := some 8388608
+  deriving Inhabited
+
+def ExecMeta.isValid (w : World) (em : ExecMeta) : Bool :=
+  em.fs.isValid w && (em.pageSize == 4096 || em.pageSize == 16384 || em.pageSize == 65536)
+
+def validSignal (sig : UInt32) : Bool :=
+  1 <= sig && sig <= 64
+
+def validExitStatus : ExitStatus → Bool
+  | .exited _ => true
+  | .signaled sig => validSignal sig
+
+structure ExecCall where
+  fs : FsState
+  host : ExecMeta
+  resolvedProgram : AbsPath
+  programData : ByteArray
+  childCwd : AbsPath
+  argv0 : ByteArray
+  args : Array ByteArray
+  env : Array EnvEntry
+  stdin : ByteArray
+  deriving Inhabited
+
 inductive ExecPlan where
-  | preExecErr (allowed : List ProcessError)
+  | loadErr (allowed : List ProcessError)
   | exec (accept : RunResult → World → Bool)
 
-instance : Inhabited ExecPlan := ⟨.preExecErr []⟩
+instance : Inhabited ExecPlan := ⟨.loadErr []⟩
 
 def ExecPlan.exact (res : RunResult) : ExecPlan :=
   .exec fun r _ => r == res
 
-abbrev ChildOracle :=
-  FsState → AbsPath → ByteArray → Array ByteArray → Option ByteArray → Array EnvEntry → ByteArray → ExecPlan
+abbrev ChildOracle := ExecCall → ExecPlan
 
 def effectiveEnv (self : Proc) (spec : RunSpec) : Array EnvEntry :=
   match spec.env with
   | none => self.env
   | some pairs => pairs.map fun (k, v) => ⟨k, v⟩
 
-def step (oracle : ChildOracle) (w : World) (spec : RunSpec)
+private def pushErr (xs : List ProcessError) (e : ProcessError) : List ProcessError :=
+  if xs.contains e then xs else xs ++ [e]
+
+private def mergeErrs (a b : List ProcessError) : List ProcessError :=
+  b.foldl pushErr a
+
+private def mapFsErr? : FsError → Option ProcessError
+  | .invalidInput => some .invalidInput
+  | .notFound => some .notFound
+  | .permissionDenied => some .permissionDenied
+  | .notDir => some .notDir
+  | .symlinkLoop => some .symlinkLoop
+  | _ => none
+
+private def mapFsErrs (es : List FsError) : List ProcessError :=
+  es.foldl (init := []) fun acc e =>
+    match mapFsErr? e with
+    | some pe => pushErr acc pe
+    | none => acc
+
+private def failWith (w : World) (m : Fs.Model.HostMeta) (req : Std.HashMap AbsPath UInt32)
+    (must : List FsError) (may : List ProcessError) : List ProcessError :=
+  mergeErrs (mapFsErrs (Fs.Model.flushPerms w m req must)) may
+
+private def mayProtErrs (mp : Bool) : List ProcessError :=
+  if mp then [.permissionDenied] else []
+
+private inductive ResolveFollowRes where
+  | ok (target : AbsPath) (trail : Bool) (req : Std.HashMap AbsPath UInt32)
+      (may : List ProcessError)
+  | fail (allowed : List ProcessError)
+
+private def resolveFollow (w : World) (m : Fs.Model.HostMeta) (raw : ByteArray) :
+    ResolveFollowRes :=
+  match Fs.Model.parseCanonical? raw with
+  | none => .fail [.invalidInput]
+  | some p =>
+    match Fs.Model.resolvePath w m p .followFinal with
+    | .err errs _ req mp => .fail (failWith w m req errs (mayProtErrs mp))
+    | .missing _ _ _ req mp => .fail (failWith w m req [.notFound] (mayProtErrs mp))
+    | .found target trail req mp => .ok target trail req (mayProtErrs mp)
+
+def isTooBig (em : ExecMeta) (spec : RunSpec) (effEnv : Array EnvEntry) : Bool :=
+  let argc := 1 + spec.args.size
+  let envc := effEnv.size
+  let progNul := spec.program.size + 1
+  let argBytes := spec.args.foldl (init := 0) fun acc a => acc + a.size + 1
+  let envBytes := effEnv.foldl (init := 0) fun acc e => acc + e.key.size + e.value.size + 2
+  let strBytes := 2 * progNul + argBytes + envBytes
+  let maxArg := spec.args.foldl (init := progNul) fun acc a => max acc (a.size + 1)
+  let maxStr := effEnv.foldl (init := maxArg) fun acc e => max acc (e.key.size + e.value.size + 2)
+  let ptrBytes := (argc + envc) * 8
+  let stackLimit := match em.rlimStack with
+    | none => 6291456
+    | some r => max (min 6291456 (r / 4)) 131072
+  let vmaBytes := ((strBytes + 8 + em.pageSize - 1) / em.pageSize) * em.pageSize
+  let smallStack := match em.rlimStack with
+    | none => false
+    | some r => vmaBytes > em.pageSize && vmaBytes > r
+  maxStr > 32 * em.pageSize || ptrBytes + strBytes > stackLimit || smallStack
+
+def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
     (out : Except ProcessError RunResult) (w' : World) : Bool :=
-  if !w.isValid || !w'.isValid then false
+  let acceptErr (allowed : List ProcessError) : Bool :=
+    worldEq w w' && match out with
+      | .error e => allowed.contains e
+      | .ok _ => false
+  if !w.isValid || !w'.isValid || !em.isValid w then false
   else match w.procs.selfProc? with
     | none => false
     | some self =>
       if !validateSpec spec then
-        worldEq w w' && match out with
-          | .error .invalidInput => true
-          | _ => false
+        acceptErr [.invalidInput]
       else
-        match oracle w.fs self.cwd spec.program spec.args spec.cwd (effectiveEnv self spec) spec.stdin with
-        | .preExecErr allowed =>
-          worldEq w w' && match out with
-            | .error e => allowed.contains e
-            | .ok _ => false
-        | .exec accept =>
-          World.externalStep w w' && match out with
-            | .ok r => accept r w'
-            | .error _ => false
+        let chdirRes : Except (List ProcessError) (AbsPath × ExecMeta × List ProcessError) :=
+          match spec.cwd with
+          | none => .ok (self.cwd, em, [])
+          | some raw =>
+            match resolveFollow w em.fs raw with
+            | .fail allowed => .error allowed
+            | .ok target _ req may =>
+              match Fs.Model.expectDir w em.fs target req with
+              | .err e req' => .error (failWith w em.fs req' [e] may)
+              | .ok _ req' =>
+                let must := mapFsErrs (Fs.Model.flushPerms w em.fs req' [])
+                if !must.isEmpty then .error (mergeErrs must may)
+                else .ok (target, { em with fs := { em.fs with cwd := .alive } }, may)
+        match chdirRes with
+        | .error allowed => acceptErr allowed
+        | .ok (childCwd, childHost, may1) =>
+          let effEnv := effectiveEnv self spec
+          let tooBig := isTooBig em spec effEnv
+          let bigMay : List ProcessError := if tooBig then [.invalidInput] else []
+          match resolveFollow w em.fs spec.program with
+          | .fail allowed => acceptErr (mergeErrs (mergeErrs allowed may1) bigMay)
+          | .ok target trail req may2 =>
+            let may12 := mergeErrs may1 may2
+            let failProg (es : List FsError) : Bool :=
+              acceptErr (failWith w em.fs req es (mergeErrs may12 bigMay))
+            match w.fs.nodes.get? target with
+            | some (.file data mode) =>
+              if trail then failProg [.notDir]
+              else
+                let denied :=
+                  if Fs.Model.isPrivileged em.fs then (mode &&& 0o111) == 0
+                  else Fs.Model.permDenied em.fs target mode 1
+                let must := mapFsErrs (Fs.Model.flushPerms w em.fs req
+                  (if denied then [.permissionDenied] else []))
+                if !must.isEmpty then
+                  acceptErr (mergeErrs must (mergeErrs may12 bigMay))
+                else if tooBig then
+                  acceptErr (pushErr may12 .invalidInput)
+                else if data.isEmpty then
+                  acceptErr (pushErr may12 .notExecutable)
+                else
+                  let call : ExecCall := {
+                    fs := w.fs
+                    host := childHost
+                    resolvedProgram := target
+                    programData := data
+                    childCwd
+                    argv0 := spec.program
+                    args := spec.args
+                    env := effEnv
+                    stdin := spec.stdin
+                  }
+                  match oracle call with
+                  | .loadErr allowed => acceptErr (mergeErrs allowed may12)
+                  | .exec accept =>
+                    match out with
+                    | .error e => worldEq w w' && may12.contains e
+                    | .ok r => validExitStatus r.status && World.externalStep w w' && accept r w'
+            | some (.dir _) => failProg [.permissionDenied]
+            | some (.symlink _) => failProg [.symlinkLoop]
+            | none =>
+              failProg [if em.fs.others.contains target then
+                (if trail then .notDir else .permissionDenied) else .notFound]
 
 end LeanSweProofs.Io.Process.Model
