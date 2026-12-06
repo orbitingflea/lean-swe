@@ -7,7 +7,7 @@ open LeanSwe.Io.Fs LeanSweProofs.World
 
 inductive DeadPar where
   | live (path : AbsPath)
-  | dead (mode uid gid : UInt32)
+  | dead (mode uid gid : UInt32) (parent : DeadPar)
   deriving BEq, DecidableEq, Inhabited
 
 inductive CwdState where
@@ -188,6 +188,10 @@ def rewriteSubtreeSet (src dst : AbsPath) (s : Std.HashSet AbsPath) : Std.HashSe
   s.fold (init := kept) fun acc k =>
     if src.segments.isPrefixOf k.segments then acc.insert (rewritePrefix src dst k) else acc
 
+private def DeadPar.isValid (w : World) : DeadPar → Bool
+  | .live pp => pp.isValid && (w.fs.nodes.get? pp matches some (.dir _))
+  | .dead pm _ _ par => pm <= modeBitsMask && par.isValid w
+
 def HostMeta.isValid (w : World) (m : HostMeta) : Bool :=
   let umaskOk := m.umask <= 0o777
   let sysctlOk := m.protectedRegular <= 2 && m.protectedFifos <= 2
@@ -202,11 +206,7 @@ def HostMeta.isValid (w : World) (m : HostMeta) : Bool :=
       match w.procs.selfProc? with
       | some p => (w.fs.nodes.get? p.cwd matches some (.dir _))
       | none => false
-    | .dead mode _ _ par =>
-      mode <= modeBitsMask &&
-        match par with
-        | .live pp => pp.isValid && (w.fs.nodes.get? pp matches some (.dir _))
-        | .dead pm _ _ => pm <= modeBitsMask
+    | .dead mode _ _ par => mode <= modeBitsMask && par.isValid w
   let othersOk := m.others.fold (init := true) fun acc p oe =>
     acc && p.isValid && oe.mode <= modeBitsMask && !w.fs.nodes.contains p &&
       match p.parent? with
@@ -408,20 +408,25 @@ private def isPermOfSet (got : Array ByteArray) (expected : Std.HashSet ByteArra
     let seen := got.foldl (init := ({} : Std.HashSet ByteArray)) fun s x => s.insert x
     seen.size == expected.size && got.all expected.contains
 
-private def cwdAncestorDenied (w : World) (m : HostMeta) (cwd : AbsPath) : Bool :=
-  let denies (p : AbsPath) (mask : UInt32) : Bool :=
-    match modeAt? w m p with
-    | some mode => permDenied m p mode mask
-    | none => false
-  let rec ancDenies : List ByteArray → Bool
-    | [] => denies .root 5
+private def pathPermDenied (w : World) (m : HostMeta) (p : AbsPath) (mask : UInt32) : Bool :=
+  match modeAt? w m p with
+  | some mode => permDenied m p mode mask
+  | none => false
+
+private def ancestorsDenied (w : World) (m : HostMeta) (p : AbsPath) : Bool :=
+  go p.segments
+where
+  go : List ByteArray → Bool
+    | [] => pathPermDenied w m .root 5
     | s :: rest =>
       let segs := s :: rest
-      denies ⟨segs⟩ 5 || ancDenies segs.dropLast
+      pathPermDenied w m ⟨segs⟩ 5 || go segs.dropLast
   termination_by segs => segs.length
   decreasing_by simp
-  denies cwd 1 || match cwd.parent? with
-    | some par => ancDenies par.segments
+
+private def cwdAncestorDenied (w : World) (m : HostMeta) (cwd : AbsPath) : Bool :=
+  pathPermDenied w m cwd 1 || match cwd.parent? with
+    | some par => ancestorsDenied w m par
     | none => false
 
 private def dirMeta (w : World) (m : HostMeta) (p : AbsPath) : UInt32 × UInt32 × UInt32 :=
@@ -431,15 +436,33 @@ private def dirMeta (w : World) (m : HostMeta) (p : AbsPath) : UInt32 × UInt32 
   let (uid, gid) := ownerOf m p
   (mode, uid, gid)
 
+private def deadParDenied (w : World) (m : HostMeta) : DeadPar → Bool
+  | .live pp => ancestorsDenied w m pp
+  | .dead pm pu pg par => permDeniedOwner m pu pg pm 5 || deadParDenied w m par
+
 private def deadCwdDenied (w : World) (m : HostMeta) (mode uid gid : UInt32)
     (par : DeadPar) : Bool :=
-  permDeniedOwner m uid gid mode 1 ||
-    match par with
-    | .live pp =>
-      match modeAt? w m pp with
-      | some pm => permDenied m pp pm 5
-      | none => false
-    | .dead pm pu pg => permDeniedOwner m pu pg pm 5
+  permDeniedOwner m uid gid mode 1 || deadParDenied w m par
+
+private def DeadPar.afterUnlink (w : World) (m : HostMeta) (dir par : AbsPath) :
+    DeadPar → DeadPar
+  | .live pp =>
+    if dir == pp then
+      let (pm, pu, pg) := dirMeta w m pp
+      .dead pm pu pg (.live par)
+    else .live pp
+  | .dead pm pu pg rest => .dead pm pu pg (rest.afterUnlink w m dir par)
+
+private def DeadPar.afterRename (w : World) (m : HostMeta) (src dst dstPar : AbsPath) :
+    DeadPar → DeadPar
+  | .live pp =>
+    if dst == pp then
+      let (pm, pu, pg) := dirMeta w m pp
+      .dead pm pu pg (.live dstPar)
+    else if src.segments.isPrefixOf pp.segments then
+      .live (rewritePrefix src dst pp)
+    else .live pp
+  | .dead pm pu pg rest => .dead pm pu pg (rest.afterRename w m src dst dstPar)
 
 private def setSelfProc (w : World) (proc : Proc) : World :=
   { w with procs := { w.procs with table := w.procs.table.insert w.procs.self proc } }
@@ -563,14 +586,7 @@ private def stepRename (w : World) (m : HostMeta) (proc : Proc) (srcRaw dstRaw :
               else if src.segments.isPrefixOf proc.cwd.segments then
                 (setSelfProc w { proc with cwd := rewritePrefix src dst proc.cwd }, .alive)
               else (w, .alive)
-            | .dead cm cu cg (.live pp) =>
-              if dst == pp then
-                let (pm, pu, pg) := dirMeta w m pp
-                (w, .dead cm cu cg (.dead pm pu pg))
-              else if src.segments.isPrefixOf pp.segments then
-                (w, .dead cm cu cg (.live (rewritePrefix src dst pp)))
-              else (w, m.cwd)
-            | st => (w, st)
+            | .dead cm cu cg dp => (w, .dead cm cu cg (dp.afterRename w m src dst dstPar))
           let w' := { w1 with fs := { nodes := nodes', locks := locks' } }
           let m' := { m with others := others', mounts := mounts', owners := owners',
                              cwd := cwd' }
@@ -715,12 +731,7 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
                   let (cm, cu, cg) := dirMeta w m child
                   .dead cm cu cg (.live par)
                 else .alive
-              | .dead cm cu cg (.live pp) =>
-                if child == pp then
-                  let (pm, pu, pg) := dirMeta w m pp
-                  .dead cm cu cg (.dead pm pu pg)
-                else m.cwd
-              | st => st
+              | .dead cm cu cg dp => .dead cm cu cg (dp.afterUnlink w m child par)
             let m' := { m with owners := m.owners.erase child, cwd := cwd' }
             some ({ w with fs := fs' }, m')
   | .rename srcRaw dstRaw => stepRename w m proc srcRaw dstRaw out
