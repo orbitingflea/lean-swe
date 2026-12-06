@@ -35,8 +35,9 @@ filesystems with symlink target limits below `4095` bytes (such as XFS or `fscry
 swapfiles, POSIX ACLs, SELinux or LSM policies, unmapped user-namespace IDs, immutable or
 append-only flags, `RLIMIT_FSIZE`, mount flags (`nosuid`, `noexec`, `nodev`, `nosymfollow`, `ro`,
 `grpid`, `bsdgroups`), advisory locks, working directories unreachable from the process root
-(`chroot` or mount-namespace boundaries), overmounted working directories or ancestors, recursive
-tree operations, atomic temp-rename writes, and streaming file descriptors.
+(`chroot` or mount-namespace boundaries), overmounted working directories or ancestors, concurrent
+external filesystem mutations during multi-syscall `>= 4096`-byte `cwd` walks, recursive tree
+operations, atomic temp-rename writes, and streaming file descriptors.
 
 Known side effects: `writeFile` opening a reader-held FIFO delivers EOF when rejected via `fstat`
 and closed; `readFile` opening a writer-held FIFO triggers `EPIPE` or `SIGPIPE` on the writer's

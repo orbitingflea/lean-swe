@@ -156,69 +156,225 @@ static int validate_symlink_target(b_lean_obj_arg obj, char out[FS_PATH_LIMIT]) 
   return 1;
 }
 
-static lean_obj_res probe_cwd_enoent(void) {
-  char p[1];
-  long r = syscall(SYS_getcwd, p, sizeof(p));
-  if (r < 0) {
-    int e = errno;
-    if (e == ENOENT) return mk_fs_err(FS_NOT_FOUND);
-    if (e == EACCES || e == ERANGE || e == ENAMETOOLONG) {
-      return mk_fs_err(FS_PERMISSION_DENIED);
+#define FS_CWD_MAX_RETRIES 8
+
+static int openat_retry(int dirfd, const char *path, int flags) {
+  int fd;
+  do {
+    fd = openat(dirfd, path, flags);
+  } while (fd < 0 && errno == EINTR);
+  return fd;
+}
+
+static int prepend_seg(char **buf, size_t *cap, size_t *pos, const char *name, size_t nlen) {
+  if (nlen == SIZE_MAX) return ENOMEM;
+  size_t need = nlen + 1u;
+  if (need > *pos) {
+    size_t used = *cap - *pos;
+    if (used > SIZE_MAX - need) return ENOMEM;
+    size_t min_cap = used + need;
+    size_t ncap = *cap > 0u ? *cap : min_cap;
+    while (ncap < min_cap) {
+      if (ncap > SIZE_MAX / 2u) {
+        ncap = min_cap;
+        break;
+      }
+      ncap *= 2u;
     }
-    return mk_io_err(e);
+    char *nbuf = malloc(ncap);
+    if (nbuf == NULL) return ENOMEM;
+    if (used > 0u) memcpy(nbuf + (ncap - used), *buf + *pos, used);
+    free(*buf);
+    *buf = nbuf;
+    *pos = ncap - used;
+    *cap = ncap;
   }
-  return mk_io_err(EIO);
+  *pos -= need;
+  (*buf)[*pos] = '/';
+  memcpy(*buf + *pos + 1u, name, nlen);
+  return 0;
+}
+
+static int walk_deep_cwd(lean_obj_res *out) {
+  struct stat root_st;
+  if (stat("/", &root_st) != 0) {
+    int e = errno;
+    *out = (e == EACCES) ? mk_fs_err(FS_PERMISSION_DENIED) : mk_io_err(e);
+    return 0;
+  }
+  int cur_fd = openat_retry(AT_FDCWD, ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (cur_fd < 0) {
+    int e = errno;
+    if (e == EACCES) *out = mk_fs_err(FS_PERMISSION_DENIED);
+    else if (e == ENOENT) *out = mk_fs_err(FS_NOT_FOUND);
+    else *out = mk_io_err(e);
+    return 0;
+  }
+  struct stat cur_st;
+  if (fstat(cur_fd, &cur_st) != 0) {
+    int e = errno;
+    close_ignore(cur_fd);
+    *out = mk_io_err(e);
+    return 0;
+  }
+  size_t cap = (size_t)FS_PATH_LIMIT * 2u;
+  size_t pos = cap;
+  char *buf = malloc(cap);
+  if (buf == NULL) {
+    close_ignore(cur_fd);
+    *out = mk_io_err(ENOMEM);
+    return 0;
+  }
+  while (!(cur_st.st_dev == root_st.st_dev && cur_st.st_ino == root_st.st_ino)) {
+    int par_fd = openat_retry(cur_fd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (par_fd < 0) {
+      int e = errno;
+      close_ignore(cur_fd);
+      free(buf);
+      if (e == EACCES) { *out = mk_fs_err(FS_PERMISSION_DENIED); return 0; }
+      if (e == ENOENT) return 1;
+      *out = mk_io_err(e);
+      return 0;
+    }
+    struct stat par_st;
+    if (fstat(par_fd, &par_st) != 0) {
+      int e = errno;
+      close_ignore(par_fd);
+      close_ignore(cur_fd);
+      free(buf);
+      *out = mk_io_err(e);
+      return 0;
+    }
+    if (par_st.st_dev == cur_st.st_dev && par_st.st_ino == cur_st.st_ino) {
+      close_ignore(par_fd);
+      close_ignore(cur_fd);
+      free(buf);
+      *out = mk_fs_err(FS_NOT_FOUND);
+      return 0;
+    }
+    DIR *dir = fdopendir(par_fd);
+    if (dir == NULL) {
+      int e = errno;
+      close_ignore(par_fd);
+      close_ignore(cur_fd);
+      free(buf);
+      *out = mk_io_err(e);
+      return 0;
+    }
+    int dfd = dirfd(dir);
+    if (dfd < 0) {
+      int e = errno;
+      (void)closedir(dir);
+      close_ignore(cur_fd);
+      free(buf);
+      *out = mk_io_err(e);
+      return 0;
+    }
+    int use_dino = (cur_st.st_dev == par_st.st_dev);
+    int found = 0;
+    int saw_eacces = 0;
+    for (int pass = 0; pass < 2 && !found; pass++) {
+      if (pass == 1) {
+        if (!use_dino) break;
+        use_dino = 0;
+        saw_eacces = 0;
+        rewinddir(dir);
+      }
+      for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dir);
+        if (de == NULL) {
+          int re = errno;
+          if (re == 0 || re == ENOENT) break;
+          (void)closedir(dir);
+          close_ignore(cur_fd);
+          free(buf);
+          *out = mk_io_err(re);
+          return 0;
+        }
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (use_dino && de->d_ino != cur_st.st_ino) continue;
+        struct stat est;
+        if (fstatat(dfd, de->d_name, &est, AT_SYMLINK_NOFOLLOW) != 0) {
+          int fe = errno;
+          if (fe == EACCES) { saw_eacces = 1; continue; }
+          if (fe == ENOENT || fe == ENOTDIR) continue;
+          (void)closedir(dir);
+          close_ignore(cur_fd);
+          free(buf);
+          *out = mk_io_err(fe);
+          return 0;
+        }
+        if (S_ISDIR(est.st_mode) && est.st_dev == cur_st.st_dev && est.st_ino == cur_st.st_ino) {
+          size_t nlen = strlen(de->d_name);
+          if (nlen == 0u) {
+            (void)closedir(dir);
+            close_ignore(cur_fd);
+            free(buf);
+            *out = mk_io_err(EIO);
+            return 0;
+          }
+          int perr = prepend_seg(&buf, &cap, &pos, de->d_name, nlen);
+          if (perr != 0) {
+            (void)closedir(dir);
+            close_ignore(cur_fd);
+            free(buf);
+            *out = mk_io_err(perr);
+            return 0;
+          }
+          found = 1;
+          break;
+        }
+      }
+    }
+    if (!found) {
+      (void)closedir(dir);
+      close_ignore(cur_fd);
+      free(buf);
+      if (saw_eacces) { *out = mk_fs_err(FS_PERMISSION_DENIED); return 0; }
+      return 1;
+    }
+    int next_fd = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
+    if (next_fd < 0) {
+      int e = errno;
+      (void)closedir(dir);
+      close_ignore(cur_fd);
+      free(buf);
+      *out = mk_io_err(e);
+      return 0;
+    }
+    (void)closedir(dir);
+    close_ignore(cur_fd);
+    cur_fd = next_fd;
+    cur_st = par_st;
+  }
+  close_ignore(cur_fd);
+  lean_obj_res bytes = (pos == cap) ? copy_bytes("/", 1u) : copy_bytes(buf + pos, cap - pos);
+  free(buf);
+  *out = mk_ok(bytes);
+  return 0;
 }
 
 LEAN_EXPORT lean_obj_res leanswe_fs_cwd(void) {
-  char sbuf[FS_PATH_LIMIT];
-  long n = syscall(SYS_getcwd, sbuf, sizeof(sbuf));
-  if (n >= 0) {
-    if (n < 2 || (size_t)n > sizeof(sbuf) || sbuf[n - 1] != '\0' ||
-        memchr(sbuf, '\0', (size_t)(n - 1)) != NULL) {
-      return mk_io_err(EIO);
+  for (int attempt = 0; ; attempt++) {
+    char sbuf[FS_PATH_LIMIT];
+    long n = syscall(SYS_getcwd, sbuf, sizeof(sbuf));
+    if (n >= 0) {
+      if (n < 2 || (size_t)n > sizeof(sbuf) || sbuf[n - 1] != '\0' ||
+          memchr(sbuf, '\0', (size_t)(n - 1)) != NULL) {
+        return mk_io_err(EIO);
+      }
+      if (sbuf[0] != '/') return mk_fs_err(FS_NOT_FOUND);
+      return mk_ok(copy_bytes(sbuf, (size_t)(n - 1)));
     }
-    if (sbuf[0] != '/') return mk_fs_err(FS_NOT_FOUND);
-    return mk_ok(copy_bytes(sbuf, (size_t)(n - 1)));
-  }
-  int se = errno;
-  if (se == ENOENT) return mk_fs_err(FS_NOT_FOUND);
-  if (se == EACCES) return mk_fs_err(FS_PERMISSION_DENIED);
-  if (se != ENAMETOOLONG && se != ERANGE) return mk_io_err(se);
+    int se = errno;
+    if (se == ENOENT) return mk_fs_err(FS_NOT_FOUND);
+    if (se == EACCES) return mk_fs_err(FS_PERMISSION_DENIED);
+    if (se != ENAMETOOLONG && se != ERANGE) return mk_io_err(se);
+    if (attempt == FS_CWD_MAX_RETRIES) return mk_io_err(EAGAIN);
 
-  size_t cap = (size_t)FS_PATH_LIMIT * 2u;
-  char *buf = malloc(cap);
-  if (buf == NULL) return mk_io_err(ENOMEM);
-  for (;;) {
-    if (getcwd(buf, cap) != NULL) {
-      if (buf[0] != '/') {
-        free(buf);
-        return mk_fs_err(FS_NOT_FOUND);
-      }
-      lean_obj_res out = copy_bytes(buf, strlen(buf));
-      free(buf);
-      return mk_ok(out);
-    }
-    int e = errno;
-    if (e == ERANGE) {
-      if (cap > SIZE_MAX / 2u) {
-        free(buf);
-        return mk_io_err(ENOMEM);
-      }
-      cap *= 2u;
-      char *next = realloc(buf, cap);
-      if (next == NULL) {
-        free(buf);
-        return mk_io_err(ENOMEM);
-      }
-      buf = next;
-      continue;
-    }
-    free(buf);
-    if (e == ENOENT) return probe_cwd_enoent();
-    if (e == EACCES) return mk_fs_err(FS_PERMISSION_DENIED);
-    if (e == ENAMETOOLONG) return mk_fs_err(FS_INVALID_INPUT);
-    return mk_io_err(e);
+    lean_obj_res res = NULL;
+    if (walk_deep_cwd(&res) == 0) return res;
   }
 }
 

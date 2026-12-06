@@ -563,7 +563,7 @@ private def checkModelRules : IO Unit := do
     | throw (IO.userError "model.dead_cwd.rm_par")
   checkValid "model.dead_cwd.rm_par" (wd1d, md1d)
   assertTrue "model.dead_cwd.par_dead"
-    (md1d.cwd == .dead 0o755 1000 1000 (.dead 0o444 1000 1000) &&
+    (md1d.cwd == .dead 0o755 1000 1000 (.dead 0o444 1000 1000 (.live (ap ["base"]))) &&
       (step wd1d md1d .cwd (.err .permissionDenied)).isSome &&
       (step wd1d { md1d with euid := 0 } .cwd (.err .permissionDenied)).isNone)
   let (wd2, md2) := mkBase [
@@ -612,17 +612,103 @@ private def checkModelRules : IO Unit := do
     | throw (IO.userError "model.dead_cwd.ren_over_par")
   checkValid "model.dead_cwd.ren_over_par" (wd4a, md4a)
   assertTrue "model.dead_cwd.ren_over_par"
-    (md4a.cwd == .dead 0o755 1000 1000 (.dead 0o111 1000 1000) &&
+    (md4a.cwd == .dead 0o755 1000 1000 (.dead 0o111 1000 1000 (.live (ap ["base"]))) &&
       (step wd4a md4a .cwd (.err .permissionDenied)).isSome &&
       (step wd4a { md4a with euid := 0 } .cwd (.err .permissionDenied)).isNone)
   let badPar : AbsPath := ⟨[b ""]⟩
   assertTrue "model.dead_cwd.valid"
     (!badPar.isValid &&
       !({ md1 with cwd := .dead 0o10000 1000 1000 (.live (ap ["base"])) }).isValid wd1 &&
-      !({ md1 with cwd := .dead 0o755 1000 1000 (.dead 0o10000 1000 1000) }).isValid wd1 &&
+      !({ md1 with cwd := .dead 0o755 1000 1000 (.dead 0o10000 1000 1000 (.live (ap ["base"]))) }).isValid wd1 &&
       !({ md1 with cwd := .dead 0o755 1000 1000 (.live (ap ["base", "missing"])) }).isValid wd1 &&
       !({ md1 with cwd := .dead 0o755 1000 1000 (.live (ap ["base", "f"])) }).isValid wd1 &&
       !({ md1 with cwd := .dead 0o755 1000 1000 (.live badPar) }).isValid wd1)
+  let (wd5, md5) := mkBase [
+    (ap ["base"], .dir 0o755),
+    (ap ["base", "a"], .dir 0o755),
+    (ap ["base", "a", "b"], .dir 0o755),
+    (ap ["base", "a", "b", "c"], .dir 0o755),
+    (ap ["base", "src"], .dir 0o755),
+    (ap ["base", "f"], .file (b "x") 0o644)
+  ] [] [] (cwdPath := ap ["base", "a", "b", "c"])
+  let some (wd5a, md5a) := step wd5 md5 (.rmdir (b "/base/a/b/c")) .unit
+    | throw (IO.userError "model.dead_cwd.chain_rm_c")
+  checkValid "model.dead_cwd.chain_rm_c" (wd5a, md5a)
+  assertTrue "model.dead_cwd.chain_755"
+    (md5a.cwd == .dead 0o755 1000 1000 (.live (ap ["base", "a", "b"])) &&
+      (step wd5a md5a .cwd (.err .notFound)).isSome &&
+      (step wd5a md5a .cwd (.err .permissionDenied)).isNone)
+  for am in ([0o111, 0o444, 0o000] : List UInt32) do
+    let some (wm, mm) := step wd5a md5a (.chmod (b "/base/a") am) .unit
+      | throw (IO.userError s!"model.dead_cwd.chain_ch_a_{am}")
+    checkValid s!"model.dead_cwd.chain_ch_a_{am}" (wm, mm)
+    assertTrue s!"model.dead_cwd.chain_a_deny_{am}"
+      ((step wm mm .cwd (.err .permissionDenied)).isSome &&
+        (step wm { mm with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let some (wd5b, md5b) := step wd5a md5a (.rmdir (b "/base/a/b")) .unit
+    | throw (IO.userError "model.dead_cwd.chain_rm_b")
+  checkValid "model.dead_cwd.chain_rm_b" (wd5b, md5b)
+  assertTrue "model.dead_cwd.chain_b_755"
+    (md5b.cwd == .dead 0o755 1000 1000 (.dead 0o755 1000 1000 (.live (ap ["base", "a"]))) &&
+      (step wd5b md5b .cwd (.err .notFound)).isSome &&
+      (step wd5b md5b .cwd (.err .permissionDenied)).isNone)
+  let some (wd5c, md5c) := step wd5b md5b (.rename (b "/base/a") (b "/base/x")) .unit
+    | throw (IO.userError "model.dead_cwd.chain_ren_a")
+  checkValid "model.dead_cwd.chain_ren_a" (wd5c, md5c)
+  let some (wd5d, md5d) := step wd5c md5c (.chmod (b "/base/x") 0o111) .unit
+    | throw (IO.userError "model.dead_cwd.chain_ch_x")
+  checkValid "model.dead_cwd.chain_ch_x" (wd5d, md5d)
+  assertTrue "model.dead_cwd.chain_x_111"
+    (md5d.cwd == .dead 0o755 1000 1000 (.dead 0o755 1000 1000 (.live (ap ["base", "x"]))) &&
+      (step wd5d md5d .cwd (.err .permissionDenied)).isSome &&
+      (step wd5d { md5d with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let some (wd5e, md5e) := step wd5d md5d (.rmdir (b "/base/x")) .unit
+    | throw (IO.userError "model.dead_cwd.chain_rm_x")
+  checkValid "model.dead_cwd.chain_rm_x" (wd5e, md5e)
+  let expectTriple :=
+    CwdState.dead 0o755 1000 1000
+      (.dead 0o755 1000 1000 (.dead 0o111 1000 1000 (.live (ap ["base"]))))
+  assertTrue "model.dead_cwd.chain_triple"
+    (md5e.cwd == expectTriple &&
+      (step wd5e md5e .cwd (.err .permissionDenied)).isSome &&
+      (step wd5e { md5e with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let some (wd5f, md5f) := step wd5c md5c (.chmod (b "/base/x") 0o444) .unit
+    | throw (IO.userError "model.dead_cwd.chain_ch_x444")
+  let some (wd5g, md5g) := step wd5f md5f (.rename (b "/base/src") (b "/base/x")) .unit
+    | throw (IO.userError "model.dead_cwd.chain_ren_over_x")
+  checkValid "model.dead_cwd.chain_ren_over_x" (wd5g, md5g)
+  let expectRenOver :=
+    CwdState.dead 0o755 1000 1000
+      (.dead 0o755 1000 1000 (.dead 0o444 1000 1000 (.live (ap ["base"]))))
+  assertTrue "model.dead_cwd.chain_ren_over_x"
+    (md5g.cwd == expectRenOver &&
+      (step wd5g md5g .cwd (.err .permissionDenied)).isSome &&
+      (step wd5g { md5g with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let (wd6, md6) := mkBase [
+    (.root, .dir 0o711),
+    (ap ["base"], .dir 0o755),
+    (ap ["base", "sub"], .dir 0o755)
+  ] [(.root, (0, 0))] [] (cwdPath := ap ["base", "sub"])
+  let some (wd6a, md6a) := step wd6 md6 (.rmdir (b "/base/sub")) .unit
+    | throw (IO.userError "model.dead_cwd.root_711_rm")
+  checkValid "model.dead_cwd.root_711" (wd6a, md6a)
+  assertTrue "model.dead_cwd.root_711"
+    ((step wd6a md6a .cwd (.err .permissionDenied)).isSome &&
+      (step wd6a { md6a with euid := 0 } .cwd (.err .permissionDenied)).isNone)
+  let nestBadMode :=
+    CwdState.dead 0o755 1000 1000
+      (.dead 0o755 1000 1000 (.dead 0o10000 1000 1000 (.live (ap ["base"]))))
+  let nestMissing :=
+    CwdState.dead 0o755 1000 1000 (.dead 0o755 1000 1000 (.live (ap ["base", "missing"])))
+  let nestFile :=
+    CwdState.dead 0o755 1000 1000 (.dead 0o755 1000 1000 (.live (ap ["base", "f"])))
+  let nestBadPar :=
+    CwdState.dead 0o755 1000 1000 (.dead 0o755 1000 1000 (.live badPar))
+  assertTrue "model.dead_cwd.valid_nested"
+    (!({ md5 with cwd := nestBadMode }).isValid wd5 &&
+      !({ md5 with cwd := nestMissing }).isValid wd5 &&
+      !({ md5 with cwd := nestFile }).isValid wd5 &&
+      !({ md5 with cwd := nestBadPar }).isValid wd5)
   let (wrn, mrn) := mkBase [
     (ap ["f"], .file (b "x") 0o644),
     (ap ["ro"], .dir 0o555),
