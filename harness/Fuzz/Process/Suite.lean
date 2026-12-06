@@ -734,9 +734,9 @@ private def checkPureModel : IO Unit := do
       (.error .permissionDenied) wProt
 
   let checkBound (tag : String) (em : ExecMeta) (okSpec bigSpec : RunSpec)
-      (effEnv : Array EnvEntry) : IO Unit := do
+      (effEnv : Array EnvEntry) (bigEnv : Array EnvEntry := effEnv) : IO Unit := do
     assertTrue s!"pure mayBeTooBig {tag} at budget false" (!mayBeTooBig em okSpec effEnv)
-    assertTrue s!"pure mayBeTooBig {tag} over budget true" (mayBeTooBig em bigSpec effEnv)
+    assertTrue s!"pure mayBeTooBig {tag} over budget true" (mayBeTooBig em bigSpec bigEnv)
     assertTrue s!"pure step {tag} at budget accepts ok" <|
       step okOracle wNoPerm em okSpec (.ok okRes) wNoPerm
     assertTrue s!"pure step {tag} at budget rejects invalidInput" <|
@@ -746,57 +746,76 @@ private def checkPureModel : IO Unit := do
     assertTrue s!"pure step {tag} over budget accepts invalidInput" <|
       step okOracle wNoPerm em bigSpec (.error .invalidInput) wNoPerm
 
-  let emStackInf : ExecMeta := { emNoPerm with rlimStack := none }
+  let mkArgSpec (len : Nat) : RunSpec :=
+    { program := b "/bin/p", args := #[repByte 0x61 len], env := some #[] }
+  let minSpec : RunSpec := { program := b "/bin/p", env := some #[] }
+  for r in #[0, 4096, 8191] do
+    let emOnePage : ExecMeta := { emNoPerm with rlimStack := some r }
+    assertTrue s!"pure mayBeTooBig tiny {r} false" (!mayBeTooBig emOnePage minSpec #[])
+    assertTrue s!"pure step tiny {r} accepts ok" <|
+      step okOracle wNoPerm emOnePage minSpec (.ok okRes) wNoPerm
+    assertTrue s!"pure step tiny {r} rejects invalidInput" <|
+      !step okOracle wNoPerm emOnePage minSpec (.error .invalidInput) wNoPerm
+    checkBound s!"onePage {r}" emOnePage (mkArgSpec 4042) (mkArgSpec 4043) #[]
+
+  let emStack8k : ExecMeta := { emNoPerm with rlimStack := some 8192 }
+  assertTrue "pure mayBeTooBig 8k allows 4043" (!mayBeTooBig emStack8k (mkArgSpec 4043) #[])
+  checkBound "twoPage 8k" emStack8k (mkArgSpec 8138) (mkArgSpec 8139) #[]
+
+  let emPage16k0 : ExecMeta := { emNoPerm with pageSize := 16384, rlimStack := some 0 }
+  let emPage64k0 : ExecMeta := { emNoPerm with pageSize := 65536, rlimStack := some 0 }
+  checkBound "onePage 16k r=0" emPage16k0 (mkArgSpec 16330) (mkArgSpec 16331) #[]
+  checkBound "onePage 64k r=0" emPage64k0 (mkArgSpec 65482) (mkArgSpec 65483) #[]
+
   let emStack16k : ExecMeta := { emNoPerm with rlimStack := some 16384 }
-  let spec128kOk : RunSpec := { program := b "/bin/p", args := #[repByte 0x61 122824], env := some #[] }
-  let spec128kBig : RunSpec := { program := b "/bin/p", args := #[repByte 0x61 122825], env := some #[] }
-  let spec16kOk : RunSpec := { program := b "/bin/p", args := #[repByte 0x61 8136], env := some #[] }
-  let spec16kBig : RunSpec := { program := b "/bin/p", args := #[repByte 0x61 8137], env := some #[] }
-  checkBound "8m" emNoPerm spec128kOk spec128kBig #[]
-  checkBound "inf" emStackInf spec128kOk spec128kBig #[]
-  checkBound "16k" emStack16k spec16kOk spec16kBig #[]
+  checkBound "16k" emStack16k (mkArgSpec 16330) (mkArgSpec 16331) #[]
 
   let envPairs : Array (ByteArray × ByteArray) := #[(b "AB", b "CD"), (b "E", b "")]
   let envEntries : Array EnvEntry := envPairs.map fun (k, v) => ⟨k, v⟩
   let specEnvOk : RunSpec :=
-    { program := b "/bin/p", args := #[b "", repByte 0x61 8102], env := some envPairs }
+    { program := b "/bin/p", args := #[b "", repByte 0x61 16320], env := some envPairs }
   let specEnvBig : RunSpec :=
-    { program := b "/bin/p", args := #[b "", repByte 0x61 8103], env := some envPairs }
+    { program := b "/bin/p", args := #[b "", repByte 0x61 16321], env := some envPairs }
   checkBound "explicit env" emStack16k specEnvOk specEnvBig envEntries
 
   let selfEnv : Array EnvEntry := #[⟨b "K", b "V"⟩]
-  let specInhOk : RunSpec := { program := b "/bin/p", args := #[repByte 0x61 8124], env := none }
-  let specInhBig : RunSpec := { program := b "/bin/p", args := #[repByte 0x61 8125], env := none }
+  let specInhOk : RunSpec := { program := b "/bin/p", args := #[repByte 0x61 16326], env := none }
+  let specInhBig : RunSpec := { program := b "/bin/p", args := #[repByte 0x61 16327], env := none }
   checkBound "inherit env" emStack16k specInhOk specInhBig selfEnv
   assertTrue "pure step empty env at inherit boundary rejects invalidInput" <|
     !step okOracle wNoPerm emStack16k { specInhBig with env := some #[] }
       (.error .invalidInput) wNoPerm
 
-  let emPage16k : ExecMeta := { emNoPerm with pageSize := 16384 }
-  let emPage64k : ExecMeta := { emNoPerm with pageSize := 65536 }
-  checkBound "page16k" emPage16k
-    { program := b "/bin/p", args := #[repByte 0x61 110536], env := some #[] }
-    { program := b "/bin/p", args := #[repByte 0x61 110537], env := some #[] } #[]
-  checkBound "page64k" emPage64k
-    { program := b "/bin/p", args := #[repByte 0x61 61384], env := some #[] }
-    { program := b "/bin/p", args := #[repByte 0x61 61385], env := some #[] } #[]
-  for (lbl, emPs) in #[("4k", emNoPerm), ("16k", emPage16k), ("64k", emPage64k)] do
-    let overStr : RunSpec :=
-      { program := b "/bin/p", args := #[repByte 0x61 (32 * emPs.pageSize)], env := some #[] }
-    assertTrue s!"pure mayBeTooBig {lbl} over 32*pageSize" (mayBeTooBig emPs overStr #[])
+  for r in #[262144, 524288] do
+    checkBound s!"argLimit {r}" { emNoPerm with rlimStack := some r }
+      (mkArgSpec 131010) (mkArgSpec 131011) #[]
 
-  let minSpec : RunSpec := { program := b "/bin/p", env := some #[] }
-  for r in #[0, 4096, 8192] do
-    let emTiny : ExecMeta := { emNoPerm with rlimStack := some r }
-    assertTrue s!"pure mayBeTooBig tiny {r}" (mayBeTooBig emTiny minSpec #[])
-    assertTrue s!"pure step tiny {r} accepts ok" <|
-      step okOracle wNoPerm emTiny minSpec (.ok okRes) wNoPerm
-    assertTrue s!"pure step tiny {r} accepts invalidInput" <|
-      step okOracle wNoPerm emTiny minSpec (.error .invalidInput) wNoPerm
+  let chunk100k := repByte 0x61 100000
+  let mkChunkedSpec (k tail : Nat) : RunSpec :=
+    { program := b "/bin/p", args := (Array.replicate k chunk100k).push (repByte 0x61 tail), env := some #[] }
+  checkBound "argLimit 8m" emNoPerm (mkChunkedSpec 20 96910) (mkChunkedSpec 20 96911) #[]
+  let emStack24m : ExecMeta := { emNoPerm with rlimStack := some 25165824 }
+  let emStackInf : ExecMeta := { emNoPerm with rlimStack := none }
+  checkBound "argLimit 24m" emStack24m (mkChunkedSpec 62 90836) (mkChunkedSpec 62 90837) #[]
+  checkBound "argLimit inf" emStackInf (mkChunkedSpec 62 90836) (mkChunkedSpec 62 90837) #[]
 
+  for (lbl, ps) in #[("4k", 4096), ("16k", 16384), ("64k", 65536)] do
+    let emPsInf : ExecMeta := { emStackInf with pageSize := ps }
+    checkBound s!"maxArgStrlen {lbl}" emPsInf
+      (mkArgSpec (32 * ps - 1)) (mkArgSpec (32 * ps)) #[]
+  let okStrEnvPairs : Array (ByteArray × ByteArray) := #[(b "K", repByte 0x61 131069)]
+  let bigStrEnvPairs : Array (ByteArray × ByteArray) := #[(b "K", repByte 0x61 131070)]
+  let okStrEnvEff : Array EnvEntry := okStrEnvPairs.map fun (k, v) => ⟨k, v⟩
+  let bigStrEnvEff : Array EnvEntry := bigStrEnvPairs.map fun (k, v) => ⟨k, v⟩
+  checkBound "maxArgStrlen env 4k" emStackInf
+    { program := b "/bin/p", env := some okStrEnvPairs }
+    { program := b "/bin/p", env := some bigStrEnvPairs }
+    okStrEnvEff bigStrEnvEff
+
+  let specOverStr : RunSpec := mkArgSpec 131072
   let emptySmallSpec : RunSpec := { program := b "/bin/empty", env := some #[] }
   let emptyBigSpec : RunSpec :=
-    { program := b "/bin/empty", args := #[repByte 0x61 122825], env := some #[] }
+    { program := b "/bin/empty", args := #[repByte 0x61 131072], env := some #[] }
   assertTrue "pure empty big accepts notExecutable" <|
     step rejectOracle wNoPerm emRoot emptyBigSpec (.error .notExecutable) wNoPerm
   assertTrue "pure empty big accepts invalidInput" <|
@@ -808,16 +827,16 @@ private def checkPureModel : IO Unit := do
 
   let loadErrOracle : ChildOracle := fun _ => .loadErr [.notExecutable]
   assertTrue "pure loadErr big accepts notExecutable" <|
-    step loadErrOracle wNoPerm emNoPerm spec128kBig (.error .notExecutable) wNoPerm
+    step loadErrOracle wNoPerm emNoPerm specOverStr (.error .notExecutable) wNoPerm
   assertTrue "pure loadErr big accepts invalidInput" <|
-    step loadErrOracle wNoPerm emNoPerm spec128kBig (.error .invalidInput) wNoPerm
+    step loadErrOracle wNoPerm emNoPerm specOverStr (.error .invalidInput) wNoPerm
   assertTrue "pure loadErr big rejects ok" <|
-    !step loadErrOracle wNoPerm emNoPerm spec128kBig (.ok okRes) wNoPerm
+    !step loadErrOracle wNoPerm emNoPerm specOverStr (.ok okRes) wNoPerm
   assertTrue "pure loadErr small rejects invalidInput" <|
     !step loadErrOracle wNoPerm emNoPerm minSpec (.error .invalidInput) wNoPerm
 
   let protBigSpec : RunSpec :=
-    { program := b "/tmp/sticky/lb/p", args := #[repByte 0x61 122825], env := some #[] }
+    { program := b "/tmp/sticky/lb/p", args := #[repByte 0x61 131072], env := some #[] }
   assertTrue "pure mayProt big accepts permissionDenied" <|
     step okOracle wProt emProt protBigSpec (.error .permissionDenied) wProt
   assertTrue "pure mayProt big accepts invalidInput" <|
@@ -825,7 +844,7 @@ private def checkPureModel : IO Unit := do
   assertTrue "pure mayProt big accepts ok" <|
     step okOracle wProt emProt protBigSpec (.ok okRes) wProt
   assertTrue "pure step over budget rejects mutated world on invalidInput" <|
-    !step okOracle wNoPerm emNoPerm spec128kBig (.error .invalidInput) envRecreated.1
+    !step okOracle wNoPerm emNoPerm specOverStr (.error .invalidInput) envRecreated.1
 
   let interpOracle : ChildOracle := fun _ => .exec (fun r _ => r == okRes) [.invalidInput]
   assertTrue "pure minSpec not too big" (!mayBeTooBig emNoPerm minSpec #[])
@@ -1012,7 +1031,7 @@ private def checkPureModel : IO Unit := do
     !step pOracle envRecreated.1 envRecreated.2 { program := b "/bin/p" }
       (.error .permissionDenied) envRecreated.1
 
-  let bigArg := repByte 0x61 122825
+  let bigArg := repByte 0x61 131072
   let bigArgsSpec : RunSpec :=
     { program := b "/bin/p", args := #[b "args", bigArg], env := some #[] }
   assertTrue "pure probeOracle big args mayBeTooBig" (mayBeTooBig emFake bigArgsSpec #[])
@@ -1020,7 +1039,7 @@ private def checkPureModel : IO Unit := do
     step pOracle wFake emFake bigArgsSpec (.ok { emptyOk with stdout := bigArg.push 0 }) wFake
   assertTrue "pure probeOracle big args rejects truncated output" <|
     !step pOracle wFake emFake bigArgsSpec
-      (.ok { emptyOk with stdout := (repByte 0x61 122824).push 0 }) wFake
+      (.ok { emptyOk with stdout := (repByte 0x61 131071).push 0 }) wFake
   assertTrue "pure probeOracle big args accepts invalidInput" <|
     step pOracle wFake emFake bigArgsSpec (.error .invalidInput) wFake
 
@@ -1268,35 +1287,84 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
   assertTrue "e2big 4MiB returns invalidInput" (e2bigOut matches .error .invalidInput)
   expectStep "e2big 4MiB" rejectOracle env e2bigSpec e2bigOut
 
+  let packSizes (tag : String) (chunkSz overhead rem : Nat) : IO (Array Nat) := do
+    let step := chunkSz + overhead
+    assertTrue s!"{tag}: rem >= step" (rem >= step)
+    let k := rem / step
+    let left := rem % step
+    if left == 0 then
+      pure (Array.replicate k chunkSz)
+    else if left < overhead then
+      pure ((Array.replicate (k - 1) chunkSz).push (chunkSz + left))
+    else
+      pure ((Array.replicate k chunkSz).push (left - overhead))
+
+  let argLimit := match env.2.rlimStack with
+    | none => 6291456
+    | some r => max (min (r / 4) 6291456) 131072
+  let baseArgs := (probe.size + 1) + 5 + (probe.size + 32) + 2 * 8
+  let baseEnv := (probe.size + 1) + 5 + 2 + 7 + (probe.size + 32) + 4 * 8
+
   if env.2.rlimStack.all (· >= 262144) then
-    let budget : Nat := 131072
-    let argsOverhead := (probe.size + 1) + 5 + 1 + 3 * 8 + 4128 + env.2.pageSize
-    assertTrue "exact args overhead fits" (budget >= argsOverhead)
-    let exactArg := repByte 0x61 (budget - argsOverhead)
+    assertTrue "exact args base fits" (argLimit >= baseArgs)
+    let okArgSizes ← packSizes "exact argLimit args" 100000 9 (argLimit - baseArgs)
     let exactArgsSpec : RunSpec :=
-      { program := probe, args := #[b "args", exactArg], env := some #[] }
-    assertTrue "exact budget args not mayBeTooBig" (!mayBeTooBig env.2 exactArgsSpec #[])
+      { program := probe, args := #[b "echo"] ++ okArgSizes.map (repByte 0x61), env := some #[] }
+    assertTrue "exact argLimit args not mayBeTooBig" (!mayBeTooBig env.2 exactArgsSpec #[])
     let exactArgsOut ← run exactArgsSpec
-    assertTrue "exact budget args ok" (exactArgsOut matches .ok _)
-    expectStep "exact budget args" oracle env exactArgsSpec exactArgsOut
+    assertTrue "exact argLimit args ok" (exactArgsOut matches .ok _)
+    expectStep "exact argLimit args" oracle env exactArgsSpec exactArgsOut
 
-    let envOverhead := (probe.size + 1) + 4 + 7 + 5 + 4 * 8 + 4128 + env.2.pageSize
-    assertTrue "exact env overhead fits" (budget >= envOverhead)
-    let mkBigEnv (valLen : Nat) : Array (ByteArray × ByteArray) × Array EnvEntry :=
-      let pairs := #[(b "EMPTY", b ""), (b "BIG", repByte 0x62 valLen)]
+    let overArgSizes ← packSizes "over argLimit+1 args" 100000 9 (argLimit - baseArgs + 1)
+    let overArgsSpec : RunSpec :=
+      { program := probe, args := #[b "echo"] ++ overArgSizes.map (repByte 0x61), env := some #[] }
+    assertTrue "over argLimit+1 args mayBeTooBig" (mayBeTooBig env.2 overArgsSpec #[])
+    expectStep "over argLimit+1 args" oracle env overArgsSpec (← run overArgsSpec)
+
+    assertTrue "exact env base fits" (argLimit >= baseEnv)
+    let mkPackedEnv (sizes : Array Nat) : Array (ByteArray × ByteArray) × Array EnvEntry :=
+      let pairs := #[(b "EMPTY", b "")] ++ sizes.map fun n => (b "B", repByte 0x62 n)
       (pairs, pairs.map fun (k, v) => ⟨k, v⟩)
-    let (exactPairs, exactEff) := mkBigEnv (budget - envOverhead)
+    let okEnvSizes ← packSizes "exact argLimit env" 100000 11 (argLimit - baseEnv)
+    let (exactPairs, exactEff) := mkPackedEnv okEnvSizes
     let exactEnvSpec : RunSpec :=
-      { program := probe, args := #[b "env"], env := some exactPairs }
-    assertTrue "exact budget env not mayBeTooBig" (!mayBeTooBig env.2 exactEnvSpec exactEff)
+      { program := probe, args := #[b "exit", b "0"], env := some exactPairs }
+    assertTrue "exact argLimit env not mayBeTooBig" (!mayBeTooBig env.2 exactEnvSpec exactEff)
     let exactEnvOut ← run exactEnvSpec
-    assertTrue "exact budget env ok" (exactEnvOut matches .ok _)
-    expectStep "exact budget env" oracle env exactEnvSpec exactEnvOut
+    assertTrue "exact argLimit env ok" (exactEnvOut matches .ok _)
+    expectStep "exact argLimit env" oracle env exactEnvSpec exactEnvOut
 
-    let (bigPairs, bigEff) := mkBigEnv (budget - envOverhead + 1)
-    let spBig : RunSpec := { program := probe, args := #[b "env"], env := some bigPairs }
-    assertTrue "over budget+1 env mayBeTooBig" (mayBeTooBig env.2 spBig bigEff)
-    expectStep "over budget+1 env" oracle env spBig (← run spBig)
+    let overEnvSizes ← packSizes "over argLimit+1 env" 100000 11 (argLimit - baseEnv + 1)
+    let (bigPairs, bigEff) := mkPackedEnv overEnvSizes
+    let spBig : RunSpec :=
+      { program := probe, args := #[b "exit", b "0"], env := some bigPairs }
+    assertTrue "over argLimit+1 env mayBeTooBig" (mayBeTooBig env.2 spBig bigEff)
+    expectStep "over argLimit+1 env" oracle env spBig (← run spBig)
+
+    let nearEnvPairs : Array (ByteArray × ByteArray) :=
+      #[(b "EMPTY", b ""), (b "BIG", repByte 0x62 100000)]
+    let nearEnvEff : Array EnvEntry := nearEnvPairs.map fun (k, v) => ⟨k, v⟩
+    let nearEnvSpec : RunSpec := { program := probe, args := #[b "env"], env := some nearEnvPairs }
+    assertTrue "near-128k env not mayBeTooBig" (!mayBeTooBig env.2 nearEnvSpec nearEnvEff)
+    let nearEnvOut ← run nearEnvSpec
+    assertTrue "near-128k env ok" (nearEnvOut matches .ok _)
+    expectStep "near-128k env" oracle env nearEnvSpec nearEnvOut
+
+  let strLim := 32 * env.2.pageSize
+  let overOneStr : RunSpec :=
+    { program := probe, args := #[b "echo", repByte 0x61 strLim], env := some #[] }
+  assertTrue "over MAX_ARG_STRLEN mayBeTooBig" (mayBeTooBig env.2 overOneStr #[])
+  let overOneStrOut ← run overOneStr
+  assertTrue "over MAX_ARG_STRLEN returns invalidInput" (overOneStrOut matches .error .invalidInput)
+  expectStep "over MAX_ARG_STRLEN" oracle env overOneStr overOneStrOut
+
+  if argLimit >= strLim + baseArgs + 8 && env.2.rlimStack.all (· >= 262144) then
+    let okOneStr : RunSpec :=
+      { program := probe, args := #[b "args", repByte 0x61 (strLim - 1)], env := some #[] }
+    assertTrue "ok MAX_ARG_STRLEN-1 not mayBeTooBig" (!mayBeTooBig env.2 okOneStr #[])
+    let okOneStrOut ← run okOneStr
+    assertTrue "ok MAX_ARG_STRLEN-1 ok" (okOneStrOut matches .ok _)
+    expectStep "ok MAX_ARG_STRLEN-1" oracle env okOneStr okOneStrOut
 
   let env4m : RunSpec :=
     { program := probe, args := #[b "env"], env := some #[(b "BIG", repByte 0x42 4194304)] }
@@ -1309,20 +1377,43 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
     args := #[b "echo"] ++ Array.replicate 24 (repByte 0x61 100000)
     env := some #[]
   }
-  assertTrue "e2big multi-arg mayBeTooBig" (mayBeTooBig env.2 multiSpec #[])
   let multiOut ← run multiSpec
   if env.2.rlimStack.any (· <= 8388608) then
+    assertTrue "e2big multi-arg mayBeTooBig" (mayBeTooBig env.2 multiSpec #[])
     assertTrue "e2big multi-arg returns invalidInput" (multiOut matches .error .invalidInput)
+  if env.2.rlimStack.all (· >= 10485760) then
+    assertTrue "multi-arg not mayBeTooBig at >=10MiB" (!mayBeTooBig env.2 multiSpec #[])
+    assertTrue "multi-arg ok at >=10MiB" (multiOut matches .ok _)
   expectStep "e2big multi-arg" oracle env multiSpec multiOut
+
+  let over6mSpec : RunSpec := {
+    program := probe
+    args := #[b "echo"] ++ Array.replicate 64 (repByte 0x61 100000)
+    env := some #[]
+  }
+  assertTrue "e2big over 6MiB mayBeTooBig" (mayBeTooBig env.2 over6mSpec #[])
+  let over6mOut ← run over6mSpec
+  assertTrue "e2big over 6MiB returns invalidInput" (over6mOut matches .error .invalidInput)
+  expectStep "e2big over 6MiB" oracle env over6mSpec over6mOut
 
   let chunk65k := repByte 0x61 65600
   let pairSpec : RunSpec :=
     { program := probe, args := #[b "echo", chunk65k, chunk65k], env := some #[] }
-  assertTrue "e2big pair 131k mayBeTooBig" (mayBeTooBig env.2 pairSpec #[])
   let pairOut ← run pairSpec
   if env.2.rlimStack.any (· <= 524288) then
+    assertTrue "e2big pair 131k mayBeTooBig" (mayBeTooBig env.2 pairSpec #[])
     assertTrue "e2big pair 131k returns invalidInput" (pairOut matches .error .invalidInput)
+  if env.2.rlimStack.all (· >= 600000) then
+    assertTrue "pair 131k not mayBeTooBig at >=600k" (!mayBeTooBig env.2 pairSpec #[])
+    assertTrue "pair 131k ok at >=600k" (pairOut matches .ok _)
   expectStep "e2big pair 131k" oracle env pairSpec pairOut
+
+  if (probe.size + 1) + 5 + 2 + (probe.size + 32) + 8 <= env.2.pageSize then
+    let tinyLiveSpec : RunSpec :=
+      { program := probe, args := #[b "exit", b "0"], env := some #[] }
+    assertTrue "single-page live sanity not mayBeTooBig" (!mayBeTooBig env.2 tinyLiveSpec #[])
+    assertTrue "single-page live sanity r=0 not mayBeTooBig"
+      (!mayBeTooBig { env.2 with rlimStack := some 0 } tinyLiveSpec #[])
 
   let arg4m := repByte 0x41 4194304
   let bigMiss : RunSpec := { program := joinPath tmpDir (b "missing"), args := #[arg4m] }
