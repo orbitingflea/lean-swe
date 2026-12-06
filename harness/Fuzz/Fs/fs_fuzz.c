@@ -7,8 +7,10 @@
 #include <limits.h>
 #include <poll.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -56,6 +58,37 @@ static int is_sandbox_root(const char *path) {
   int ok = has_prefix(path, real_tmp) && has_prefix(path + tlen, tag);
   free(real_tmp);
   return ok;
+}
+
+static int no_dotdot(const char *p) {
+  const char *s = p;
+  while (*s != '\0') {
+    while (*s == '/') s++;
+    const char *end = s;
+    while (*end != '\0' && *end != '/') end++;
+    if (end - s == 2 && s[0] == '.' && s[1] == '.') return 0;
+    s = end;
+  }
+  return 1;
+}
+
+static int resolve_sandbox_path(b_lean_obj_arg obj, char **out) {
+  char *raw = to_cstr(obj);
+  if (raw == NULL) return EINVAL;
+  if (!is_sandbox_root(raw) || !no_dotdot(raw)) {
+    free(raw);
+    return EPERM;
+  }
+  char *resolved = realpath(raw, NULL);
+  int e = errno;
+  free(raw);
+  if (resolved == NULL) return e != 0 ? e : EIO;
+  if (!is_sandbox_root(resolved)) {
+    free(resolved);
+    return EPERM;
+  }
+  *out = resolved;
+  return 0;
 }
 
 static int rm_rec(const char *path) {
@@ -309,4 +342,42 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_chgrp(b_lean_obj_arg path_obj, uint32_t
 LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_close_fd(uint32_t fd_u) {
   (void)close((int)fd_u);
   return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_mount_tmpfs(b_lean_obj_arg path_obj, uint32_t mode) {
+  char *path = NULL;
+  int err = resolve_sandbox_path(path_obj, &path);
+  if (err != 0) return mk_err(err);
+  char opts[64];
+  int n = snprintf(opts, sizeof(opts), "size=4m,mode=%04o", (unsigned)(mode & 07777u));
+  if (n < 0 || (size_t)n >= sizeof(opts)) {
+    free(path);
+    return mk_err(EINVAL);
+  }
+  int rc = mount("tmpfs", path, "tmpfs", 0, opts);
+  int e = errno;
+  free(path);
+  if (rc == 0) return lean_io_result_mk_ok(lean_box(1));
+  if (e == EPERM || e == EACCES || e == ENOSYS) return lean_io_result_mk_ok(lean_box(0));
+  return mk_err(e);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_bind_mount(b_lean_obj_arg src_obj,
+                                                    b_lean_obj_arg dst_obj) {
+  char *src = NULL;
+  int err = resolve_sandbox_path(src_obj, &src);
+  if (err != 0) return mk_err(err);
+  char *dst = NULL;
+  err = resolve_sandbox_path(dst_obj, &dst);
+  if (err != 0) {
+    free(src);
+    return mk_err(err);
+  }
+  int rc = mount(src, dst, NULL, MS_BIND, NULL);
+  int e = errno;
+  free(src);
+  free(dst);
+  if (rc == 0) return lean_io_result_mk_ok(lean_box(1));
+  if (e == EPERM || e == EACCES || e == ENOSYS) return lean_io_result_mk_ok(lean_box(0));
+  return mk_err(e);
 }
