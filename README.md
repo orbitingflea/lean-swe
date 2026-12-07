@@ -22,7 +22,7 @@ lake build --wfail
 lake -d proofs build --wfail
 lake -d harness build --wfail
 bash scripts/run_all.sh
-harness/.lake/build/bin/leanswe-fuzz --all --steps 500
+LEANSWE_FS_REQUIRE_NS=1 harness/.lake/build/bin/leanswe-fuzz --all --steps 500
 ```
 
 ## License

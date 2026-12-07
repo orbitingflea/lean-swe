@@ -12,7 +12,10 @@ private def suites : List FuzzSuite :=
   [Fuzz.Clock.suite, Fuzz.EnvVars.suite, Fuzz.Fs.suite, Fuzz.Process.suite, Fuzz.Random.suite,
     Fuzz.Stdio.suite]
 private def usage : String :=
-  "Usage: leanswe-fuzz [--list-suites | --all | --suite <name>...] [--steps <n>] [--seed <u64>]"
+  "Usage:\n" ++
+  "  leanswe-fuzz (-h | --help)\n" ++
+  "  leanswe-fuzz --list-suites\n" ++
+  "  leanswe-fuzz (--all | (--suite <name>)...) [--steps <n>] [--seed <u64>]"
 
 private structure Cli where
   help : Bool := false
@@ -38,7 +41,8 @@ private def parseU64 (base : Nat) : List Char → Option UInt64
 
 private def parseCli (reg : List FuzzSuite) (args : List String) (c : Cli := {}) :
     Except String Action := do
-  let badVal (v : String) := v.isEmpty || v.startsWith "-" || v.toList.all Char.isWhitespace
+  let isMissingVal (v : String) :=
+    v.isEmpty || v.startsWith "--" || v == "-h" || v.toList.all Char.isWhitespace
   match args with
   | [] =>
     if c.help then
@@ -58,28 +62,43 @@ private def parseCli (reg : List FuzzSuite) (args : List String) (c : Cli := {})
         | some s => .ok s
         | none => .error s!"UNKNOWN_SUITE: {n}"
     return .run sel (c.seed?.getD 0x517cc1b727220a95) (c.steps?.getD 1000)
-  | "-h" :: rest | "--help" :: rest => parseCli reg rest { c with help := true }
-  | "--list-suites" :: rest => parseCli reg rest { c with list := true }
-  | "--all" :: rest => parseCli reg rest { c with all := true }
-  | "--suite" :: v :: rest =>
-    if badVal v then throw "MISSING_VALUE: --suite"
-    let next := if c.suites.contains v then c.suites else c.suites ++ [v]
-    parseCli reg rest { c with suites := next }
-  | "--steps" :: v :: rest =>
-    if badVal v then throw "MISSING_VALUE: --steps"
-    let some n := parseU64 10 v.toList | throw s!"INVALID_STEPS: {v}"
-    if n == 0 then throw s!"INVALID_STEPS: {v}"
-    parseCli reg rest { c with steps? := some n.toNat }
-  | "--seed" :: v :: rest =>
-    if badVal v then throw "MISSING_VALUE: --seed"
-    let parsed := match v.toList with
-      | '0' :: 'x' :: xs | '0' :: 'X' :: xs => parseU64 16 xs
-      | xs => parseU64 10 xs
-    let some s := parsed | throw s!"INVALID_SEED: {v}"
-    parseCli reg rest { c with seed? := some s }
+  | "-h" :: rest | "--help" :: rest =>
+    if c.help then throw "DUPLICATE_FLAG: --help"
+    parseCli reg rest { c with help := true }
+  | "--list-suites" :: rest =>
+    if c.list then throw "DUPLICATE_FLAG: --list-suites"
+    parseCli reg rest { c with list := true }
+  | "--all" :: rest =>
+    if c.all then throw "DUPLICATE_FLAG: --all"
+    parseCli reg rest { c with all := true }
+  | "--suite" :: rest =>
+    match rest with
+    | v :: rest' =>
+      if isMissingVal v || v.startsWith "-" then throw "MISSING_VALUE: --suite"
+      let next := if c.suites.contains v then c.suites else c.suites ++ [v]
+      parseCli reg rest' { c with suites := next }
+    | [] => throw "MISSING_VALUE: --suite"
+  | "--steps" :: rest =>
+    if c.steps?.isSome then throw "DUPLICATE_FLAG: --steps"
+    match rest with
+    | v :: rest' =>
+      if isMissingVal v then throw "MISSING_VALUE: --steps"
+      let some n := parseU64 10 v.toList | throw s!"INVALID_STEPS: {v}"
+      if n == 0 then throw s!"INVALID_STEPS: {v}"
+      parseCli reg rest' { c with steps? := some n.toNat }
+    | [] => throw "MISSING_VALUE: --steps"
+  | "--seed" :: rest =>
+    if c.seed?.isSome then throw "DUPLICATE_FLAG: --seed"
+    match rest with
+    | v :: rest' =>
+      if isMissingVal v then throw "MISSING_VALUE: --seed"
+      let parsed := match v.toList with
+        | '0' :: 'x' :: xs | '0' :: 'X' :: xs => parseU64 16 xs
+        | xs => parseU64 10 xs
+      let some s := parsed | throw s!"INVALID_SEED: {v}"
+      parseCli reg rest' { c with seed? := some s }
+    | [] => throw "MISSING_VALUE: --seed"
   | tok :: _ =>
-    if tok == "--suite" || tok == "--steps" || tok == "--seed" then
-      throw s!"MISSING_VALUE: {tok}"
     throw s!"{if tok.startsWith "-" then "UNKNOWN_FLAG" else "UNEXPECTED_ARG"}: {tok}"
 
 private def writeLine (h : IO.FS.Stream) (msg : String) : IO Unit := do
