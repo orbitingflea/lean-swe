@@ -641,7 +641,7 @@ def checkExternAndIr (env : Environment) (manifest : HashMap Name PkgEntry)
         if isProjectDecl env cur then
           let okExt := match d? with
             | some (.extern _ _ _ ed) => matchesExtern cur ed
-            | _ => externs.contains cur
+            | _ => false
           if !okExt then .error ("INVALID_EXTERN", cur)
           else if !allowProjExt then .error ("FORBIDDEN_PURE_IO", cur) else .ok #[]
         else if isNonProjIoExt cur then .error (ioTag, cur) else .ok #[]
@@ -661,12 +661,24 @@ def checkExternAndIr (env : Environment) (manifest : HashMap Name PkgEntry)
     let allIr := sortStr (toString ·.name) <|
       IR.declMapExt.getModuleIREntries env mi.idx ++ IR.declMapExt.getModuleEntries env mi.idx
     let mut badIrExt : HashSet Name := {}
+    let mut seenIrExt : HashSet Name := {}
     for d in allIr do
-      if let .extern _ _ _ ed := d then
-        if !matchesExtern d.name ed && !badIrExt.contains d.name then
+      match d with
+      | .extern _ _ _ ed =>
+        if matchesExtern d.name ed then
+          seenIrExt := seenIrExt.insert d.name
+        else if !badIrExt.contains d.name then
           badIrExt := badIrExt.insert d.name
           let reason := if externs.contains d.name then "IR extern payload mismatch" else "unvalidated IR extern"
           emit s!"INVALID_EXTERN: {d.name} in {mi.name} ({reason})"
+      | .fdecl .. =>
+        if externs.contains d.name && !badIrExt.contains d.name then
+          badIrExt := badIrExt.insert d.name
+          emit s!"INVALID_EXTERN: {d.name} in {mi.name} (extern has compiled IR body)"
+    for (name, _) in sortStr (toString ·.1) externs.toArray do
+      if mi.consts.contains name && !seenIrExt.contains name && !badIrExt.contains name then
+        badIrExt := badIrExt.insert name
+        emit s!"INVALID_EXTERN: {name} in {mi.name} (missing compiled IR extern)"
     let seeds := dedupBy (·.name) allIr
     totalSeeds := totalSeeds + seeds.size
     for d in seeds do
