@@ -46,6 +46,9 @@ private opaque rawGetIds : IO (UInt64 × UInt64)
 @[extern "leanswe_fuzz_process_child_state"]
 private opaque rawChildState (pid : UInt64) : IO UInt8
 
+@[extern "leanswe_fuzz_process_fifo_no_writer"]
+private opaque rawFifoNoWriter (fd : UInt32) : IO Bool
+
 private abbrev Gen := StateM Rng
 private abbrev Env := World × ExecMeta
 
@@ -64,11 +67,17 @@ private def hasPfx (bs pfx : ByteArray) : Bool :=
 private def assertTrue (tag : String) (ok : Bool) : IO Unit := do
   if !ok then throw (IO.userError s!"process fuzz failed ({tag})")
 
-private def waitFifoEof (fd : UInt32) : IO Bool := do
+private def waitUntil (check : IO Bool) : IO Bool := do
   for _ in [:500] do
-    if ← rawReadEof fd then return true
+    if ← check then return true
     IO.sleep 10
   return false
+
+private def waitFifoEof (fd : UInt32) : IO Bool :=
+  waitUntil (rawReadEof fd)
+
+private def waitFifoNoWriter (fd : UInt32) : IO Bool :=
+  waitUntil (rawFifoNoWriter fd)
 
 private def fsOk {α : Type} (tag : String) (act : IO (Except LeanSwe.Io.Fs.FsError α)) : IO α := do
   match ← act with
@@ -604,6 +613,70 @@ private def runSelfEscapeFloodCase (tag : String) (probe : ByteArray) (oracle : 
     rawCloseFd rfd
     discard <| LeanSwe.Io.Fs.unlink pidFile
 
+private def runGcSleepTimeoutCase (tag : String) (probe : ByteArray) (oracle : ChildOracle)
+    (env : Env) (fifo : ByteArray) (pe : String) (timeoutMs : UInt64)
+    (requirePollHup : Bool) : IO Unit := do
+  let rfd ← rawOpenFifo fifo false
+  try
+    if requirePollHup then
+      assertTrue s!"{tag} pre eof false" (!(← rawReadEof rfd))
+    let sp : RunSpec := {
+      program := probe
+      args := #[b "gc_sleep_fifo", fifo, b "30000", b pe]
+      timeoutMs := some timeoutMs
+    }
+    let (out, dt) ← runTimed sp
+    assertTrue s!"{tag} timedOut" (out matches .error .timedOut)
+    assertTrue s!"{tag} bounded" (dt < 10_000_000_000)
+    let gone ← if requirePollHup then waitFifoEof rfd else waitFifoNoWriter rfd
+    let childPid := env.1.procs.nextFreshPid
+    let w' := if gone then env.1 else withGcProc env.1 childPid
+    expectStep tag oracle env sp out w' childPid (elapsedNs := some dt)
+    assertTrue s!"{tag} fifo gone" gone
+  finally
+    rawCloseFd rfd
+
+private def runTouchSleepTimeoutCase (tag : String) (probe : ByteArray) (oracle : ChildOracle)
+    (env : Env) (path stdin : ByteArray) (timeoutMs : UInt64) (requireCreated : Bool)
+    (checkFakeNonEmpty : Bool := false) : IO Unit := do
+  let abs ← requireCanonical tag path
+  assertTrue s!"{tag} pre absent" ((← LeanSwe.Io.Fs.lstat path) matches .error .notFound)
+  try
+    let sp : RunSpec := {
+      program := probe
+      args := #[b "touch_sleep", path, b "30000"]
+      stdin
+      timeoutMs := some timeoutMs
+    }
+    let (out, dt) ← runTimed sp
+    assertTrue s!"{tag} timedOut" (out matches .error .timedOut)
+    assertTrue s!"{tag} bounded" (dt < 10_000_000_000)
+    match ← LeanSwe.Io.Fs.lstat path with
+    | .ok (.file 0 md) =>
+      let (md', uid, gid) ← requireLstatMeta tag path
+      assertTrue s!"{tag} mode match" (md' == md)
+      let envT := setNode env abs (.file ByteArray.empty md) (uid, gid)
+      checkValid tag envT
+      expectStep tag oracle env sp out envT.1 (elapsedNs := some dt)
+      if checkFakeNonEmpty then
+        let envFake := setNode env abs (.file (b "x") md) (uid, gid)
+        checkValid s!"{tag} fake" envFake
+        assertTrue s!"{tag} rejects non-empty"
+          (!step oracle env.1 env.2 sp out envFake.1 (elapsedNs := some dt))
+      fsOk s!"unlink {tag}" (LeanSwe.Io.Fs.unlink path)
+    | .error .notFound =>
+      assertTrue s!"{tag} created" (!requireCreated)
+      expectStep tag oracle env sp out env.1 (elapsedNs := some dt)
+    | other =>
+      throw (IO.userError s!"{tag}: unexpected lstat {repr other}")
+  finally
+    discard <| LeanSwe.Io.Fs.unlink path
+
+private def hasEmptyFile (w : World) (p : AbsPath) : Bool :=
+  match w.fs.nodes.get? p with
+  | some (.file d _) => d.isEmpty
+  | _ => false
+
 private def freshCreateTarget? (call : ExecCall) (raw : ByteArray) : Option AbsPath := do
   let tp ← Fs.Model.parseCanonical? raw
   let base :: revPar := tp.segments.reverse | none
@@ -724,12 +797,8 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
       if call.args.size == 2 then
         match freshCreateTarget? call call.args[1]! with
         | some tp =>
-          let hasEmpty (w' : World) : Bool :=
-            match w'.fs.nodes.get? tp with
-            | some (.file d _) => d.isEmpty
-            | _ => false
-          .exec (fun r w' => r == emptyOk && hasEmpty w') [] (fun _ _ => false)
-            (fun w' => w'.fs.nodes.get? tp == none || hasEmpty w')
+          .exec (fun r w' => r == emptyOk && hasEmptyFile w' tp) [] (fun _ _ => false)
+            (fun w' => w'.fs.nodes.get? tp == none || hasEmptyFile w' tp)
         | none => .exec fun _ _ => false
       else
         ExecPlan.exact exitTwo
@@ -740,23 +809,28 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
           if no < USize.size && ne < USize.size then
             match freshCreateTarget? call call.args[1]! with
             | some tp =>
-              let hasEmpty (w' : World) : Bool :=
-                match w'.fs.nodes.get? tp with
-                | some (.file d _) => d.isEmpty
-                | _ => false
               .exec
                 (fun r w' =>
                   r.status == .exited 0 &&
                     checkDualPattern r.stdout no 0 &&
                     checkDualPattern r.stderr ne 127 &&
-                    hasEmpty w')
+                    hasEmptyFile w' tp)
                 []
-                (fun cap w' => no + ne > cap && hasEmpty w')
-                (fun w' => w'.fs.nodes.get? tp == none || hasEmpty w')
+                (fun cap w' => no + ne > cap && hasEmptyFile w' tp)
+                (fun w' => w'.fs.nodes.get? tp == none || hasEmptyFile w' tp)
             | none => .exec fun _ _ => false
           else
             ExecPlan.exact exitTwo
         | _, _ => ExecPlan.exact exitTwo
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "touch_sleep" then
+      if call.args.size == 3 && (parseU64Bytes? call.args[2]!).isSome then
+        match freshCreateTarget? call call.args[1]! with
+        | some tp =>
+          .exec (fun r w' => r == emptyOk && hasEmptyFile w' tp) [] (fun _ _ => false)
+            (fun w' => w'.fs.nodes.get? tp == none || hasEmptyFile w' tp)
+        | none => .exec fun _ _ => false
       else
         ExecPlan.exact exitTwo
     else if cmd == b "pgid" then
@@ -787,6 +861,19 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
           else
             ExecPlan.exact exitTwo
         | none => ExecPlan.exact exitTwo
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "gc_sleep_fifo" then
+      if call.args.size == 4 && (parseU64Bytes? call.args[2]!).isSome &&
+          (call.args[3]! == b "0" || call.args[3]! == b "1") then
+        let pe := call.args[3]!
+        .exec
+          (fun r w' =>
+            (r == emptyOk && (pe == b "1" || !w'.procs.hasLivePgid call.childPgid)) ||
+              (r == exitThree && !w'.procs.hasLivePgid call.childPgid))
+          []
+          (fun _ _ => false)
+          (fun _ => true)
       else
         ExecPlan.exact exitTwo
     else if cmd == b "self_escape_flood" then
@@ -836,6 +923,89 @@ private structure RandFixtures where
   symMissing : ByteArray
   pgidAliveFifo : ByteArray
   pgidStopFifo : ByteArray
+  tmoAliveFifo : ByteArray
+
+private def checkPureModelTimeoutProbes (pOracle : ChildOracle)
+    (wFake wTouchOk wTouchNonEmpty wTouchDir wTouchSym wColl wGc wZombieGc wZombieChild : World)
+    (emFake : ExecMeta) (cpid : Pid) : IO Unit := do
+  for (lbl, args) in #[
+    ("touch_sleep root bad ms", #[b "touch_sleep", b "/", b "bad"]),
+    ("touch_sleep bad ms", #[b "touch_sleep", b "/tmp/d/new", b "bad"]),
+    ("touch_sleep overflow ms", #[b "touch_sleep", b "/tmp/d/new", b "18446744073709551616"]),
+    ("touch_sleep short arity", #[b "touch_sleep", b "/tmp/d/new"]),
+    ("touch_sleep extra arity", #[b "touch_sleep", b "/tmp/d/new", b "10", b "x"]),
+    ("gc_sleep_fifo bad ms", #[b "gc_sleep_fifo", b "/tmp/d/f", b "bad", b "0"]),
+    ("gc_sleep_fifo overflow ms", #[b "gc_sleep_fifo", b "/tmp/d/f", b "18446744073709551616", b "0"]),
+    ("gc_sleep_fifo bad pe", #[b "gc_sleep_fifo", b "/tmp/d/f", b "10", b "2"]),
+    ("gc_sleep_fifo short arity", #[b "gc_sleep_fifo", b "/tmp/d/f", b "10"]),
+    ("gc_sleep_fifo extra arity", #[b "gc_sleep_fifo", b "/tmp/d/f", b "10", b "0", b "x"])
+  ] do
+    assertTrue s!"pure probeOracle {lbl} accepts exit 2" <|
+      step pOracle wFake emFake { program := b "/bin/p", args } (.ok exitTwo) wFake
+
+  let tsNonFresh : RunSpec := { program := b "/bin/p", args := #[b "touch_sleep", b "/", b "10"] }
+  assertTrue "pure touch_sleep non-fresh rejects ok" <|
+    !step pOracle wFake emFake tsNonFresh (.ok emptyOk) wFake
+  assertTrue "pure touch_sleep non-fresh rejects outputTooLarge" <|
+    !step pOracle wFake emFake { tsNonFresh with maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wFake
+  assertTrue "pure touch_sleep non-fresh rejects timedOut" <|
+    !step pOracle wFake emFake { tsNonFresh with timeoutMs := some 0 }
+      (.error .timedOut) wFake (elapsedNs := some 0)
+
+  let tsPureSpec : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "touch_sleep", b "/tmp/d/new", b "10"]
+    timeoutMs := some 0
+  }
+  assertTrue "pure touch_sleep ok accepts empty file" <|
+    step pOracle wFake emFake tsPureSpec (.ok emptyOk) wTouchOk
+  assertTrue "pure touch_sleep ok rejects absent" <|
+    !step pOracle wFake emFake tsPureSpec (.ok emptyOk) wFake
+  assertTrue "pure touch_sleep ok rejects non-empty file" <|
+    !step pOracle wFake emFake tsPureSpec (.ok emptyOk) wTouchNonEmpty
+  assertTrue "pure touch_sleep timedOut accepts absent" <|
+    step pOracle wFake emFake tsPureSpec (.error .timedOut) wFake (elapsedNs := some 0)
+  assertTrue "pure touch_sleep timedOut accepts empty file" <|
+    step pOracle wFake emFake tsPureSpec (.error .timedOut) wTouchOk (elapsedNs := some 0)
+  assertTrue "pure touch_sleep timedOut rejects non-empty file" <|
+    !step pOracle wFake emFake tsPureSpec (.error .timedOut) wTouchNonEmpty (elapsedNs := some 0)
+  assertTrue "pure touch_sleep timedOut rejects dir" <|
+    !step pOracle wFake emFake tsPureSpec (.error .timedOut) wTouchDir (elapsedNs := some 0)
+  assertTrue "pure touch_sleep timedOut rejects symlink" <|
+    !step pOracle wFake emFake tsPureSpec (.error .timedOut) wTouchSym (elapsedNs := some 0)
+
+  let gcSleep0 : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "gc_sleep_fifo", b "/tmp/d/f", b "10", b "0"]
+    timeoutMs := some 0
+  }
+  let gcSleep1 : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "gc_sleep_fifo", b "/tmp/d/f", b "10", b "1"]
+    timeoutMs := some 0
+  }
+  assertTrue "pure gc_sleep_fifo pe=0 ok accepts clean" <|
+    step pOracle wColl emFake gcSleep0 (.ok emptyOk) wColl cpid
+  assertTrue "pure gc_sleep_fifo pe=0 ok accepts zombie gc" <|
+    step pOracle wColl emFake gcSleep0 (.ok emptyOk) wZombieGc cpid
+  assertTrue "pure gc_sleep_fifo pe=0 ok rejects live gc" <|
+    !step pOracle wColl emFake gcSleep0 (.ok emptyOk) wGc cpid
+  assertTrue "pure gc_sleep_fifo pe=1 ok accepts live gc" <|
+    step pOracle wColl emFake gcSleep1 (.ok emptyOk) wGc cpid
+  for (peLbl, sp) in #[("0", gcSleep0), ("1", gcSleep1)] do
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} exit 3 accepts zombie gc" <|
+      step pOracle wColl emFake sp (.ok exitThree) wZombieGc cpid
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} exit 3 rejects live gc" <|
+      !step pOracle wColl emFake sp (.ok exitThree) wGc cpid
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut accepts clean" <|
+      step pOracle wColl emFake sp (.error .timedOut) wColl cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut accepts zombie gc" <|
+      step pOracle wColl emFake sp (.error .timedOut) wZombieGc cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut rejects live gc" <|
+      !step pOracle wColl emFake sp (.error .timedOut) wGc cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut rejects zombie child" <|
+      !step pOracle wColl emFake sp (.error .timedOut) wZombieChild cpid (some 0)
 
 private def checkPureModel : IO Unit := do
   let dPath : AbsPath := ⟨[b "tmp", b "d"]⟩
@@ -1910,6 +2080,8 @@ private def checkPureModel : IO Unit := do
   ] do
     assertTrue s!"pure probeOracle {lbl} accepts exit 2" <|
       step pOracle wFake emFake { program := b "/bin/p", args } (.ok exitTwo) wFake
+  checkPureModelTimeoutProbes pOracle wFake envTouchOk.1 envTouchNonEmpty.1
+    envTouchDir.1 envTouchSym.1 wColl wGc wZombieGc wZombieChild emFake cpid
 
 private def packSizes (tag : String) (chunkSz overhead rem : Nat) : IO (Array Nat) := do
   let step := chunkSz + overhead
@@ -2195,7 +2367,8 @@ private def checkDirectedPgid (probe : ByteArray) (oracle : ChildOracle) (tmpDir
   pure (env, aliveFifo, stopFifo)
 
 private def checkDirectedTimeout (probe : ByteArray) (oracle : ChildOracle)
-    (tmpDir pat aliveFifo stopFifo : ByteArray) (env : Env) : IO Unit := do
+    (tmpDir pat twoMiB aliveFifo stopFifo : ByteArray) (env0 : Env) : IO (Env × ByteArray) := do
+  let mut env := env0
   let spStdinOk : RunSpec := {
     program := probe
     args := #[b "close_stdin_sleep", b "5"]
@@ -2311,6 +2484,119 @@ private def checkDirectedTimeout (probe : ByteArray) (oracle : ChildOracle)
     assertTrue s!"tmo close_io_sleep {lbl} exit 2"
       (match out with | .ok r => r == exitTwo | .error _ => false)
     expectStep s!"tmo close_io_sleep {lbl}" oracle env sp out (elapsedNs := some dt)
+
+  let tmoAliveFifo := joinPath tmpDir (b "tmo_alive_fifo")
+  env ← trackMkfifo "mkfifo tmo alive" env tmoAliveFifo 0o600
+  let rfdCheck ← rawOpenFifo tmoAliveFifo false
+  try
+    assertTrue "tmo fifo no_writer initial true" (← rawFifoNoWriter rfdCheck)
+    assertTrue "tmo fifo read_eof initial false" (!(← rawReadEof rfdCheck))
+    let wfdCheck ← rawOpenFifo tmoAliveFifo true
+    try
+      assertTrue "tmo fifo no_writer with writer false" (!(← rawFifoNoWriter rfdCheck))
+    finally
+      rawCloseFd wfdCheck
+    assertTrue "tmo fifo no_writer after close true" (← rawFifoNoWriter rfdCheck)
+    assertTrue "tmo fifo read_eof after close true" (← rawReadEof rfdCheck)
+  finally
+    rawCloseFd rfdCheck
+
+  let tmoTouch := joinPath tmpDir (b "tmo_touch_sleep")
+  let sigBlkTouch ← readThreadSigBlk
+  runTouchSleepTimeoutCase "tmo touch_sleep 500ms" probe oracle env tmoTouch twoMiB 500 true true
+  assertTrue "tmo touch_sleep 500ms preserves thread SigBlk"
+    ((← readThreadSigBlk) == sigBlkTouch)
+
+  let tmoTouchAbs ← requireCanonical "tmo touch_sleep ok" tmoTouch
+  try
+    let spTouchOk : RunSpec := {
+      program := probe
+      args := #[b "touch_sleep", tmoTouch, b "5"]
+      timeoutMs := some 10000
+    }
+    let (out, dt) ← runTimed spTouchOk
+    assertEmptyOk "tmo touch_sleep ok" out
+    match ← LeanSwe.Io.Fs.lstat tmoTouch with
+    | .ok (.file 0 md) =>
+      let (md', uid, gid) ← requireLstatMeta "tmo touch_sleep ok" tmoTouch
+      assertTrue "tmo touch_sleep ok mode match" (md' == md)
+      let envT := setNode env tmoTouchAbs (.file ByteArray.empty md) (uid, gid)
+      checkValid "tmo touch_sleep ok" envT
+      expectStep "tmo touch_sleep ok" oracle env spTouchOk out envT.1 (elapsedNs := some dt)
+      assertTrue "tmo touch_sleep ok rejects unchanged world"
+        (!step oracle env.1 env.2 spTouchOk out env.1 (elapsedNs := some dt))
+      fsOk "unlink tmo touch_sleep ok" (LeanSwe.Io.Fs.unlink tmoTouch)
+    | other =>
+      throw (IO.userError s!"tmo touch_sleep ok: unexpected lstat {repr other}")
+  finally
+    discard <| LeanSwe.Io.Fs.unlink tmoTouch
+
+  for pe in #["0", "1"] do
+    runGcSleepTimeoutCase s!"tmo gc_sleep_fifo 500ms pe={pe}" probe oracle env
+      aliveFifo pe 500 true
+
+  for pe in #["0", "1"] do
+    runGcSleepTimeoutCase s!"tmo gc_sleep_fifo 0ms pe={pe}" probe oracle env
+      tmoAliveFifo pe 0 false
+
+  for pe in #["0", "1"] do
+    let rfd ← rawOpenFifo tmoAliveFifo false
+    try
+      let sp : RunSpec := {
+        program := probe
+        args := #[b "gc_sleep_fifo", tmoAliveFifo, b "5", b pe]
+        timeoutMs := some 10000
+      }
+      let (out, dt) ← runTimed sp
+      assertEmptyOk s!"tmo gc_sleep_fifo ok pe={pe}" out
+      let gone ← waitFifoNoWriter rfd
+      let childPid := env.1.procs.nextFreshPid
+      let w' := if gone then env.1 else withGcProc env.1 childPid
+      expectStep s!"tmo gc_sleep_fifo ok pe={pe}" oracle env sp out w' childPid
+        (elapsedNs := some dt)
+      assertTrue s!"tmo gc_sleep_fifo ok pe={pe} fifo gone" gone
+    finally
+      rawCloseFd rfd
+
+  for pe in #["0", "1"] do
+    let sp : RunSpec := {
+      program := probe
+      args := #[b "gc_sleep_fifo", missPath, b "10", b pe]
+      maxOutputBytes := some 0
+      timeoutMs := some 10000
+    }
+    let (out, dt) ← runTimed sp
+    assertTrue s!"tmo gc_sleep_fifo missing pe={pe} exit 3"
+      (match out with | .ok r => r == exitThree | .error _ => false)
+    expectStep s!"tmo gc_sleep_fifo missing pe={pe}" oracle env sp out (elapsedNs := some dt)
+
+  let tmoFresh := joinPath tmpDir (b "tmo_bad_fresh")
+  for (lbl, args) in #[
+    ("touch_sleep root bad ms", #[b "touch_sleep", b "/", b "bad"]),
+    ("touch_sleep bad ms", #[b "touch_sleep", tmoFresh, b "bad"]),
+    ("touch_sleep overflow ms", #[b "touch_sleep", tmoFresh, b "18446744073709551616"]),
+    ("touch_sleep short arity", #[b "touch_sleep", tmoFresh]),
+    ("touch_sleep extra arity", #[b "touch_sleep", tmoFresh, b "10", b "extra"]),
+    ("gc_sleep_fifo bad ms", #[b "gc_sleep_fifo", tmoFresh, b "bad", b "0"]),
+    ("gc_sleep_fifo overflow ms", #[b "gc_sleep_fifo", tmoFresh, b "18446744073709551616", b "0"]),
+    ("gc_sleep_fifo bad pe", #[b "gc_sleep_fifo", tmoFresh, b "10", b "2"]),
+    ("gc_sleep_fifo short arity", #[b "gc_sleep_fifo", tmoFresh, b "10"]),
+    ("gc_sleep_fifo extra arity", #[b "gc_sleep_fifo", tmoFresh, b "10", b "0", b "extra"])
+  ] do
+    let sp : RunSpec := {
+      program := probe
+      args
+      maxOutputBytes := some 0
+      timeoutMs := some 10000
+    }
+    let (out, dt) ← runTimed sp
+    assertTrue s!"tmo {lbl} exit 2"
+      (match out with | .ok r => r == exitTwo | .error _ => false)
+    expectStep s!"tmo {lbl}" oracle env sp out (elapsedNs := some dt)
+    assertTrue s!"tmo {lbl} no fresh file"
+      ((← LeanSwe.Io.Fs.lstat tmoFresh) matches .error .notFound)
+
+  pure (env, tmoAliveFifo)
 
 private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle : ChildOracle)
     (tmpDir noPermDir parentCwd : ByteArray) (env0 : Env) (dacMatch : Bool) :
@@ -2786,7 +3072,9 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
   env ← checkDirectedMaxOutput probe oracle tmpDir noExecFile pat arg4m env
   let (envPgid, pgidAliveFifo, pgidStopFifo) ← checkDirectedPgid probe oracle tmpDir env
   env := envPgid
-  checkDirectedTimeout probe oracle tmpDir pat pgidAliveFifo pgidStopFifo env
+  let (envTmo, tmoAliveFifo) ←
+    checkDirectedTimeout probe oracle tmpDir pat twoMiB pgidAliveFifo pgidStopFifo env
+  env := envTmo
   let fx : RandFixtures := {
     tmpDir
     subDir
@@ -2810,6 +3098,7 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
     symMissing
     pgidAliveFifo
     pgidStopFifo
+    tmoAliveFifo
   }
   pure (env, fx)
 
@@ -3056,15 +3345,28 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
         pidFile fx.pgidAliveFifo capNat.toUInt64 timeoutMs
       pure rng
   | 10 =>
-    let (useIo, rng) := rng.nextBool
-    let cmd := if useIo then b "close_io_sleep" else b "close_stdin_sleep"
-    let (timeoutMs, rng) := rng.choose #[some 0, some 20, some 40] (some 20)
-    let sp : RunSpec := { program := probe, args := #[cmd, b "30000"], timeoutMs }
-    let (out, dt) ← runTimed sp
-    assertTrue s!"rand[{idx}] timeout timedOut" (out matches .error .timedOut)
-    assertTrue s!"rand[{idx}] timeout bounded" (dt < 10_000_000_000)
-    expectStep s!"rand[{idx}] timeout" oracle env sp out (elapsedNs := some dt)
-    pure rng
+    let (sub, rng) := rng.nextNat 4
+    let (timeoutMs, rng) := rng.choose (#[0, 20, 40] : Array UInt64) 20
+    match sub with
+    | 0 | 1 =>
+      let cmd := if sub == 0 then b "close_stdin_sleep" else b "close_io_sleep"
+      let sp : RunSpec := { program := probe, args := #[cmd, b "30000"], timeoutMs := some timeoutMs }
+      let (out, dt) ← runTimed sp
+      assertTrue s!"rand[{idx}] timeout timedOut" (out matches .error .timedOut)
+      assertTrue s!"rand[{idx}] timeout bounded" (dt < 10_000_000_000)
+      expectStep s!"rand[{idx}] timeout" oracle env sp out (elapsedNs := some dt)
+      pure rng
+    | 2 =>
+      let path := joinPath fx.tmpDir (b "tmo_rand_touch")
+      runTouchSleepTimeoutCase s!"rand[{idx}] touch_sleep" probe oracle env
+        path ByteArray.empty timeoutMs false
+      pure rng
+    | _ =>
+      let (peBit, rng) := rng.nextBool
+      let pe := if peBit then "1" else "0"
+      runGcSleepTimeoutCase s!"rand[{idx}] gc_sleep_fifo pe={pe}" probe oracle env
+        fx.tmoAliveFifo pe timeoutMs false
+      pure rng
   | _ =>
     let isRoot := env.2.fs.euid == 0
     let baseCwdPool : Array (Option ByteArray × Bool) := #[

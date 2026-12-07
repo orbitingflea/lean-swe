@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <lean/lean.h>
+#include <limits.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -104,6 +105,22 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_process_child_state(uint64_t pid_u64) {
       return lean_io_result_mk_ok(lean_box(2));
     }
     return mk_err(EIO);
+  }
+  return mk_err(EIO);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_process_fifo_no_writer(uint32_t fd) {
+  if (fd > (uint32_t)INT_MAX) return mk_err(EBADF);
+  uint8_t byte = 0;
+  ssize_t got;
+  do {
+    got = read((int)fd, &byte, 1);
+  } while (got < 0 && errno == EINTR);
+  if (got == 0) return lean_io_result_mk_ok(lean_box(1));
+  if (got < 0) {
+    int e = errno;
+    if (e == EAGAIN || e == EWOULDBLOCK) return lean_io_result_mk_ok(lean_box(0));
+    return mk_err(e);
   }
   return mk_err(EIO);
 }
