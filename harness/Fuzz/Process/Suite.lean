@@ -613,31 +613,198 @@ private def runSelfEscapeFloodCase (tag : String) (probe : ByteArray) (oracle : 
     rawCloseFd rfd
     discard <| LeanSwe.Io.Fs.unlink pidFile
 
-private def runGcSleepTimeoutCase (tag : String) (probe : ByteArray) (oracle : ChildOracle)
-    (env : Env) (fifo : ByteArray) (pe : String) (timeoutMs : UInt64)
-    (requirePollHup : Bool) : IO Unit := do
+private inductive PidFileObs where
+  | absent (nextPid : Pid)
+  | partial_ (world : World) (candPid : Pid)
+  | complete (world : World) (realPid : Pid) (md uid gid : UInt32)
+
+private def freshPidWithPrefix (tag : String) (ps : ProcsState) (pfx : ByteArray) : IO Pid := do
+  if pfx.isEmpty then
+    return ps.nextFreshPid
+  if pfx.get! 0 == 0x30 then
+    throw (IO.userError s!"{tag}: pid file prefix has leading zero")
+  let some base := parseU64Bytes? pfx
+    | throw (IO.userError s!"{tag}: invalid pid file prefix bytes")
+  let mut cand : Pid := base
+  for _ in [:2 * ps.table.size + 3] do
+    if ps.isFreshGroup cand then
+      return cand
+    cand := cand * 10
+  throw (IO.userError s!"{tag}: failed to find fresh pid with prefix")
+
+private def observePidFile (tag : String) (env : Env) (pidFile : ByteArray) (pidAbs : AbsPath)
+    (expectNl : Bool) : IO PidFileObs := do
+  match ← LeanSwe.Io.Fs.lstat pidFile with
+  | .error .notFound => pure (.absent env.1.procs.nextFreshPid)
+  | .ok (.file sz md) =>
+    let data ← fsOk s!"{tag} read pidFile" (LeanSwe.Io.Fs.readFile pidFile)
+    assertTrue s!"{tag} pidFile size match" (data.size == sz)
+    let (md', uid, gid) ← requireLstatMeta s!"{tag} pidFile" pidFile
+    assertTrue s!"{tag} pidFile mode match" (md' == md)
+    let envP := setNode env pidAbs (.file data md) (uid, gid)
+    checkValid s!"{tag} pidFile" envP
+    if expectNl && data.size >= 2 && data.get! (data.size - 1) == 0x0a then
+      let body := data.extract 0 (data.size - 1)
+      assertTrue s!"{tag} pidFile no leading zero" (body.get! 0 != 0x30)
+      let some p := parseU64Bytes? body
+        | throw (IO.userError s!"{tag}: invalid pid file bytes")
+      assertTrue s!"{tag} pidFile range" (p > 1 && p <= 2147483647)
+      pure (.complete envP.1 p md uid gid)
+    else
+      let cand ← freshPidWithPrefix tag env.1.procs data
+      pure (.partial_ envP.1 cand)
+  | other =>
+    throw (IO.userError s!"{tag}: unexpected lstat {repr other}")
+
+private def withOpenFifo {α : Type} (fifo : ByteArray) (k : UInt32 → IO α) : IO α := do
   let rfd ← rawOpenFifo fifo false
+  try k rfd finally rawCloseFd rfd
+
+private def withTempFifo {α : Type} (tag : String) (env : Env) (fifo : ByteArray)
+    (k : Env → UInt32 → IO α) : IO α := do
+  assertTrue s!"{tag} fifo pre absent"
+    ((← LeanSwe.Io.Fs.lstat fifo) matches .error .notFound)
   try
-    if requirePollHup then
+    let envF ← trackMkfifo tag env fifo 0o600
+    let res ← withOpenFifo fifo fun rfd => do
       assertTrue s!"{tag} pre eof false" (!(← rawReadEof rfd))
+      k envF rfd
+    discard <| trackUnlink s!"unlink {tag}" envF fifo
+    pure res
+  finally
+    discard <| LeanSwe.Io.Fs.unlink fifo
+
+private def tmoRetryBudgets : Array UInt64 := #[200, 600, 1500, 4000]
+
+private def runPidSleepTimeoutAttempt (tag : String) (probe : ByteArray) (oracle : ChildOracle)
+    (env : Env) (pidFile : ByteArray) (args : Array ByteArray) (rfd : UInt32)
+    (timeoutMs : UInt64) (escaped checkPollHup checkFakeWrongPid : Bool)
+    (expectNl : Bool := true) : IO Bool := do
+  let pidAbs ← requireCanonical s!"{tag} pidFile" pidFile
+  assertTrue s!"{tag} pre absent" ((← LeanSwe.Io.Fs.lstat pidFile) matches .error .notFound)
+  try
     let sp : RunSpec := {
       program := probe
-      args := #[b "gc_sleep_fifo", fifo, b "30000", b pe]
+      args
       timeoutMs := some timeoutMs
     }
     let (out, dt) ← runTimed sp
     assertTrue s!"{tag} timedOut" (out matches .error .timedOut)
-    let gone ← if requirePollHup then waitFifoEof rfd else waitFifoNoWriter rfd
-    let childPid := env.1.procs.nextFreshPid
-    let w' := if gone then env.1 else withGcProc env.1 childPid
-    expectStep tag oracle env sp out w' childPid (elapsedNs := some dt)
-    assertTrue s!"{tag} fifo gone" gone
+    let noWriter ← waitFifoNoWriter rfd
+    let pollHup ← if checkPollHup then rawReadEof rfd else pure false
+    let obs ← observePidFile tag env pidFile pidAbs expectNl
+    let (wFs, cpid, isComplete, existed) := match obs with
+      | .absent nextPid => (env.1, nextPid, false, false)
+      | .partial_ w candPid => (w, candPid, false, true)
+      | .complete w realPid _ _ _ => (w, realPid, true, true)
+    let w' :=
+      if noWriter then wFs
+      else if escaped then
+        { wFs with procs := { wFs.procs with table := wFs.procs.table.insert cpid {} } }
+      else
+        withGcProc wFs cpid
+    expectStep tag oracle env sp out w' cpid (probeChild := isComplete) (elapsedNs := some dt)
+    if checkFakeWrongPid then
+      match obs with
+      | .complete _ p md uid gid =>
+        let envFake := setNode env pidAbs (.file (b s!"{p + 1}\n") md) (uid, gid)
+        checkValid s!"{tag} fake" envFake
+        assertTrue s!"{tag} rejects wrong pid"
+          (!step oracle env.1 env.2 sp out envFake.1 p (elapsedNs := some dt))
+      | _ => pure ()
+    if existed then
+      fsOk s!"unlink {tag} pidFile" (LeanSwe.Io.Fs.unlink pidFile)
+    assertTrue s!"{tag} fifo no writer" noWriter
+    pure (pollHup && isComplete)
   finally
-    rawCloseFd rfd
+    discard <| LeanSwe.Io.Fs.unlink pidFile
+
+private def runPidSleepOkCase (tag : String) (probe : ByteArray) (oracle : ChildOracle)
+    (env : Env) (fifo pidFile : ByteArray) (args : Array ByteArray) (escaped : Bool) : IO Unit := do
+  let pidAbs ← requireCanonical s!"{tag} pidFile" pidFile
+  assertTrue s!"{tag} pre absent" ((← LeanSwe.Io.Fs.lstat pidFile) matches .error .notFound)
+  withTempFifo s!"{tag} fifo" env fifo fun envF rfd => do
+    try
+      let sp : RunSpec := { program := probe, args, timeoutMs := some 15000 }
+      let (out, dt) ← runTimed sp
+      assertEmptyOk tag out
+      let gone ← waitFifoNoWriter rfd
+      let obs ← observePidFile tag envF pidFile pidAbs true
+      match obs with
+      | .complete obsWorld cpid _ _ _ =>
+        let w' :=
+          if gone then obsWorld
+          else if escaped then
+            { obsWorld with procs := { obsWorld.procs with table := obsWorld.procs.table.insert cpid {} } }
+          else
+            withGcProc obsWorld cpid
+        expectStep tag oracle envF sp out w' cpid (probeChild := true) (elapsedNs := some dt)
+        assertTrue s!"{tag} fifo gone" gone
+        assertTrue s!"{tag} fifo eof" (← rawReadEof rfd)
+        fsOk s!"unlink {tag} pidFile" (LeanSwe.Io.Fs.unlink pidFile)
+      | _ =>
+        throw (IO.userError s!"{tag}: expected complete pid file")
+    finally
+      discard <| LeanSwe.Io.Fs.unlink pidFile
+
+private def runPidExclSentinelCase (tag : String) (probe : ByteArray) (env0 : Env)
+    (fifo sentinel : ByteArray) (args : Array ByteArray) : IO Env := do
+  let mut env := env0
+  for (lbl, wantMode) in #[("0400", (0o400 : UInt32)), ("0600", (0o600 : UInt32))] do
+    env ← trackWriteFile s!"write {tag} {lbl}" env sentinel (b "keep")
+    env ← trackChmod s!"chmod {tag} {lbl}" env sentinel wantMode
+    withTempFifo s!"{tag} {lbl} fifo" env fifo fun envF rfd => do
+      let sp : RunSpec := {
+        program := probe
+        args
+        maxOutputBytes := some 0
+        timeoutMs := some 15000
+      }
+      let (out, dt) ← runTimed sp
+      assertTrue s!"{tag} excl {lbl} exit 3"
+        (match out with | .ok r => r == exitThree | .error _ => false)
+      expectStep s!"{tag} excl {lbl}" (fun _ => ExecPlan.exact exitThree) envF sp out
+        (elapsedNs := some dt)
+      assertTrue s!"{tag} excl {lbl} fifo eof" (← waitFifoEof rfd)
+    let (actualMode, _, _) ← requireLstatMeta s!"{tag} {lbl}" sentinel
+    assertTrue s!"{tag} excl {lbl} mode" (actualMode == wantMode)
+    assertTrue s!"{tag} excl {lbl} lstat"
+      ((← fsOk s!"lstat {tag} {lbl}" (LeanSwe.Io.Fs.lstat sentinel)) == .file 4 actualMode)
+    assertTrue s!"{tag} excl {lbl} contents"
+      ((← fsOk s!"read {tag} {lbl}" (LeanSwe.Io.Fs.readFile sentinel)) == b "keep")
+    env ← trackUnlink s!"unlink {tag} {lbl}" env sentinel
+  pure env
+
+private def runObservedFastTimeoutCase (tag : String) (probe : ByteArray) (oracle : ChildOracle)
+    (env : Env) (path : ByteArray) (args : Array ByteArray) (stdin : ByteArray)
+    (timeoutMs : UInt64) : IO Unit := do
+  let abs ← requireCanonical tag path
+  assertTrue s!"{tag} pre absent" ((← LeanSwe.Io.Fs.lstat path) matches .error .notFound)
+  try
+    let sp : RunSpec := { program := probe, args, stdin, timeoutMs := some timeoutMs }
+    let (out, dt) ← runTimed sp
+    assertTrue s!"{tag} ok or timedOut"
+      ((out matches .ok _) || (out matches .error .timedOut))
+    match ← LeanSwe.Io.Fs.lstat path with
+    | .error .notFound =>
+      expectStep tag oracle env sp out env.1 (elapsedNs := some dt)
+    | .ok (.file sz md) =>
+      let data ← fsOk s!"{tag} read" (LeanSwe.Io.Fs.readFile path)
+      assertTrue s!"{tag} size match" (data.size == sz)
+      let (md', uid, gid) ← requireLstatMeta tag path
+      assertTrue s!"{tag} mode match" (md' == md)
+      let envT := setNode env abs (.file data md) (uid, gid)
+      checkValid tag envT
+      expectStep tag oracle env sp out envT.1 (elapsedNs := some dt)
+      fsOk s!"unlink {tag}" (LeanSwe.Io.Fs.unlink path)
+    | other =>
+      throw (IO.userError s!"{tag}: unexpected lstat {repr other}")
+  finally
+    discard <| LeanSwe.Io.Fs.unlink path
 
 private def runTouchSleepTimeoutCase (tag : String) (probe : ByteArray) (oracle : ChildOracle)
-    (env : Env) (path stdin : ByteArray) (timeoutMs : UInt64) (requireCreated : Bool)
-    (checkFakeNonEmpty : Bool := false) : IO Unit := do
+    (env : Env) (path stdin : ByteArray) (timeoutMs : UInt64)
+    (checkFakeNonEmpty : Bool := false) : IO Bool := do
   let abs ← requireCanonical tag path
   assertTrue s!"{tag} pre absent" ((← LeanSwe.Io.Fs.lstat path) matches .error .notFound)
   try
@@ -662,18 +829,22 @@ private def runTouchSleepTimeoutCase (tag : String) (probe : ByteArray) (oracle 
         assertTrue s!"{tag} rejects non-empty"
           (!step oracle env.1 env.2 sp out envFake.1 (elapsedNs := some dt))
       fsOk s!"unlink {tag}" (LeanSwe.Io.Fs.unlink path)
+      pure true
     | .error .notFound =>
-      assertTrue s!"{tag} created" (!requireCreated)
       expectStep tag oracle env sp out env.1 (elapsedNs := some dt)
+      pure false
     | other =>
       throw (IO.userError s!"{tag}: unexpected lstat {repr other}")
   finally
     discard <| LeanSwe.Io.Fs.unlink path
 
-private def hasEmptyFile (w : World) (p : AbsPath) : Bool :=
+private def hasFileBytes (w : World) (p : AbsPath) (want : ByteArray) : Bool :=
   match w.fs.nodes.get? p with
-  | some (.file d _) => d.isEmpty
+  | some (.file d _) => d == want
   | _ => false
+
+private def hasEmptyFile (w : World) (p : AbsPath) : Bool :=
+  hasFileBytes w p ByteArray.empty
 
 private def freshCreateTarget? (call : ExecCall) (raw : ByteArray) : Option AbsPath := do
   let tp ← Fs.Model.parseCanonical? raw
@@ -883,18 +1054,53 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
       else
         ExecPlan.exact exitTwo
     else if cmd == b "gc_sleep_fifo" then
-      if call.args.size == 4 && (call.args[3]! == b "0" || call.args[3]! == b "1") then
-        match parseU64Bytes? call.args[2]! with
+      if call.args.size == 5 && (call.args[4]! == b "0" || call.args[4]! == b "1") then
+        match parseU64Bytes? call.args[3]! with
         | some ms =>
-          let pe := call.args[3]!
-          .exec
-            (fun r w' =>
-              (r == emptyOk && (pe == b "1" || !w'.procs.hasLivePgid call.childPgid)) ||
-                (r == exitThree && !w'.procs.hasLivePgid call.childPgid))
-            []
-            (fun _ _ => false)
-            (fun _ => true)
-            (fun _ => some (ms * 1000000))
+          match freshCreateTarget? call call.args[1]! with
+          | some tp =>
+            let pidLine := b s!"{call.childPid}\n"
+            let pe := call.args[4]!
+            .exec
+              (fun r w' =>
+                (r == emptyOk && (pe == b "1" || !w'.procs.hasLivePgid call.childPgid) &&
+                    hasFileBytes w' tp pidLine) ||
+                  (r == exitThree && !w'.procs.hasLivePgid call.childPgid &&
+                    w'.fs.nodes.get? tp == none))
+              []
+              (fun _ _ => false)
+              (fun w' =>
+                match w'.fs.nodes.get? tp with
+                | none => true
+                | some (.file d _) => hasPfx pidLine d
+                | _ => false)
+              (fun _ => some (ms * 1000000))
+          | none => .exec fun _ _ => false
+        | none => ExecPlan.exact exitTwo
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "self_escape_sleep" then
+      if call.args.size == 4 then
+        match parseU64Bytes? call.args[3]! with
+        | some ms =>
+          match freshCreateTarget? call call.args[1]! with
+          | some tp =>
+            let pidLine := b s!"{call.childPid}\n"
+            .exec
+              (fun r w' =>
+                (r == emptyOk && !w'.procs.hasLivePgid call.childPgid &&
+                    hasFileBytes w' tp pidLine) ||
+                  (r == exitThree && !w'.procs.hasLivePgid call.childPgid &&
+                    w'.fs.nodes.get? tp == none))
+              []
+              (fun _ _ => false)
+              (fun w' =>
+                match w'.fs.nodes.get? tp with
+                | none => true
+                | some (.file d _) => hasPfx pidLine d
+                | _ => false)
+              (fun _ => some (ms * 1000000))
+          | none => .exec fun _ _ => false
         | none => ExecPlan.exact exitTwo
       else
         ExecPlan.exact exitTwo
@@ -957,11 +1163,15 @@ private def checkPureModelTimeoutProbes (pOracle : ChildOracle)
     ("touch_sleep overflow ms", #[b "touch_sleep", b "/tmp/d/new", b "18446744073709551616"]),
     ("touch_sleep short arity", #[b "touch_sleep", b "/tmp/d/new"]),
     ("touch_sleep extra arity", #[b "touch_sleep", b "/tmp/d/new", b "10", b "x"]),
-    ("gc_sleep_fifo bad ms", #[b "gc_sleep_fifo", b "/tmp/d/f", b "bad", b "0"]),
-    ("gc_sleep_fifo overflow ms", #[b "gc_sleep_fifo", b "/tmp/d/f", b "18446744073709551616", b "0"]),
-    ("gc_sleep_fifo bad pe", #[b "gc_sleep_fifo", b "/tmp/d/f", b "10", b "2"]),
-    ("gc_sleep_fifo short arity", #[b "gc_sleep_fifo", b "/tmp/d/f", b "10"]),
-    ("gc_sleep_fifo extra arity", #[b "gc_sleep_fifo", b "/tmp/d/f", b "10", b "0", b "x"])
+    ("gc_sleep_fifo root bad ms", #[b "gc_sleep_fifo", b "/", b "/tmp/d/f", b "bad", b "0"]),
+    ("gc_sleep_fifo root bad pe", #[b "gc_sleep_fifo", b "/", b "/tmp/d/f", b "10", b "2"]),
+    ("gc_sleep_fifo bad ms", #[b "gc_sleep_fifo", b "/tmp/d/new", b "/tmp/d/f", b "bad", b "0"]),
+    ("gc_sleep_fifo overflow ms",
+      #[b "gc_sleep_fifo", b "/tmp/d/new", b "/tmp/d/f", b "18446744073709551616", b "0"]),
+    ("gc_sleep_fifo bad pe", #[b "gc_sleep_fifo", b "/tmp/d/new", b "/tmp/d/f", b "10", b "2"]),
+    ("gc_sleep_fifo short arity", #[b "gc_sleep_fifo", b "/tmp/d/new", b "/tmp/d/f", b "10"]),
+    ("gc_sleep_fifo extra arity",
+      #[b "gc_sleep_fifo", b "/tmp/d/new", b "/tmp/d/f", b "10", b "0", b "x"])
   ] do
     assertTrue s!"pure probeOracle {lbl} accepts exit 2" <|
       step pOracle wFake emFake { program := b "/bin/p", args } (.ok exitTwo) wFake
@@ -998,37 +1208,241 @@ private def checkPureModelTimeoutProbes (pOracle : ChildOracle)
   assertTrue "pure touch_sleep timedOut rejects symlink" <|
     !step pOracle wFake emFake tsPureSpec (.error .timedOut) wTouchSym (elapsedNs := some 0)
 
+  let tp : AbsPath := ⟨[b "tmp", b "d", b "new"]⟩
+  let mkNode (w : World) (n : Node) : World :=
+    { w with fs := { w.fs with nodes := w.fs.nodes.insert tp n } }
+  let pidBytes := b (toString cpid)
+  let pidLine := b s!"{cpid}\n"
+  let pidWrong := b s!"{cpid + 1}\n"
+  let wPidOk := mkNode wColl (.file pidLine 0o600)
+  let wPidNoNl := mkNode wColl (.file pidBytes 0o600)
+  let wPidWrong := mkNode wColl (.file pidWrong 0o600)
+  let wPidEmpty := mkNode wColl (.file ByteArray.empty 0o600)
+  let wPidPfx1 := mkNode wColl (.file (pidBytes.extract 0 1) 0o600)
+  let wPidLong := mkNode wColl (.file (pidLine.push 0x30) 0o600)
+  let wPidDir := mkNode wColl (.dir 0o755)
+  let wPidSym := mkNode wColl (.symlink (b "target"))
+  let wPidZombieGc : World := { wPidOk with procs := wZombieGc.procs }
+  let wPidLiveGc : World := { wPidOk with procs := wGc.procs }
   let gcSleep0 : RunSpec := {
     program := b "/bin/p"
-    args := #[b "gc_sleep_fifo", b "/tmp/d/f", b "10", b "0"]
+    args := #[b "gc_sleep_fifo", b "/tmp/d/new", b "/tmp/d/f", b "10", b "0"]
     timeoutMs := some 0
   }
   let gcSleep1 : RunSpec := {
     program := b "/bin/p"
-    args := #[b "gc_sleep_fifo", b "/tmp/d/f", b "10", b "1"]
+    args := #[b "gc_sleep_fifo", b "/tmp/d/new", b "/tmp/d/f", b "10", b "1"]
     timeoutMs := some 0
   }
-  assertTrue "pure gc_sleep_fifo pe=0 ok accepts clean" <|
-    step pOracle wColl emFake gcSleep0 (.ok emptyOk) wColl cpid (some 0)
-  assertTrue "pure gc_sleep_fifo pe=0 ok accepts zombie gc" <|
-    step pOracle wColl emFake gcSleep0 (.ok emptyOk) wZombieGc cpid (some 0)
+  assertTrue "pure gc_sleep_fifo pe=0 ok accepts clean pid line" <|
+    step pOracle wColl emFake gcSleep0 (.ok emptyOk) wPidOk cpid (some 0)
+  assertTrue "pure gc_sleep_fifo pe=0 ok accepts zombie gc with pid line" <|
+    step pOracle wColl emFake gcSleep0 (.ok emptyOk) wPidZombieGc cpid (some 0)
   assertTrue "pure gc_sleep_fifo pe=0 ok rejects live gc" <|
-    !step pOracle wColl emFake gcSleep0 (.ok emptyOk) wGc cpid (some 0)
-  assertTrue "pure gc_sleep_fifo pe=1 ok accepts live gc" <|
-    step pOracle wColl emFake gcSleep1 (.ok emptyOk) wGc cpid (some 0)
+    !step pOracle wColl emFake gcSleep0 (.ok emptyOk) wPidLiveGc cpid (some 0)
+  assertTrue "pure gc_sleep_fifo pe=1 ok accepts live gc with pid line" <|
+    step pOracle wColl emFake gcSleep1 (.ok emptyOk) wPidLiveGc cpid (some 0)
   for (peLbl, sp) in #[("0", gcSleep0), ("1", gcSleep1)] do
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} ok rejects absent pid file" <|
+      !step pOracle wColl emFake sp (.ok emptyOk) wColl cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} ok rejects pid without newline" <|
+      !step pOracle wColl emFake sp (.ok emptyOk) wPidNoNl cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} ok rejects wrong pid" <|
+      !step pOracle wColl emFake sp (.ok emptyOk) wPidWrong cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} exit 3 accepts clean" <|
+      step pOracle wColl emFake sp (.ok exitThree) wColl cpid (some 0)
     assertTrue s!"pure gc_sleep_fifo pe={peLbl} exit 3 accepts zombie gc" <|
       step pOracle wColl emFake sp (.ok exitThree) wZombieGc cpid (some 0)
     assertTrue s!"pure gc_sleep_fifo pe={peLbl} exit 3 rejects live gc" <|
       !step pOracle wColl emFake sp (.ok exitThree) wGc cpid (some 0)
-    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut accepts clean" <|
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} exit 3 rejects created file" <|
+      !step pOracle wColl emFake sp (.ok exitThree) wPidOk cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} rejects outputTooLarge" <|
+      !step pOracle wColl emFake { sp with maxOutputBytes := some 0 }
+        (.error .outputTooLarge) wPidOk cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut accepts absent" <|
       step pOracle wColl emFake sp (.error .timedOut) wColl cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut accepts empty file" <|
+      step pOracle wColl emFake sp (.error .timedOut) wPidEmpty cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut accepts one-byte prefix" <|
+      step pOracle wColl emFake sp (.error .timedOut) wPidPfx1 cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut accepts pid without newline" <|
+      step pOracle wColl emFake sp (.error .timedOut) wPidNoNl cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut accepts full pid line" <|
+      step pOracle wColl emFake sp (.error .timedOut) wPidOk cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut rejects wrong pid" <|
+      !step pOracle wColl emFake sp (.error .timedOut) wPidWrong cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut rejects longer pid line" <|
+      !step pOracle wColl emFake sp (.error .timedOut) wPidLong cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut rejects dir" <|
+      !step pOracle wColl emFake sp (.error .timedOut) wPidDir cpid (some 0)
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut rejects symlink" <|
+      !step pOracle wColl emFake sp (.error .timedOut) wPidSym cpid (some 0)
     assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut accepts zombie gc" <|
       step pOracle wColl emFake sp (.error .timedOut) wZombieGc cpid (some 0)
     assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut rejects live gc" <|
       !step pOracle wColl emFake sp (.error .timedOut) wGc cpid (some 0)
     assertTrue s!"pure gc_sleep_fifo pe={peLbl} timedOut rejects zombie child" <|
       !step pOracle wColl emFake sp (.error .timedOut) wZombieChild cpid (some 0)
+    let gcNonFresh : RunSpec := {
+      program := b "/bin/p"
+      args := #[b "gc_sleep_fifo", b "/", b "/tmp/d/f", b "10", b peLbl]
+    }
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} non-fresh rejects ok" <|
+      !step pOracle wColl emFake gcNonFresh (.ok emptyOk) wColl cpid
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} non-fresh rejects exit 3" <|
+      !step pOracle wColl emFake gcNonFresh (.ok exitThree) wColl cpid
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} non-fresh rejects outputTooLarge" <|
+      !step pOracle wColl emFake { gcNonFresh with maxOutputBytes := some 0 }
+        (.error .outputTooLarge) wColl cpid
+    assertTrue s!"pure gc_sleep_fifo pe={peLbl} non-fresh rejects timedOut" <|
+      !step pOracle wColl emFake { gcNonFresh with timeoutMs := some 0 }
+        (.error .timedOut) wColl cpid (some 0)
+
+private def assertFreshPidThrows (tag : String) (ps : ProcsState) (pfx : ByteArray) : IO Unit := do
+  let threw ← try
+    discard <| freshPidWithPrefix tag ps pfx
+    pure false
+  catch _ =>
+    pure true
+  assertTrue s!"pure freshPidWithPrefix rejects {tag}" threw
+
+private def checkPureModelTimeoutLive (pOracle : ChildOracle)
+    (wFake wColl wGc wZombieGc wZombieChild : World) (emFake : ExecMeta) (cpid : Pid) : IO Unit := do
+  for (lbl, args) in #[
+    ("self_escape_sleep root bad ms", #[b "self_escape_sleep", b "/", b "/tmp/d/f", b "bad"]),
+    ("self_escape_sleep bad ms", #[b "self_escape_sleep", b "/tmp/d/new", b "/tmp/d/f", b "bad"]),
+    ("self_escape_sleep overflow ms",
+      #[b "self_escape_sleep", b "/tmp/d/new", b "/tmp/d/f", b "18446744073709551616"]),
+    ("self_escape_sleep short arity", #[b "self_escape_sleep", b "/tmp/d/new", b "/tmp/d/f"]),
+    ("self_escape_sleep extra arity",
+      #[b "self_escape_sleep", b "/tmp/d/new", b "/tmp/d/f", b "10", b "x"])
+  ] do
+    assertTrue s!"pure probeOracle {lbl} accepts exit 2" <|
+      step pOracle wFake emFake { program := b "/bin/p", args } (.ok exitTwo) wFake
+
+  let tp : AbsPath := ⟨[b "tmp", b "d", b "new"]⟩
+  let mkNode (w : World) (n : Node) : World :=
+    { w with fs := { w.fs with nodes := w.fs.nodes.insert tp n } }
+  let pidBytes := b (toString cpid)
+  let pidLine := b s!"{cpid}\n"
+  let pidWrong := b s!"{cpid + 1}\n"
+  let wPidOk := mkNode wColl (.file pidLine 0o600)
+  let wPidNoNl := mkNode wColl (.file pidBytes 0o600)
+  let wPidWrong := mkNode wColl (.file pidWrong 0o600)
+  let wPidEmpty := mkNode wColl (.file ByteArray.empty 0o600)
+  let wPidPfx1 := mkNode wColl (.file (pidBytes.extract 0 1) 0o600)
+  let wPidLong := mkNode wColl (.file (pidLine.push 0x30) 0o600)
+  let wPidDir := mkNode wColl (.dir 0o755)
+  let wPidSym := mkNode wColl (.symlink (b "target"))
+  let wPidZombieGc : World := { wPidOk with procs := wZombieGc.procs }
+  let wPidLiveGc : World := { wPidOk with procs := wGc.procs }
+  let wPidZombieChild : World := { wPidOk with procs := wZombieChild.procs }
+  let escSleep : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "self_escape_sleep", b "/tmp/d/new", b "/tmp/d/f", b "10"]
+    timeoutMs := some 0
+  }
+  assertTrue "pure self_escape_sleep ok accepts clean pid line" <|
+    step pOracle wColl emFake escSleep (.ok emptyOk) wPidOk cpid (some 0)
+  assertTrue "pure self_escape_sleep ok accepts zombie gc with pid line" <|
+    step pOracle wColl emFake escSleep (.ok emptyOk) wPidZombieGc cpid (some 0)
+  assertTrue "pure self_escape_sleep ok rejects live gc" <|
+    !step pOracle wColl emFake escSleep (.ok emptyOk) wPidLiveGc cpid (some 0)
+  assertTrue "pure self_escape_sleep ok rejects zombie child" <|
+    !step pOracle wColl emFake escSleep (.ok emptyOk) wPidZombieChild cpid (some 0)
+  assertTrue "pure self_escape_sleep ok rejects absent pid file" <|
+    !step pOracle wColl emFake escSleep (.ok emptyOk) wColl cpid (some 0)
+  assertTrue "pure self_escape_sleep ok rejects pid without newline" <|
+    !step pOracle wColl emFake escSleep (.ok emptyOk) wPidNoNl cpid (some 0)
+  assertTrue "pure self_escape_sleep ok rejects wrong pid" <|
+    !step pOracle wColl emFake escSleep (.ok emptyOk) wPidWrong cpid (some 0)
+  assertTrue "pure self_escape_sleep exit 3 accepts clean" <|
+    step pOracle wColl emFake escSleep (.ok exitThree) wColl cpid (some 0)
+  assertTrue "pure self_escape_sleep exit 3 accepts zombie gc" <|
+    step pOracle wColl emFake escSleep (.ok exitThree) wZombieGc cpid (some 0)
+  assertTrue "pure self_escape_sleep exit 3 rejects live gc" <|
+    !step pOracle wColl emFake escSleep (.ok exitThree) wGc cpid (some 0)
+  assertTrue "pure self_escape_sleep exit 3 rejects created file" <|
+    !step pOracle wColl emFake escSleep (.ok exitThree) wPidOk cpid (some 0)
+  assertTrue "pure self_escape_sleep rejects outputTooLarge" <|
+    !step pOracle wColl emFake { escSleep with maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wPidOk cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut accepts absent" <|
+    step pOracle wColl emFake escSleep (.error .timedOut) wColl cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut accepts empty file" <|
+    step pOracle wColl emFake escSleep (.error .timedOut) wPidEmpty cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut accepts one-byte prefix" <|
+    step pOracle wColl emFake escSleep (.error .timedOut) wPidPfx1 cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut accepts pid without newline" <|
+    step pOracle wColl emFake escSleep (.error .timedOut) wPidNoNl cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut accepts full pid line" <|
+    step pOracle wColl emFake escSleep (.error .timedOut) wPidOk cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut rejects wrong pid" <|
+    !step pOracle wColl emFake escSleep (.error .timedOut) wPidWrong cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut rejects longer pid line" <|
+    !step pOracle wColl emFake escSleep (.error .timedOut) wPidLong cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut rejects dir" <|
+    !step pOracle wColl emFake escSleep (.error .timedOut) wPidDir cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut rejects symlink" <|
+    !step pOracle wColl emFake escSleep (.error .timedOut) wPidSym cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut accepts zombie gc" <|
+    step pOracle wColl emFake escSleep (.error .timedOut) wZombieGc cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut rejects live gc" <|
+    !step pOracle wColl emFake escSleep (.error .timedOut) wGc cpid (some 0)
+  assertTrue "pure self_escape_sleep timedOut rejects zombie child" <|
+    !step pOracle wColl emFake escSleep (.error .timedOut) wZombieChild cpid (some 0)
+
+  let escNonFresh : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "self_escape_sleep", b "/", b "/tmp/d/f", b "10"]
+  }
+  assertTrue "pure self_escape_sleep non-fresh rejects ok" <|
+    !step pOracle wColl emFake escNonFresh (.ok emptyOk) wColl cpid
+  assertTrue "pure self_escape_sleep non-fresh rejects exit 3" <|
+    !step pOracle wColl emFake escNonFresh (.ok exitThree) wColl cpid
+  assertTrue "pure self_escape_sleep non-fresh rejects outputTooLarge" <|
+    !step pOracle wColl emFake { escNonFresh with maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wColl cpid
+  assertTrue "pure self_escape_sleep non-fresh rejects timedOut" <|
+    !step pOracle wColl emFake { escNonFresh with timeoutMs := some 0 }
+      (.error .timedOut) wColl cpid (some 0)
+
+  let psColl := wColl.procs
+  assertTrue "pure freshPidWithPrefix empty returns nextFreshPid"
+    ((← freshPidWithPrefix "pure empty" psColl ByteArray.empty) == psColl.nextFreshPid)
+  assertTrue "pure freshPidWithPrefix skips self"
+    ((← freshPidWithPrefix "pure self" psColl (b "5")) == 50)
+  assertTrue "pure freshPidWithPrefix skips self pgid"
+    ((← freshPidWithPrefix "pure self pgid" psColl (b "9")) == 90)
+  assertTrue "pure freshPidWithPrefix skips pid and pgid 7"
+    ((← freshPidWithPrefix "pure pid 7" psColl (b "7")) == 70)
+  assertTrue "pure freshPidWithPrefix skips 1 and pid 10"
+    ((← freshPidWithPrefix "pure pid 10" psColl (b "1")) == 100)
+  assertTrue "pure freshPidWithPrefix skips pgid 20"
+    ((← freshPidWithPrefix "pure pgid 20" psColl (b "20")) == 200)
+  assertTrue "pure freshPidWithPrefix keeps fresh 2"
+    ((← freshPidWithPrefix "pure fresh 2" psColl (b "2")) == 2)
+
+  let tightTable : Std.HashMap Pid Proc :=
+    (({} : Std.HashMap Pid Proc).insert 100 { pgid := 1000 })
+      |>.insert 10000 { pgid := 100000 }
+  let psTight : ProcsState := { self := 10, table := tightTable }
+  let gotTight ← freshPidWithPrefix "pure tight" psTight (b "1")
+  assertTrue "pure freshPidWithPrefix hits power 2*size+2"
+    (psTight.table.size == 2 && gotTight == 1000000 && psTight.isFreshGroup gotTight)
+
+  let validTightTable : Std.HashMap Pid Proc :=
+    (({} : Std.HashMap Pid Proc).insert 10 { pgid := 100 })
+      |>.insert 1000 { pgid := 10000 }
+  let psValidTight : ProcsState := { self := 10, table := validTightTable }
+  let gotValidTight ← freshPidWithPrefix "pure valid tight" psValidTight (b "1")
+  assertTrue "pure freshPidWithPrefix hits power 2*size+1 on valid state"
+    (psValidTight.isValid && gotValidTight == 100000 && psValidTight.isFreshGroup gotValidTight)
+
+  assertFreshPidThrows "zero" psColl (b "0")
+  assertFreshPidThrows "leading zero" psColl (b "01")
+  assertFreshPidThrows "non-digit" psColl (b "1a")
 
 private def checkPureModelTimeoutBounds (pOracle okOracle loadNotExec alwaysTimedOutOracle : ChildOracle)
     (okRes : RunResult) (wNoPerm wFake : World) (emNoPerm emFake : ExecMeta) : IO Unit := do
@@ -1116,7 +1530,10 @@ private def checkPureModelTimeoutBounds (pOracle okOracle loadNotExec alwaysTime
       { program := b "/bin/p", args := #[b "touch_sleep", b "/tmp/d/new", b "5"],
         timeoutMs := some 15000 }),
     ("gc_sleep_fifo 5", pOracle,
-      { program := b "/bin/p", args := #[b "gc_sleep_fifo", b "/tmp/d/f", b "5", b "0"],
+      { program := b "/bin/p", args := #[b "gc_sleep_fifo", b "/tmp/d/new", b "/tmp/d/f", b "5", b "0"],
+        timeoutMs := some 15000 }),
+    ("self_escape_sleep 5", pOracle,
+      { program := b "/bin/p", args := #[b "self_escape_sleep", b "/tmp/d/new", b "/tmp/d/f", b "5"],
         timeoutMs := some 15000 }),
     ("flood_out cap 16", pOracle,
       { program := b "/bin/p", args := #[b "flood_out"], maxOutputBytes := some 16,
@@ -1132,7 +1549,8 @@ private def checkPureModelTimeoutBounds (pOracle okOracle loadNotExec alwaysTime
     ("close_stdin_sleep 5000", #[b "close_stdin_sleep", b "5000"]),
     ("close_io_sleep 5000", #[b "close_io_sleep", b "5000"]),
     ("touch_sleep 5000", #[b "touch_sleep", b "/tmp/d/new", b "5000"]),
-    ("gc_sleep_fifo 5000", #[b "gc_sleep_fifo", b "/tmp/d/f", b "5000", b "0"])
+    ("gc_sleep_fifo 5000", #[b "gc_sleep_fifo", b "/tmp/d/new", b "/tmp/d/f", b "5000", b "0"]),
+    ("self_escape_sleep 5000", #[b "self_escape_sleep", b "/tmp/d/new", b "/tmp/d/f", b "5000"])
   ] do
     assertTrue s!"pure {lbl} timedOut accepts some 15000" <|
       step pOracle wFake emFake { program := b "/bin/p", args, timeoutMs := some 15000 }
@@ -2404,6 +2822,7 @@ private def checkPureModel : IO Unit := do
       step pOracle wFake emFake { program := b "/bin/p", args } (.ok exitTwo) wFake
   checkPureModelTimeoutProbes pOracle wFake envTouchOk.1 envTouchNonEmpty.1
     envTouchDir.1 envTouchSym.1 wColl wGc wZombieGc wZombieChild emFake cpid
+  checkPureModelTimeoutLive pOracle wFake wColl wGc wZombieGc wZombieChild emFake cpid
   checkPureModelTimeoutBounds pOracle okOracle loadNotExec alwaysTimedOutOracle
     okRes wNoPerm wFake emNoPerm emFake
 
@@ -2823,10 +3242,19 @@ private def checkDirectedTimeout (probe : ByteArray) (oracle : ChildOracle)
     rawCloseFd rfdCheck
 
   let tmoTouch := joinPath tmpDir (b "tmo_touch_sleep")
-  let sigBlkTouch ← readThreadSigBlk
-  runTouchSleepTimeoutCase "tmo touch_sleep 500ms" probe oracle env tmoTouch twoMiB 500 true true
-  assertTrue "tmo touch_sleep 500ms preserves thread SigBlk"
-    ((← readThreadSigBlk) == sigBlkTouch)
+  let mut touchObserved := false
+  for i in [:tmoRetryBudgets.size] do
+    let ms := tmoRetryBudgets[i]!
+    let sigBlkTouch ← readThreadSigBlk
+    let created ← runTouchSleepTimeoutCase s!"tmo touch_sleep {ms}ms #{i}" probe oracle env
+      tmoTouch twoMiB ms (checkFakeNonEmpty := true)
+    assertTrue s!"tmo touch_sleep {ms}ms #{i} preserves thread SigBlk"
+      ((← readThreadSigBlk) == sigBlkTouch)
+    if created then
+      touchObserved := true
+      break
+  if !touchObserved then
+    throw (IO.userError "tmo touch_sleep: never observed created file across retry budgets")
 
   let tmoTouchAbs ← requireCanonical "tmo touch_sleep ok" tmoTouch
   try
@@ -2853,36 +3281,39 @@ private def checkDirectedTimeout (probe : ByteArray) (oracle : ChildOracle)
     discard <| LeanSwe.Io.Fs.unlink tmoTouch
 
   for pe in #["0", "1"] do
-    runGcSleepTimeoutCase s!"tmo gc_sleep_fifo 500ms pe={pe}" probe oracle env
-      aliveFifo pe 500 true
+    let mut gcObserved := false
+    for i in [:tmoRetryBudgets.size] do
+      let ms := tmoRetryBudgets[i]!
+      let fifo := joinPath tmpDir (b s!"tmo_gc_fifo_{pe}_{i}")
+      let pidFile := joinPath tmpDir (b s!"tmo_gc_pid_{pe}_{i}")
+      let hit ← withTempFifo s!"tmo gc_sleep_fifo pe={pe} #{i}" env fifo fun envF rfd =>
+        runPidSleepTimeoutAttempt s!"tmo gc_sleep_fifo {ms}ms pe={pe} #{i}" probe oracle envF
+          pidFile #[b "gc_sleep_fifo", pidFile, fifo, b "30000", b pe] rfd ms
+          (escaped := false) (checkPollHup := true) (checkFakeWrongPid := true)
+      if hit then
+        gcObserved := true
+        break
+    if !gcObserved then
+      throw (IO.userError s!"tmo gc_sleep_fifo pe={pe}: never observed live writer and pid file")
 
   for pe in #["0", "1"] do
-    runGcSleepTimeoutCase s!"tmo gc_sleep_fifo 0ms pe={pe}" probe oracle env
-      tmoAliveFifo pe 0 false
+    let pidFile := joinPath tmpDir (b s!"tmo_gc_pid0_{pe}")
+    withOpenFifo tmoAliveFifo fun rfd =>
+      discard <| runPidSleepTimeoutAttempt s!"tmo gc_sleep_fifo 0ms pe={pe}" probe oracle env
+        pidFile #[b "gc_sleep_fifo", pidFile, tmoAliveFifo, b "30000", b pe] rfd 0
+        (escaped := false) (checkPollHup := false) (checkFakeWrongPid := false)
 
   for pe in #["0", "1"] do
-    let rfd ← rawOpenFifo tmoAliveFifo false
-    try
-      let sp : RunSpec := {
-        program := probe
-        args := #[b "gc_sleep_fifo", tmoAliveFifo, b "5", b pe]
-        timeoutMs := some 15000
-      }
-      let (out, dt) ← runTimed sp
-      assertEmptyOk s!"tmo gc_sleep_fifo ok pe={pe}" out
-      let gone ← waitFifoNoWriter rfd
-      let childPid := env.1.procs.nextFreshPid
-      let w' := if gone then env.1 else withGcProc env.1 childPid
-      expectStep s!"tmo gc_sleep_fifo ok pe={pe}" oracle env sp out w' childPid
-        (elapsedNs := some dt)
-      assertTrue s!"tmo gc_sleep_fifo ok pe={pe} fifo gone" gone
-    finally
-      rawCloseFd rfd
+    let fifo := joinPath tmpDir (b s!"tmo_gc_ok_fifo_{pe}")
+    let pidFile := joinPath tmpDir (b s!"tmo_gc_ok_pid_{pe}")
+    runPidSleepOkCase s!"tmo gc_sleep_fifo ok pe={pe}" probe oracle env fifo pidFile
+      #[b "gc_sleep_fifo", pidFile, fifo, b "5", b pe] (escaped := false)
 
   for pe in #["0", "1"] do
+    let pidFile := joinPath tmpDir (b s!"tmo_gc_miss_pid_{pe}")
     let sp : RunSpec := {
       program := probe
-      args := #[b "gc_sleep_fifo", missPath, b "10", b pe]
+      args := #[b "gc_sleep_fifo", pidFile, missPath, b "10", b pe]
       maxOutputBytes := some 0
       timeoutMs := some 15000
     }
@@ -2890,6 +3321,119 @@ private def checkDirectedTimeout (probe : ByteArray) (oracle : ChildOracle)
     assertTrue s!"tmo gc_sleep_fifo missing pe={pe} exit 3"
       (match out with | .ok r => r == exitThree | .error _ => false)
     expectStep s!"tmo gc_sleep_fifo missing pe={pe}" oracle env sp out (elapsedNs := some dt)
+    assertTrue s!"tmo gc_sleep_fifo missing pe={pe} no pid file"
+      ((← LeanSwe.Io.Fs.lstat pidFile) matches .error .notFound)
+
+  let gcExclFifo := joinPath tmpDir (b "tmo_gc_excl_fifo")
+  let gcExclSentinel := joinPath tmpDir (b "tmo_gc_excl_sentinel")
+  env ← runPidExclSentinelCase "tmo gc_sleep_fifo pe=0" probe env gcExclFifo gcExclSentinel
+    #[b "gc_sleep_fifo", gcExclSentinel, gcExclFifo, b "10", b "0"]
+
+  let mut escObserved := false
+  for i in [:tmoRetryBudgets.size] do
+    let ms := tmoRetryBudgets[i]!
+    let fifo := joinPath tmpDir (b s!"tmo_esc_fifo_{i}")
+    let pidFile := joinPath tmpDir (b s!"tmo_esc_pid_{i}")
+    let hit ← withTempFifo s!"tmo self_escape_sleep #{i}" env fifo fun envF rfd =>
+      runPidSleepTimeoutAttempt s!"tmo self_escape_sleep {ms}ms #{i}" probe oracle envF
+        pidFile #[b "self_escape_sleep", pidFile, fifo, b "30000"] rfd ms
+        (escaped := true) (checkPollHup := true) (checkFakeWrongPid := true)
+    if hit then
+      escObserved := true
+      break
+  if !escObserved then
+    throw (IO.userError "tmo self_escape_sleep: never observed live writer and pid file")
+
+  let escPid0 := joinPath tmpDir (b "tmo_esc_sleep_pid0")
+  withOpenFifo tmoAliveFifo fun rfd =>
+    discard <| runPidSleepTimeoutAttempt "tmo self_escape_sleep 0ms" probe oracle env
+      escPid0 #[b "self_escape_sleep", escPid0, tmoAliveFifo, b "30000"] rfd 0
+      (escaped := true) (checkPollHup := false) (checkFakeWrongPid := false)
+
+  let escOkFifo := joinPath tmpDir (b "tmo_esc_ok_fifo")
+  let escOkPid := joinPath tmpDir (b "tmo_esc_ok_pid")
+  runPidSleepOkCase "tmo self_escape_sleep ok" probe oracle env escOkFifo escOkPid
+    #[b "self_escape_sleep", escOkPid, escOkFifo, b "5"] (escaped := true)
+
+  let escMissPid := joinPath tmpDir (b "tmo_esc_miss_pid")
+  let spEscMiss : RunSpec := {
+    program := probe
+    args := #[b "self_escape_sleep", escMissPid, missPath, b "10"]
+    maxOutputBytes := some 0
+    timeoutMs := some 15000
+  }
+  let (escMissOut, escMissDt) ← runTimed spEscMiss
+  assertTrue "tmo self_escape_sleep missing exit 3"
+    (match escMissOut with | .ok r => r == exitThree | .error _ => false)
+  expectStep "tmo self_escape_sleep missing" oracle env spEscMiss escMissOut
+    (elapsedNs := some escMissDt)
+  assertTrue "tmo self_escape_sleep missing no pid file"
+    ((← LeanSwe.Io.Fs.lstat escMissPid) matches .error .notFound)
+
+  let escExclFifo := joinPath tmpDir (b "tmo_esc_excl_fifo")
+  let escExclSentinel := joinPath tmpDir (b "tmo_esc_excl_sentinel")
+  env ← runPidExclSentinelCase "tmo self_escape_sleep" probe env escExclFifo escExclSentinel
+    #[b "self_escape_sleep", escExclSentinel, escExclFifo, b "10"]
+
+  let spFloodUncapped20 : RunSpec := {
+    program := probe
+    args := #[b "flood_out"]
+    maxOutputBytes := none
+    timeoutMs := some 20
+  }
+  let (fl20Out, fl20Dt) ← runTimed spFloodUncapped20
+  assertTrue "tmo flood_out uncapped 20ms timedOut" (fl20Out matches .error .timedOut)
+  expectStep "tmo flood_out uncapped 20ms" oracle env spFloodUncapped20 fl20Out
+    (elapsedNs := some fl20Dt)
+
+  let td20Path := joinPath tmpDir (b "tmo_td_20")
+  let td20Abs ← requireCanonical "tmo touch_dual 20ms" td20Path
+  assertTrue "tmo touch_dual 20ms pre absent"
+    ((← LeanSwe.Io.Fs.lstat td20Path) matches .error .notFound)
+  try
+    let spTd20 : RunSpec := {
+      program := probe
+      args := #[b "touch_dual", td20Path, b "1000000000000000", b "0"]
+      maxOutputBytes := none
+      timeoutMs := some 20
+    }
+    let (td20Out, td20Dt) ← runTimed spTd20
+    assertTrue "tmo touch_dual 20ms timedOut" (td20Out matches .error .timedOut)
+    match ← LeanSwe.Io.Fs.lstat td20Path with
+    | .ok (.file 0 md) =>
+      let (md', uid, gid) ← requireLstatMeta "tmo touch_dual 20ms" td20Path
+      assertTrue "tmo touch_dual 20ms mode match" (md' == md)
+      let envT := setNode env td20Abs (.file ByteArray.empty md) (uid, gid)
+      checkValid "tmo touch_dual 20ms" envT
+      expectStep "tmo touch_dual 20ms" oracle env spTd20 td20Out envT.1 (elapsedNs := some td20Dt)
+      let envFake := setNode env td20Abs (.file (b "x") md) (uid, gid)
+      checkValid "tmo touch_dual 20ms fake" envFake
+      assertTrue "tmo touch_dual 20ms rejects non-empty"
+        (!step oracle env.1 env.2 spTd20 td20Out envFake.1 (elapsedNs := some td20Dt))
+      fsOk "unlink tmo touch_dual 20ms" (LeanSwe.Io.Fs.unlink td20Path)
+    | .error .notFound =>
+      expectStep "tmo touch_dual 20ms" oracle env spTd20 td20Out env.1 (elapsedNs := some td20Dt)
+    | other =>
+      throw (IO.userError s!"tmo touch_dual 20ms: unexpected lstat {repr other}")
+  finally
+    discard <| LeanSwe.Io.Fs.unlink td20Path
+
+  for ms in (#[0, 1] : Array UInt64) do
+    let pTouch := joinPath tmpDir (b s!"tmo_fast_touch_{ms}")
+    runObservedFastTimeoutCase s!"tmo fast touch {ms}ms" probe oracle env pTouch
+      #[b "touch", pTouch] ByteArray.empty ms
+    let pTd := joinPath tmpDir (b s!"tmo_fast_td_{ms}")
+    runObservedFastTimeoutCase s!"tmo fast touch_dual {ms}ms" probe oracle env pTd
+      #[b "touch_dual", pTd, b "262144", b "262144"] ByteArray.empty ms
+    let pCors := joinPath tmpDir (b s!"tmo_fast_cors_{ms}")
+    runObservedFastTimeoutCase s!"tmo fast close_out_read_stdin {ms}ms" probe oracle env pCors
+      #[b "close_out_read_stdin", pCors] twoMiB ms
+
+  let escFloodPid0 := joinPath tmpDir (b "tmo_esc_flood_pid0")
+  withOpenFifo tmoAliveFifo fun rfd =>
+    discard <| runPidSleepTimeoutAttempt "tmo self_escape_flood 0ms" probe oracle env
+      escFloodPid0 #[b "self_escape_flood", escFloodPid0, tmoAliveFifo, b "30000"] rfd 0
+      (escaped := true) (checkPollHup := false) (checkFakeWrongPid := false) (expectNl := false)
 
   let tmoFresh := joinPath tmpDir (b "tmo_bad_fresh")
   for (lbl, args) in #[
@@ -2898,11 +3442,22 @@ private def checkDirectedTimeout (probe : ByteArray) (oracle : ChildOracle)
     ("touch_sleep overflow ms", #[b "touch_sleep", tmoFresh, b "18446744073709551616"]),
     ("touch_sleep short arity", #[b "touch_sleep", tmoFresh]),
     ("touch_sleep extra arity", #[b "touch_sleep", tmoFresh, b "10", b "extra"]),
-    ("gc_sleep_fifo bad ms", #[b "gc_sleep_fifo", tmoFresh, b "bad", b "0"]),
-    ("gc_sleep_fifo overflow ms", #[b "gc_sleep_fifo", tmoFresh, b "18446744073709551616", b "0"]),
-    ("gc_sleep_fifo bad pe", #[b "gc_sleep_fifo", tmoFresh, b "10", b "2"]),
-    ("gc_sleep_fifo short arity", #[b "gc_sleep_fifo", tmoFresh, b "10"]),
-    ("gc_sleep_fifo extra arity", #[b "gc_sleep_fifo", tmoFresh, b "10", b "0", b "extra"])
+    ("gc_sleep_fifo root bad ms", #[b "gc_sleep_fifo", b "/", tmoFresh, b "bad", b "0"]),
+    ("gc_sleep_fifo root bad pe", #[b "gc_sleep_fifo", b "/", tmoFresh, b "10", b "2"]),
+    ("gc_sleep_fifo bad ms", #[b "gc_sleep_fifo", tmoFresh, tmoFresh, b "bad", b "0"]),
+    ("gc_sleep_fifo overflow ms",
+      #[b "gc_sleep_fifo", tmoFresh, tmoFresh, b "18446744073709551616", b "0"]),
+    ("gc_sleep_fifo bad pe", #[b "gc_sleep_fifo", tmoFresh, tmoFresh, b "10", b "2"]),
+    ("gc_sleep_fifo short arity", #[b "gc_sleep_fifo", tmoFresh, tmoFresh, b "10"]),
+    ("gc_sleep_fifo extra arity",
+      #[b "gc_sleep_fifo", tmoFresh, tmoFresh, b "10", b "0", b "extra"]),
+    ("self_escape_sleep root bad ms", #[b "self_escape_sleep", b "/", tmoFresh, b "bad"]),
+    ("self_escape_sleep bad ms", #[b "self_escape_sleep", tmoFresh, tmoFresh, b "bad"]),
+    ("self_escape_sleep overflow ms",
+      #[b "self_escape_sleep", tmoFresh, tmoFresh, b "18446744073709551616"]),
+    ("self_escape_sleep short arity", #[b "self_escape_sleep", tmoFresh, tmoFresh]),
+    ("self_escape_sleep extra arity",
+      #[b "self_escape_sleep", tmoFresh, tmoFresh, b "10", b "extra"])
   ] do
     let sp : RunSpec := {
       program := probe
@@ -3666,7 +4221,7 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
         pidFile fx.pgidAliveFifo capNat.toUInt64 timeoutMs
       pure rng
   | 10 =>
-    let (sub, rng) := rng.nextNat 4
+    let (sub, rng) := rng.nextNat 5
     let (timeoutMs, rng) := rng.choose (#[0, 20, 40] : Array UInt64) 20
     match sub with
     | 0 | 1 =>
@@ -3678,14 +4233,24 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
       pure rng
     | 2 =>
       let path := joinPath fx.tmpDir (b "tmo_rand_touch")
-      runTouchSleepTimeoutCase s!"rand[{idx}] touch_sleep" probe oracle env
-        path ByteArray.empty timeoutMs false
+      discard <| runTouchSleepTimeoutCase s!"rand[{idx}] touch_sleep" probe oracle env
+        path ByteArray.empty timeoutMs
       pure rng
-    | _ =>
+    | 3 =>
       let (peBit, rng) := rng.nextBool
       let pe := if peBit then "1" else "0"
-      runGcSleepTimeoutCase s!"rand[{idx}] gc_sleep_fifo pe={pe}" probe oracle env
-        fx.tmoAliveFifo pe timeoutMs false
+      let pidFile := joinPath fx.tmpDir (b "tmo_rand_gc_pid")
+      withOpenFifo fx.tmoAliveFifo fun rfd =>
+        discard <| runPidSleepTimeoutAttempt s!"rand[{idx}] gc_sleep_fifo pe={pe}" probe oracle env
+          pidFile #[b "gc_sleep_fifo", pidFile, fx.tmoAliveFifo, b "30000", b pe] rfd timeoutMs
+          (escaped := false) (checkPollHup := false) (checkFakeWrongPid := false)
+      pure rng
+    | _ =>
+      let pidFile := joinPath fx.tmpDir (b "tmo_rand_esc_sleep_pid")
+      withOpenFifo fx.tmoAliveFifo fun rfd =>
+        discard <| runPidSleepTimeoutAttempt s!"rand[{idx}] self_escape_sleep" probe oracle env
+          pidFile #[b "self_escape_sleep", pidFile, fx.tmoAliveFifo, b "30000"] rfd timeoutMs
+          (escaped := true) (checkPollHup := false) (checkFakeWrongPid := false)
       pure rng
   | _ =>
     let isRoot := env.2.fs.euid == 0
