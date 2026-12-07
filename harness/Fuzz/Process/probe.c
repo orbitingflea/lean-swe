@@ -342,6 +342,15 @@ static int cmd_touch_dual(const char *path, const char *out_s, const char *err_s
   return emit_dual(o_tot, e_tot);
 }
 
+static int cmd_touch_sleep(const char *path, const char *ms_s) {
+  uint64_t ms = 0;
+  if (!parse_u64(ms_s, &ms)) return 2;
+  int rc = cmd_touch(path);
+  if (rc != 0) return rc;
+  sleep_for_ms(ms);
+  return 0;
+}
+
 static int cmd_pgid(void) {
   pid_t p = getpid();
   pid_t g = getpgrp();
@@ -473,6 +482,58 @@ static int cmd_gc_bg_fifo(const char *alive_fifo, const char *stop_fifo,
   return 0;
 }
 
+static int cmd_gc_sleep_fifo(const char *fifo, const char *ms_s, const char *pe_s) {
+  uint64_t ms = 0;
+  if (!parse_u64(ms_s, &ms)) return 2;
+  int pe;
+  if (strcmp(pe_s, "0") == 0) pe = 0;
+  else if (strcmp(pe_s, "1") == 0) pe = 1;
+  else return 2;
+  if (pe == 1 && fcntl(STDOUT_FILENO, F_GETFD) < 0) return 3;
+  int sp[2];
+  if (pipe_above_2(sp) != 0) return 3;
+  pid_t gc = fork();
+  if (gc < 0) {
+    (void)close(sp[0]);
+    (void)close(sp[1]);
+    return 3;
+  }
+  if (gc == 0) {
+    (void)close(sp[0]);
+    (void)close(STDIN_FILENO);
+    (void)close(STDERR_FILENO);
+    if (pe == 0) (void)close(STDOUT_FILENO);
+    int fd = open_fifo_nb(fifo, O_WRONLY);
+    if (fd < 0) {
+      (void)close(sp[1]);
+      _exit(3);
+    }
+    if (write_all(sp[1], "K", 1) != 0) {
+      (void)close(fd);
+      (void)close(sp[1]);
+      _exit(3);
+    }
+    (void)close(sp[1]);
+    sleep_for_ms(ms);
+    (void)close(fd);
+    _exit(0);
+  }
+  (void)close(sp[1]);
+  int ok = read_sync_byte(sp[0]);
+  (void)close(sp[0]);
+  if (!ok) {
+    (void)kill(gc, SIGKILL);
+    reap_child(gc);
+    return 3;
+  }
+  (void)close(STDOUT_FILENO);
+  if (pe == 1) return 0;
+  (void)close(STDIN_FILENO);
+  (void)close(STDERR_FILENO);
+  reap_child(gc);
+  return 0;
+}
+
 static int cmd_self_escape_flood(const char *pid_file, const char *fifo, const char *ms_s) {
   uint64_t ms = 0;
   if (!parse_u64(ms_s, &ms)) return 2;
@@ -583,12 +644,18 @@ int main(int argc, char **argv) {
   if (strcmp(cmd, "touch_dual") == 0 && argc == 5) {
     return cmd_touch_dual(argv[2], argv[3], argv[4]);
   }
+  if (strcmp(cmd, "touch_sleep") == 0 && argc == 4) {
+    return cmd_touch_sleep(argv[2], argv[3]);
+  }
   if (strcmp(cmd, "pgid") == 0 && argc == 2) return cmd_pgid();
   if (strcmp(cmd, "gc_flood_fifo") == 0 && argc == 5) {
     return cmd_gc_flood_fifo(argv[2], argv[3], argv[4]);
   }
   if (strcmp(cmd, "gc_bg_fifo") == 0 && argc == 6) {
     return cmd_gc_bg_fifo(argv[2], argv[3], argv[4], argv[5]);
+  }
+  if (strcmp(cmd, "gc_sleep_fifo") == 0 && argc == 5) {
+    return cmd_gc_sleep_fifo(argv[2], argv[3], argv[4]);
   }
   if (strcmp(cmd, "self_escape_flood") == 0 && argc == 5) {
     return cmd_self_escape_flood(argv[2], argv[3], argv[4]);
