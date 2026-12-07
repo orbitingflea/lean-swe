@@ -230,6 +230,16 @@ static int cmd_close_stdin_sleep(const char *ms_s) {
   return 0;
 }
 
+static int cmd_close_io_sleep(const char *ms_s) {
+  uint64_t ms = 0;
+  if (!parse_u64(ms_s, &ms)) return 2;
+  (void)close(STDIN_FILENO);
+  (void)close(STDOUT_FILENO);
+  (void)close(STDERR_FILENO);
+  sleep_for_ms(ms);
+  return 0;
+}
+
 static int open_trunc(const char *path) {
   int fd;
   do {
@@ -560,6 +570,9 @@ int main(int argc, char **argv) {
   if (strcmp(cmd, "sig") == 0 && argc == 3) return cmd_sig(argv[2]);
   if (strcmp(cmd, "close_stdin_sleep") == 0 && argc == 3) {
     return cmd_close_stdin_sleep(argv[2]);
+  }
+  if (strcmp(cmd, "close_io_sleep") == 0 && argc == 3) {
+    return cmd_close_io_sleep(argv[2]);
   }
   if (strcmp(cmd, "close_out_read_stdin") == 0 && argc == 3) {
     return cmd_close_out_read_stdin(argv[2]);
