@@ -23,6 +23,14 @@ structure ModInfo where
   data : ModuleData
   consts : HashMap Name ConstantInfo
 
+structure LoadedProject where
+  env : Environment
+  builtin : SearchPath
+  projPath : SearchPath
+  rootLib : System.FilePath
+  proofsLib : System.FilePath
+  projMods : Array ModInfo
+
 abbrev ErrM := StateM (Array String)
 
 def emit (msg : String) : ErrM Unit := modify (·.push msg)
@@ -49,6 +57,15 @@ def sortStr (f : α → String) (xs : Array α) : Array α := xs.qsort (f · < f
 
 def requireFile (p : System.FilePath) : IO Unit := do
   unless (← p.pathExists) && !(← p.isDir) do throw (IO.userError s!"MISSING_REQUIRED_FILE: {p}")
+
+def checkOleanResolution (projPath : SearchPath) (m : Name) (expected : System.FilePath) : IO (Option String) := do
+  if !(← expected.pathExists) || (← expected.isDir) then
+    return some s!"MISSING_REQUIRED_FILE: {expected}"
+  let some resolved ← projPath.findModuleWithExt "olean" m
+    | return some s!"SHADOWED_OLEAN: {m} (unresolved != {expected})"
+  if (← IO.FS.realPath resolved) != (← IO.FS.realPath expected) then
+    return some s!"SHADOWED_OLEAN: {m} ({resolved} != {expected})"
+  return none
 
 def walkLeanFiles (dir : System.FilePath) : IO (System.FilePath × Array System.FilePath) := do
   unless ← dir.isDir do throw (IO.userError s!"MISSING_SOURCE_DIR: {dir}")
@@ -257,7 +274,7 @@ def checkManifest (env : Environment) (manifest : HashMap Name PkgEntry)
     emitIf (!isSharedWorldMod m && (pkgOf pkgs m).isNone) s!"UNDECLARED_MODULE_PKG: {m}"
   return nonRoot.size
 
-def checkImportsAndDiscover (env : Environment) (rootLib proofsLib : System.FilePath) :
+def checkImportsAndDiscover (env : Environment) (projPath : SearchPath) (rootLib proofsLib : System.FilePath) :
     IO (Nat × Array (System.FilePath × SourceScope) × Array String) := do
   requireFile "LeanSwe.lean"
   requireFile "proofs/LeanSweProofs.lean"
@@ -285,7 +302,7 @@ def checkImportsAndDiscover (env : Environment) (rootLib proofsLib : System.File
       if let some reach := reach? then
         if !reach.contains m then errs := errs.push s!"UNIMPORTED_MODULE: {e} ({m})"
       let ol := (m.components.foldl (init := libDir) fun p s => p / s.toString).withExtension "olean"
-      if !(← ol.pathExists) || (← ol.isDir) then errs := errs.push s!"MISSING_REQUIRED_FILE: {ol}"
+      if let some err ← checkOleanResolution projPath m ol then errs := errs.push err
   for m in env.header.moduleNames do
     if isProjectMod m && !isRootUmbrella m && !walked.contains m then
       errs := errs.push s!"ORPHAN_OLEAN: {m}"
@@ -610,6 +627,10 @@ def checkExternAndIr (env : Environment) (manifest : HashMap Name PkgEntry)
     else
       let base := (env.find? n).map constRefs |>.getD #[]
       .ok <| (Compiler.getImplementedBy? env n).elim base base.push
+  let matchesExtern (name : Name) (ed : ExternAttrData) : Bool :=
+    match externs.get? name, ed.entries with
+    | some sym, [.standard `all sym'] => sym == sym'
+    | _, _ => false
   let irStep (allowProjExt : Bool) (cur : Name) : Except (String × Name) (Array Name) :=
     let ioTag := if allowProjExt then "FORBIDDEN_STDLIB_IO" else "FORBIDDEN_PURE_IO"
     if panicTargets.contains cur then .error ("FORBIDDEN_PANIC", cur)
@@ -618,7 +639,10 @@ def checkExternAndIr (env : Environment) (manifest : HashMap Name PkgEntry)
       let d? := IR.findEnvDecl env cur
       if Lean.isExtern env cur || (d? matches some (.extern ..)) then
         if isProjectDecl env cur then
-          if !externs.contains cur then .error ("INVALID_EXTERN", cur)
+          let okExt := match d? with
+            | some (.extern _ _ _ ed) => matchesExtern cur ed
+            | _ => externs.contains cur
+          if !okExt then .error ("INVALID_EXTERN", cur)
           else if !allowProjExt then .error ("FORBIDDEN_PURE_IO", cur) else .ok #[]
         else if isNonProjIoExt cur then .error (ioTag, cur) else .ok #[]
       else match d? with
@@ -634,13 +658,19 @@ def checkExternAndIr (env : Environment) (manifest : HashMap Name PkgEntry)
     if !isIoIface then
       for c in mi.data.constants do
         safeRw ← checkReach safeRw rwStep #[c.name] c.name (s!"FORBIDDEN_PURE_IO: {c.name} in {mi.name} (uses {·})")
-    let seeds := sortStr (toString ·.name) <| dedupBy (·.name) <|
+    let allIr := sortStr (toString ·.name) <|
       IR.declMapExt.getModuleIREntries env mi.idx ++ IR.declMapExt.getModuleEntries env mi.idx
+    let mut badIrExt : HashSet Name := {}
+    for d in allIr do
+      if let .extern _ _ _ ed := d then
+        if !matchesExtern d.name ed && !badIrExt.contains d.name then
+          badIrExt := badIrExt.insert d.name
+          let reason := if externs.contains d.name then "IR extern payload mismatch" else "unvalidated IR extern"
+          emit s!"INVALID_EXTERN: {d.name} in {mi.name} ({reason})"
+    let seeds := dedupBy (·.name) allIr
     totalSeeds := totalSeeds + seeds.size
     for d in seeds do
-      if (d matches .extern ..) && !externs.contains d.name then
-        emit s!"INVALID_EXTERN: {d.name} in {mi.name} (unvalidated IR extern)"
-      else
+      if !badIrExt.contains d.name then
         let cache := if isIoIface then safeIrIo else safeIrPure
         let cache' ← checkReach cache (irStep isIoIface) #[d.name] ("IR_FUEL_EXHAUSTED", d.name) fun (t, h) =>
           s!"{t}: {d.name} in {mi.name} (IR calls {h})"
@@ -917,60 +947,77 @@ def findProjectHooks (env : Environment) (projMods : Array ModInfo) : Array Stri
       for d in dedupBy id ((modExtEntries Compiler.LCNF.Simp.ConstantFold.folderExt env mi.idx).map (·.folderDeclName)) do
         emit s!"FORBIDDEN_COMPILER_HOOK: {mi.name} folder {d}").2
 
--- `unsafe` is required solely for `Lean.enableInitializersExecution` before parsing sources.
+def loadProject (args : List String) : IO (Option LoadedProject) := do
+  if let arg :: _ := args then throw (IO.userError s!"UNEXPECTED_ARG: {arg}")
+  let (rootLib, proofsLib) : System.FilePath × System.FilePath := (".lake/build/lib/lean", "proofs/.lake/build/lib/lean")
+  requireFile (rootLib / "LeanSwe.olean")
+  requireFile (proofsLib / "LeanSweProofs.olean")
+  let builtin ← getBuiltinSearchPath (← findSysroot)
+  let projPath : SearchPath := builtin ++ [rootLib, proofsLib]
+  for (m, foreign, expected) in #[
+      (`LeanSweProofs, rootLib / "LeanSweProofs.olean", proofsLib / "LeanSweProofs.olean"),
+      (`LeanSweProofs, rootLib / "LeanSweProofs", proofsLib / "LeanSweProofs"),
+      (`LeanSwe, proofsLib / "LeanSwe.olean", rootLib / "LeanSwe.olean"),
+      (`LeanSwe, proofsLib / "LeanSwe", rootLib / "LeanSwe")] do
+    if ← foreign.pathExists then
+      throw (IO.userError s!"SHADOWED_OLEAN: {m} ({foreign} != {expected})")
+  for (m, expected) in #[(`LeanSwe, rootLib / "LeanSwe.olean"), (`LeanSweProofs, proofsLib / "LeanSweProofs.olean")] do
+    if let some err ← checkOleanResolution projPath m expected then
+      throw (IO.userError err)
+  searchPathRef.set projPath
+  let env ← importModules #[{ module := `LeanSwe }, { module := `LeanSweProofs }] {} (loadExts := false)
+  let mut projMods : Array ModInfo := #[]
+  for h : i in [0 : env.header.moduleNames.size] do
+    let m := env.header.moduleNames[i]
+    if isProjectMod m then
+      if let some md := env.header.moduleData[i]? then
+        let consts := md.constants.foldl (init := HashMap.emptyWithCapacity md.constants.size) fun a c => a.insert c.name c
+        projMods := projMods.push { idx := i, name := m, data := md, consts }
+  let hookErrs := findProjectHooks env projMods
+  if !hookErrs.isEmpty then
+    for e in hookErrs do IO.eprintln e
+    return none
+  searchPathRef.set builtin
+  return some { env, builtin, projPath, rootLib, proofsLib, projMods }
+
+def runAudit (proj : LoadedProject) : IO UInt32 := do
+  let envStd ← importModules #[{ module := `Init }, { module := `Std }] {} (loadExts := true)
+  requireFile "scripts/package_manifest.json"
+  let manifest ← IO.ofExcept (parseManifest (← IO.FS.readFile "scripts/package_manifest.json"))
+  requireFile "harness/Fuzz/suites.json"
+  let suites ← IO.ofExcept (parseSuites (← IO.FS.readFile "harness/Fuzz/suites.json"))
+  let pkgs := sortStr toString manifest.keysArray
+  let (mMods, mErrs) := checkManifest proj.env manifest suites pkgs
+  let (impFiles, sources, impErrs) ← checkImportsAndDiscover proj.env proj.projPath proj.rootLib proj.proofsLib
+  let mut srcErrs : Array String := #[]
+  for (p, scope) in sources do srcErrs := srcErrs ++ (← checkSourceFile envStd p scope)
+  let (externs, extAttrErrs) := collectExterns proj.env manifest pkgs proj.projMods
+  let (hConsts, hErrs) := checkHonesty proj.env externs proj.projMods
+  let (irSeeds, irErrs) := checkExternAndIr proj.env manifest pkgs externs proj.projMods
+  let lErrs ← checkLayers proj.env proj.builtin manifest pkgs proj.projMods
+  let ((l1Mods, l1Consts), l1Errs) := checkLayer1NoProofs proj.env proj.projMods
+  let mut ok := true
+  for (lbl, es) in #[
+      (s!"CHECK_MANIFEST: packages={manifest.size} modules={mMods}", mErrs),
+      (s!"CHECK_IMPORTS_COMPLETE: files={impFiles}", impErrs),
+      (s!"CHECK_SOURCE: files={sources.size}", srcErrs),
+      (s!"CHECK_HONESTY: modules={proj.projMods.size} constants={hConsts}", hErrs),
+      (s!"CHECK_EXTERN: modules={proj.projMods.size} externs={externs.size} ir_seeds={irSeeds}", extAttrErrs ++ irErrs),
+      (s!"CHECK_LAYERS: modules={proj.projMods.size}", lErrs),
+      (s!"CHECK_LAYER1_NO_PROOFS: modules={l1Mods} constants={l1Consts}", l1Errs)] do
+    IO.println s!"{lbl} errors={es.size}"
+    for e in es do IO.eprintln e
+    if !es.isEmpty then ok := false
+  if ok then
+    IO.println "ALL_CHECKS: ok"
+    return 0
+  return 1
+
 unsafe def main (args : List String) : IO UInt32 := do
   try
-    if let arg :: _ := args then throw (IO.userError s!"UNEXPECTED_ARG: {arg}")
-    let (rootLib, proofsLib) : System.FilePath × System.FilePath := (".lake/build/lib/lean", "proofs/.lake/build/lib/lean")
-    requireFile (rootLib / "LeanSwe.olean")
-    requireFile (proofsLib / "LeanSweProofs.olean")
-    let builtin ← getBuiltinSearchPath (← findSysroot)
-    searchPathRef.set (builtin ++ [rootLib, proofsLib])
-    let env ← importModules #[{ module := `LeanSwe }, { module := `LeanSweProofs }] {} (loadExts := false)
-    let mut projMods : Array ModInfo := #[]
-    for h : i in [0 : env.header.moduleNames.size] do
-      let m := env.header.moduleNames[i]
-      if isProjectMod m then
-        if let some md := env.header.moduleData[i]? then
-          let consts := md.constants.foldl (init := HashMap.emptyWithCapacity md.constants.size) fun a c => a.insert c.name c
-          projMods := projMods.push { idx := i, name := m, data := md, consts }
-    let hookErrs := findProjectHooks env projMods
-    if !hookErrs.isEmpty then
-      for e in hookErrs do IO.eprintln e
-      return 1
-    searchPathRef.set builtin
+    let some proj ← loadProject args | return 1
     enableInitializersExecution
-    let envStd ← importModules #[{ module := `Init }, { module := `Std }] {} (loadExts := true)
-    requireFile "scripts/package_manifest.json"
-    let manifest ← IO.ofExcept (parseManifest (← IO.FS.readFile "scripts/package_manifest.json"))
-    requireFile "harness/Fuzz/suites.json"
-    let suites ← IO.ofExcept (parseSuites (← IO.FS.readFile "harness/Fuzz/suites.json"))
-    let pkgs := sortStr toString manifest.keysArray
-    let (mMods, mErrs) := checkManifest env manifest suites pkgs
-    let (impFiles, sources, impErrs) ← checkImportsAndDiscover env rootLib proofsLib
-    let mut srcErrs : Array String := #[]
-    for (p, scope) in sources do srcErrs := srcErrs ++ (← checkSourceFile envStd p scope)
-    let (externs, extAttrErrs) := collectExterns env manifest pkgs projMods
-    let (hConsts, hErrs) := checkHonesty env externs projMods
-    let (irSeeds, irErrs) := checkExternAndIr env manifest pkgs externs projMods
-    let lErrs ← checkLayers env builtin manifest pkgs projMods
-    let ((l1Mods, l1Consts), l1Errs) := checkLayer1NoProofs env projMods
-    let mut ok := true
-    for (lbl, es) in #[
-        (s!"CHECK_MANIFEST: packages={manifest.size} modules={mMods}", mErrs),
-        (s!"CHECK_IMPORTS_COMPLETE: files={impFiles}", impErrs),
-        (s!"CHECK_SOURCE: files={sources.size}", srcErrs),
-        (s!"CHECK_HONESTY: modules={projMods.size} constants={hConsts}", hErrs),
-        (s!"CHECK_EXTERN: modules={projMods.size} externs={externs.size} ir_seeds={irSeeds}", extAttrErrs ++ irErrs),
-        (s!"CHECK_LAYERS: modules={projMods.size}", lErrs),
-        (s!"CHECK_LAYER1_NO_PROOFS: modules={l1Mods} constants={l1Consts}", l1Errs)] do
-      IO.println s!"{lbl} errors={es.size}"
-      for e in es do IO.eprintln e
-      if !es.isEmpty then ok := false
-    if ok then
-      IO.println "ALL_CHECKS: ok"
-      return 0
-    return 1
+    runAudit proj
   catch e =>
     IO.eprintln e
     return 1
