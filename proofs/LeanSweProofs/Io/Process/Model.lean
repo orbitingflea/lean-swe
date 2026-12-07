@@ -86,11 +86,13 @@ inductive ExecPlan where
   | exec (accept : RunResult → World → Bool)
       (mayLoadErr : List ProcessError := [])
       (acceptTooLarge : Nat → World → Bool := fun _ _ => false)
+      (acceptTimedOut : World → Bool := fun _ => false)
 
-instance : Inhabited ExecPlan := ⟨.loadErr []⟩
+instance : Inhabited ExecPlan := ⟨.exec fun _ _ => false⟩
 
 def ExecPlan.exact (res : RunResult) : ExecPlan :=
   .exec (fun r _ => r == res) [] (fun cap _ => res.stdout.size + res.stderr.size > cap)
+    (fun _ => true)
 
 abbrev ChildOracle := ExecCall → ExecPlan
 
@@ -165,13 +167,21 @@ def mayBeTooBig (em : ExecMeta) (spec : RunSpec) (effEnv : Array EnvEntry) : Boo
 `zombie = true` once the entire thread group has terminated awaiting reaping by its parent. Reaped
 processes are absent from `table`.
 
-On both `.ok` and `.error .outputTooLarge`, `!w'.procs.table.contains childPid` enforces that the
-direct child is both terminated and reaped. Pre-exec errors preserve `worldEq w w'`, keeping
-`childPid` absent. On `.ok`, surviving descendants in `PGID = childPid` remain permitted and are
-governed by `accept`. On `.error .outputTooLarge`, `!w'.procs.hasLivePgid childPid` enforces that
-no live process remains in `PGID = childPid`, while permitting already-terminated zombie
-descendants (`zombie = true`) awaiting reaping, whether held by a parent that escaped
-`PGID = childPid` or reparented to PID `1` or a subreaper before reaping.
+On `.ok`, `.error .outputTooLarge`, and executable `.error .timedOut`,
+`!w'.procs.table.contains childPid` enforces that the direct child is both terminated and reaped.
+Pre-validation errors never return `.error .timedOut`. Post-validation pre-exec errors (including
+`.loadErr`) preserve `worldEq w w'`, keeping `childPid` absent, and accept `.error .timedOut` when
+`spec.timeoutMs = some ms` and `elapsedNs.all (· >= ms.toNat * 1000000)`. `elapsedNs` is an
+optional `CLOCK_MONOTONIC` span in nanoseconds bracketing `run`; when `spec.timeoutMs = none`,
+`.error .timedOut` is always rejected. On `.ok`, surviving descendants in `PGID = childPid` remain
+permitted and are governed by `accept`. On `.error .outputTooLarge` and executable
+`.error .timedOut`, `!w'.procs.hasLivePgid childPid` enforces that no live process remains in
+`PGID = childPid`, while permitting already-terminated zombie descendants (`zombie = true`)
+awaiting reaping, whether held by a parent that escaped `PGID = childPid` or reparented to PID `1`
+or a subreaper before reaping. Executable `.error .timedOut` additionally requires
+`World.externalStep w w'` and `acceptTimedOut w'`; because a timeout can fire before the child
+mutates external state (including before `execve(2)` completes), executable `acceptTimedOut` must
+allow unchanged `w`.
 
 Boundary assumptions:
 1. Caller `pgid` stability (`World.externalStep` and `step`): no concurrent mutation of the
@@ -180,22 +190,28 @@ Boundary assumptions:
 2. Single PID namespace: parent and child execute in the caller's PID namespace (no pending
    `unshare(CLONE_NEWPID)` or `setns(2)` before `run`), so every forked child has caller-namespace
    `childPid > 1`. `isFreshGroup` reserves both live and zombie PIDs and PGIDs in `w.procs.table`.
-3. No post-`waitpid` reuse or external group join (`.ok` and `.error .outputTooLarge`): no
-   external process is assigned PID or PGID `childPid` after `waitpid(2)` returns before `w'` is
-   observed, and no task outside `PGID = childPid` (unrelated or descendant, first-time or
-   rejoining) moves into `PGID = childPid` via `setpgid(2)` or `setsid(2)` while any live, dying,
-   or zombie task holds that group. `isFreshGroup` reserves both live and zombie PIDs and PGIDs.
-4. Permitted `SIGKILL` and settled teardown (`.error .outputTooLarge`): no child or descendant
-   holds credentials (including setuid-root, peer non-root setuid executables, file capabilities,
-   or saved-set-UID switches) or host/LSM/seccomp/ptrace policy rejecting the caller's `SIGKILL`,
-   and `w'.procs.table` is observed after `SIGKILL`-queued tasks finish termination (becoming
-   reaped or `zombie = true`, excluding tasks hung indefinitely in uninterruptible sleep on host
-   faults). -/
+3. No post-`waitpid` reuse or external group join (`.ok`, `.error .outputTooLarge`, and
+   `.error .timedOut`): no external process is assigned PID or PGID `childPid` after `waitpid(2)`
+   returns before `w'` is observed, and no task outside `PGID = childPid` (unrelated or descendant,
+   first-time or rejoining) moves into `PGID = childPid` via `setpgid(2)` or `setsid(2)` while any
+   live, dying, or zombie task holds that group. `isFreshGroup` reserves both live and zombie PIDs
+   and PGIDs.
+4. Permitted `SIGKILL` and settled teardown (`.error .outputTooLarge` and `.error .timedOut`): no
+   child or descendant holds credentials (including setuid-root, peer non-root setuid executables,
+   file capabilities, or saved-set-UID switches) or host/LSM/seccomp/ptrace policy rejecting the
+   caller's `SIGKILL`, and `w'.procs.table` is observed after `SIGKILL`-queued tasks finish
+   termination (becoming reaped or `zombie = true`, excluding tasks hung indefinitely in
+   uninterruptible sleep on host faults). -/
 def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
     (out : Except ProcessError RunResult) (w' : World)
-    (childPid : Pid := w.procs.nextFreshPid) : Bool :=
-  let acceptErr (allowed : List ProcessError) : Bool :=
+    (childPid : Pid := w.procs.nextFreshPid) (elapsedNs : Option Nat := none) : Bool :=
+  let timedOutAllowed : Bool :=
+    match spec.timeoutMs with
+    | none => false
+    | some ms => elapsedNs.all (· >= ms.toNat * 1000000)
+  let acceptErr (allowed : List ProcessError) (allowTimeout : Bool := false) : Bool :=
     worldEq w w' && match out with
+      | .error .timedOut => allowTimeout && timedOutAllowed
       | .error e => e != .outputTooLarge && allowed.contains e
       | .ok _ => false
   if !w.isValid || !w'.isValid || !em.isValid w || !w.procs.isFreshGroup childPid then false
@@ -219,17 +235,17 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                 if !must.isEmpty then .error (mergeErrs must may)
                 else .ok (target, { em with fs := { em.fs with cwd := .alive } }, may)
         match chdirRes with
-        | .error allowed => acceptErr allowed
+        | .error allowed => acceptErr allowed true
         | .ok (childCwd, childHost, may1) =>
           let effEnv := effectiveEnv self spec
           let bigMay : List ProcessError :=
             if mayBeTooBig em spec effEnv then [.invalidInput] else []
           match resolveFollow w em.fs spec.program with
-          | .fail allowed => acceptErr (mergeErrs (mergeErrs allowed may1) bigMay)
+          | .fail allowed => acceptErr (mergeErrs (mergeErrs allowed may1) bigMay) true
           | .ok target trail req may2 =>
             let mayExec := mergeErrs (mergeErrs may1 may2) bigMay
             let failProg (es : List FsError) : Bool :=
-              acceptErr (failWith w em.fs req es mayExec)
+              acceptErr (failWith w em.fs req es mayExec) true
             match w.fs.nodes.get? target with
             | some (.file data mode) =>
               if trail then failProg [.notDir]
@@ -240,9 +256,9 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                 let must := mapFsErrs (Fs.Model.flushPerms w em.fs req
                   (if denied then [.permissionDenied] else []))
                 if !must.isEmpty then
-                  acceptErr (mergeErrs must mayExec)
+                  acceptErr (mergeErrs must mayExec) true
                 else if data.isEmpty then
-                  acceptErr (pushErr mayExec .notExecutable)
+                  acceptErr (pushErr mayExec .notExecutable) true
                 else
                   let call : ExecCall := {
                     fs := w.fs
@@ -259,8 +275,8 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                     childPgid := childPid
                   }
                   match oracle call with
-                  | .loadErr allowed => acceptErr (mergeErrs allowed mayExec)
-                  | .exec accept mayLoad acceptTooLarge =>
+                  | .loadErr allowed => acceptErr (mergeErrs allowed mayExec) true
+                  | .exec accept mayLoad acceptTooLarge acceptTimedOut =>
                     match out with
                     | .error .outputTooLarge =>
                       match spec.maxOutputBytes with
@@ -268,6 +284,10 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                       | some cap =>
                         !w'.procs.table.contains childPid && !w'.procs.hasLivePgid childPid &&
                           World.externalStep w w' && acceptTooLarge cap.toNat w'
+                    | .error .timedOut =>
+                      timedOutAllowed &&
+                        !w'.procs.table.contains childPid && !w'.procs.hasLivePgid childPid &&
+                        World.externalStep w w' && acceptTimedOut w'
                     | .error _ => acceptErr (mergeErrs mayExec mayLoad)
                     | .ok r =>
                       let withinCap := match spec.maxOutputBytes with

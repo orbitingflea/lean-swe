@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -21,6 +22,7 @@ extern char **environ;
 #define PROC_SEG_LIMIT 255u
 #define PROC_READ_CHUNK 8192u
 #define PROC_READ_BURST 8u
+#define PROC_PPOLL_SLICE_SEC ((time_t)1000000)
 
 enum proc_err {
   PROC_INVALID_INPUT = 0,
@@ -30,6 +32,7 @@ enum proc_err {
   PROC_NOT_EXECUTABLE = 4,
   PROC_SYMLINK_LOOP = 5,
   PROC_OUTPUT_TOO_LARGE = 6,
+  PROC_TIMED_OUT = 7,
 };
 
 enum child_stage {
@@ -46,9 +49,56 @@ struct child_err {
 _Static_assert(sizeof(struct child_err) == 8, "child_err must be 8 bytes");
 _Static_assert(sizeof(size_t) == sizeof(uint64_t) && SIZE_MAX == UINT64_MAX,
                "size_t must be 64-bit");
+_Static_assert(sizeof(time_t) == sizeof(int64_t) && (time_t)-1 < 0,
+               "time_t must be signed 64-bit");
 
 static int pos_errno(int e) {
   return e > 0 ? e : EIO;
+}
+
+static int mono_now(struct timespec *ts) {
+  if (clock_gettime(CLOCK_MONOTONIC, ts) != 0) return pos_errno(errno);
+  if (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000L) return EIO;
+  return 0;
+}
+
+static int add_ms_deadline(struct timespec start, uint64_t ms, struct timespec *out) {
+  uint64_t add_sec = ms / 1000u;
+  long add_nsec = (long)((ms % 1000u) * 1000000u);
+  long nsec = start.tv_nsec + add_nsec;
+  uint64_t carry = 0;
+  if (nsec >= 1000000000L) {
+    nsec -= 1000000000L;
+    carry = 1;
+  }
+  if (add_sec + carry > (uint64_t)INT64_MAX - (uint64_t)start.tv_sec) return 0;
+  out->tv_sec = (time_t)((uint64_t)start.tv_sec + add_sec + carry);
+  out->tv_nsec = nsec;
+  return 1;
+}
+
+static int remaining_ppoll(struct timespec dl, struct timespec *tmo, int *expired) {
+  struct timespec now;
+  int err = mono_now(&now);
+  if (err != 0) return err;
+  if (now.tv_sec > dl.tv_sec || (now.tv_sec == dl.tv_sec && now.tv_nsec >= dl.tv_nsec)) {
+    *expired = 1;
+    return 0;
+  }
+  time_t sec = dl.tv_sec - now.tv_sec;
+  long nsec = dl.tv_nsec - now.tv_nsec;
+  if (nsec < 0) {
+    sec -= 1;
+    nsec += 1000000000L;
+  }
+  if (sec >= PROC_PPOLL_SLICE_SEC) {
+    sec = PROC_PPOLL_SLICE_SEC;
+    nsec = 0;
+  }
+  tmo->tv_sec = sec;
+  tmo->tv_nsec = nsec;
+  *expired = 0;
+  return 0;
 }
 
 static lean_obj_res mk_io_err(int err) {
@@ -396,7 +446,8 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
     b_lean_obj_arg cwd_obj,
     b_lean_obj_arg env_obj,
     b_lean_obj_arg stdin_obj,
-    b_lean_obj_arg max_out_obj) {
+    b_lean_obj_arg max_out_obj,
+    b_lean_obj_arg timeout_ms_obj) {
   char prog_buf[PROC_PATH_LIMIT];
   char cwd_buf[PROC_PATH_LIMIT];
   int has_cwd = !lean_is_scalar(cwd_obj);
@@ -408,6 +459,11 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
   if (!lean_is_scalar(env_obj) && !validate_env(lean_ctor_get(env_obj, 0))) {
     return mk_proc_err(PROC_INVALID_INPUT);
   }
+  int has_timeout = !lean_is_scalar(timeout_ms_obj);
+#ifndef SYS_pidfd_open
+  if (has_timeout) return mk_io_err(ENOSYS);
+#endif
+  uint64_t timeout_ms = has_timeout ? lean_unbox_uint64(lean_ctor_get(timeout_ms_obj, 0)) : 0u;
 
   char **argv = NULL;
   char *arg_blob = NULL;
@@ -444,6 +500,15 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
   if (saved_err != 0) goto fail_pre_fork;
   saved_err = set_nonblock(exec_p[0]);
   if (saved_err != 0) goto fail_pre_fork;
+
+  struct timespec deadline = { 0, 0 };
+  int has_deadline = 0;
+  if (has_timeout) {
+    struct timespec start;
+    saved_err = mono_now(&start);
+    if (saved_err != 0) goto fail_pre_fork;
+    has_deadline = add_ms_deadline(start, timeout_ms, &deadline);
+  }
 
   pid_t pid = fork();
   if (pid < 0) {
@@ -497,13 +562,30 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
   int exec_fd = exec_p[0];
   if (stdin_len == 0) close_fd(&in_fd);
 
+  int pid_fd = -1;
+  int timed_out = 0;
   int fatal_err = 0;
+#ifdef SYS_pidfd_open
+  if (has_timeout) {
+    long pfd;
+    do {
+      pfd = syscall(SYS_pidfd_open, (long)pid, 0L);
+    } while (pfd < 0 && errno == EINTR);
+    if (pfd < 0) {
+      fatal_err = pos_errno(errno);
+    } else if (pfd > INT_MAX) {
+      fatal_err = EIO;
+    } else {
+      pid_fd = (int)pfd;
+    }
+  }
+#endif
   int masked = 0;
   int was_blocked = 0;
   int was_pending = 0;
   int hit_epipe = 0;
   sigset_t ps, old;
-  if (in_fd >= 0) {
+  if (fatal_err == 0 && in_fd >= 0) {
     sigemptyset(&ps);
     sigaddset(&ps, SIGPIPE);
     int mrc = pthread_sigmask(SIG_BLOCK, &ps, &old);
@@ -530,9 +612,19 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
   size_t exec_len = 0;
   int output_too_large = 0;
 
-  while (fatal_err == 0 && !output_too_large && (in_fd >= 0 || out_fd >= 0 || err_fd >= 0 || exec_fd >= 0)) {
-    struct pollfd pf[4];
-    int kind[4];
+  while (fatal_err == 0 && !output_too_large && !timed_out &&
+         (in_fd >= 0 || out_fd >= 0 || err_fd >= 0 || exec_fd >= 0 || pid_fd >= 0)) {
+    struct timespec tmo = { 0, 0 };
+    if (has_deadline) {
+      int rerr = remaining_ppoll(deadline, &tmo, &timed_out);
+      if (rerr != 0) {
+        fatal_err = rerr;
+        break;
+      }
+      if (timed_out) break;
+    }
+    struct pollfd pf[5];
+    int kind[5];
     nfds_t nf = 0;
     if (in_fd >= 0) {
       pf[nf] = (struct pollfd){ in_fd, POLLOUT, 0 };
@@ -550,13 +642,18 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
       pf[nf] = (struct pollfd){ exec_fd, POLLIN, 0 };
       kind[nf++] = 3;
     }
-    int prc = poll(pf, nf, -1);
+    if (pid_fd >= 0) {
+      pf[nf] = (struct pollfd){ pid_fd, POLLIN, 0 };
+      kind[nf++] = 4;
+    }
+    int prc = ppoll(pf, nf, has_deadline ? &tmo : NULL, NULL);
     if (prc < 0) {
       if (errno == EINTR) continue;
       fatal_err = pos_errno(errno);
       break;
     }
     if (prc == 0) {
+      if (has_deadline) continue;
       fatal_err = EIO;
       break;
     }
@@ -611,6 +708,13 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
             fatal_err = drain_exec(&exec_fd, exec_buf, &exec_len);
           }
           break;
+        case 4:
+          if (rev & POLLIN) {
+            close_fd(&pid_fd);
+          } else {
+            fatal_err = EIO;
+          }
+          break;
       }
     }
   }
@@ -619,7 +723,8 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
   close_fd(&out_fd);
   close_fd(&err_fd);
   close_fd(&exec_fd);
-  if (fatal_err != 0 || output_too_large) {
+  close_fd(&pid_fd);
+  if (fatal_err != 0 || output_too_large || timed_out) {
     (void)kill(pid, SIGKILL);
     if (pid > 1) (void)kill(-pid, SIGKILL);
   }
@@ -654,6 +759,8 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
     }
   } else if (output_too_large) {
     result = mk_proc_err(PROC_OUTPUT_TOO_LARGE);
+  } else if (timed_out) {
+    result = mk_proc_err(PROC_TIMED_OUT);
   } else if (WIFEXITED(wstatus)) {
     lean_obj_res st = lean_alloc_ctor(0, 0, 1);
     lean_ctor_set_uint8(st, 0, (uint8_t)WEXITSTATUS(wstatus));
