@@ -54,7 +54,7 @@ def FsState.isValid (fs : FsState) : Bool :=
   let locksOk := fs.locks.fold (init := true) fun acc p lock =>
     acc && p.isValid && lock.isValid &&
       match lock with
-      | .unlocked => true
+      | .unlocked => false
       | .shared _ | .exclusive _ => match fs.nodes.get? p with
         | some (.file _ _) | some (.dir _) => true
         | _ => false

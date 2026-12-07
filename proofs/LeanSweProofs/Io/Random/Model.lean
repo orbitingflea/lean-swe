@@ -4,7 +4,7 @@ namespace LeanSweProofs.Io.Random.Model
 
 def randomBytesLimit : Nat := 1 <<< 62
 
-def uniqueThreshold : Nat := 10
+def uniqueThreshold : Nat := 12
 
 inductive Outcome where
   | ok (bytes : ByteArray)
