@@ -57,17 +57,30 @@ unchanged. Below this bound, `run` can still return `.error .invalidInput` from 
 When `maxOutputBytes = none`, captured `stdout` and `stderr` are unbounded. When
 `maxOutputBytes = some cap` (including `some 0`), combined `stdout.size + stderr.size` is bounded
 by `cap`. Pre-validation and pre-exec failures are unaffected and never return `.outputTooLarge`. If
-reading from the child would exceed `cap`, `run` stops reading without buffering the excess bytes,
-closes all pipe descriptors, sends `SIGKILL` to the direct child, reaps it with `waitpid(2)`,
-restores `SIGPIPE` state, and returns `.error .outputTooLarge`. External world state may have
-changed, grandchildren are not killed, and an unprivileged parent cannot kill an elevated-privilege
-(such as setuid-root) child with `SIGKILL`, matching fatal-error cleanup.
+reading from the child would exceed `cap`, `run` stops reading without buffering the excess bytes
+and returns `.error .outputTooLarge` after abort cleanup (unless a fatal host error or `waitpid(2)`
+error takes precedence, or a pre-exec error-pipe payload was received), and external world state may
+have changed. Each child calls `setpgid(0, 0)` after `fork(2)` and before `execve(2)` so it starts
+in its own process group (`PGID = pid`). When `run` aborts on `.outputTooLarge` or on a post-`fork`
+parent fatal host error during signal-mask or pipe I/O handling (`pthread_sigmask(3)`, `poll(2)`,
+pipe reads or writes, buffer allocation, or oversized error-pipe reads), `run` closes all pipe
+descriptors, sends `SIGKILL` to `pid` and then to `-pid` (when `pid > 1`), waits for `pid` with
+`waitpid(2)`, and restores `SIGPIPE` state. Normal completion does not call `kill(2)`, nor do errors
+reached without such an abort (pre-`fork` failures, pre-exec child error-pipe reports, truncated
+error-pipe reads, `waitpid(2)` errors, and unexpected wait statuses). `kill(pid, SIGKILL)` still
+signals the direct child even if it changed process groups or sessions. Descendants outside
+`PGID = pid` when `kill(-pid, SIGKILL)` runs (for example after leaving via `setpgid(2)` or
+`setsid(2)`, or being spawned while an ancestor is outside `PGID = pid`) escape group cleanup, and
+elevated-privilege (such as setuid-root) children or descendants rejecting unprivileged `SIGKILL`
+are not killed. Once `setpgid(0, 0)` detaches the child from the parent's foreground process group,
+terminal job-control signals (`SIGINT`, `SIGQUIT`, `SIGTSTP`) are not delivered directly and
+background `/dev/tty` access can raise `SIGTTIN`/`SIGTTOU`.
 
 Fatal host errors (`ENOMEM`, `EAGAIN`, `EMFILE`, `ENFILE`, `EIO`, `ETXTBSY`, `EFAULT`, `ECHILD`,
-`poll(2)` or `pthread_sigmask(3)` failures, child descriptor setup errors, truncated or oversized
-error-pipe reads, and all unmapped errnos) throw `IO.Error`.
+`poll(2)` or `pthread_sigmask(3)` failures, child descriptor and process-group setup errors,
+truncated or oversized error-pipe reads, and all unmapped errnos) throw `IO.Error`.
 
-Out of scope in this unit: timeouts, process-group killing, streaming or PTYs,
+Out of scope in this unit: timeouts, streaming or PTYs,
 shells, `PATH` search, custom `argv[0]`, `SIGCHLD = SIG_IGN` or external `waitpid(-1, ...)`
 threads, and non-Linux hosts. Unmodeled host and filesystem policies are also out of scope:
 `noexec` and `nosymfollow` mount flags, non-POSIX, case-folded, or synthetic virtual filesystems,

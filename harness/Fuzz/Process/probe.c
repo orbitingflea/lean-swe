@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -19,6 +20,65 @@ extern char **environ;
 #define PROBE_BUF_SIZE 8192u
 #define DUAL_CHUNK_SIZE 4096u
 #define FLOOD_CHUNK_SIZE 65536u
+
+_Static_assert(sizeof(time_t) == sizeof(int64_t) && (time_t)-1 < 0,
+               "time_t must be signed 64-bit");
+
+static void sleep_for_ms(uint64_t ms) {
+  struct timespec req;
+  req.tv_sec = (time_t)(ms / 1000u);
+  req.tv_nsec = (long)((ms % 1000u) * 1000000u);
+  struct timespec rem;
+  while (nanosleep(&req, &rem) < 0 && errno == EINTR) {
+    req = rem;
+  }
+}
+
+static void reap_child(pid_t pid) {
+  while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+static int ignore_sigpipe(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = SIG_IGN;
+  sigemptyset(&sa.sa_mask);
+  return sigaction(SIGPIPE, &sa, NULL);
+}
+
+static int open_fifo_nb(const char *path, int mode) {
+  int fd;
+  do {
+    fd = open(path, mode | O_NONBLOCK | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  return fd;
+}
+
+static int pipe_above_2(int sp[2]) {
+  if (pipe(sp) != 0) return -1;
+  for (int i = 0; i < 2; i++) {
+    if (sp[i] < 3) {
+      int moved = fcntl(sp[i], F_DUPFD, 3);
+      if (moved < 0) {
+        (void)close(sp[0]);
+        (void)close(sp[1]);
+        return -1;
+      }
+      (void)close(sp[i]);
+      sp[i] = moved;
+    }
+  }
+  return 0;
+}
+
+static int read_sync_byte(int fd) {
+  uint8_t b = 0;
+  ssize_t got;
+  do {
+    got = read(fd, &b, 1);
+  } while (got < 0 && errno == EINTR);
+  return got == 1 ? 1 : 0;
+}
 
 static int write_all(int fd, const void *buf, size_t len) {
   const uint8_t *p = (const uint8_t *)buf;
@@ -166,13 +226,7 @@ static int cmd_close_stdin_sleep(const char *ms_s) {
   uint64_t ms = 0;
   if (!parse_u64(ms_s, &ms)) return 2;
   (void)close(STDIN_FILENO);
-  struct timespec req;
-  req.tv_sec = (time_t)(ms / 1000u);
-  req.tv_nsec = (long)((ms % 1000u) * 1000000u);
-  struct timespec rem;
-  while (nanosleep(&req, &rem) < 0 && errno == EINTR) {
-    req = rem;
-  }
+  sleep_for_ms(ms);
   return 0;
 }
 
@@ -237,7 +291,7 @@ static int cmd_flood_while_stdin(void) {
     total += (uint64_t)got;
   }
   (void)kill(w, SIGKILL);
-  while (waitpid(w, NULL, 0) < 0 && errno == EINTR) {}
+  reap_child(w);
   if (read_err) return 3;
   char msg[32];
   int n = snprintf(msg, sizeof(msg), "%llu", (unsigned long long)total);
@@ -246,11 +300,7 @@ static int cmd_flood_while_stdin(void) {
 }
 
 static int cmd_flood_out(void) {
-  struct sigaction sa;
-  memset(&sa, 0, sizeof(sa));
-  sa.sa_handler = SIG_IGN;
-  sigemptyset(&sa.sa_mask);
-  if (sigaction(SIGPIPE, &sa, NULL) != 0) return 3;
+  if (ignore_sigpipe() != 0) return 3;
   uint8_t buf[PROBE_BUF_SIZE];
   memset(buf, 'F', sizeof(buf));
   for (;;) {
@@ -280,6 +330,107 @@ static int cmd_touch_dual(const char *path, const char *out_s, const char *err_s
   int rc = cmd_touch(path);
   if (rc != 0) return rc;
   return emit_dual(o_tot, e_tot);
+}
+
+static int cmd_gc_flood_fifo(const char *fifo, const char *ms_s, const char *pe_s) {
+  uint64_t ms = 0;
+  if (!parse_u64(ms_s, &ms)) return 2;
+  int parent_exit;
+  if (strcmp(pe_s, "0") == 0) parent_exit = 0;
+  else if (strcmp(pe_s, "1") == 0) parent_exit = 1;
+  else return 2;
+  if (fcntl(STDOUT_FILENO, F_GETFD) < 0) return 3;
+  int sp[2];
+  if (pipe_above_2(sp) != 0) return 3;
+  pid_t gc = fork();
+  if (gc < 0) {
+    (void)close(sp[0]);
+    (void)close(sp[1]);
+    return 3;
+  }
+  if (gc == 0) {
+    (void)close(sp[0]);
+    int fd = open_fifo_nb(fifo, O_WRONLY);
+    if (fd < 0) _exit(3);
+    if (ignore_sigpipe() != 0) _exit(3);
+    if (write_all(sp[1], "K", 1) != 0) _exit(3);
+    (void)close(sp[1]);
+    if (parent_exit == 1) sleep_for_ms(20);
+    uint8_t buf[PROBE_BUF_SIZE];
+    memset(buf, 'F', sizeof(buf));
+    for (;;) {
+      ssize_t put = write(STDOUT_FILENO, buf, sizeof(buf));
+      if (put < 0) {
+        if (errno == EINTR) continue;
+        if (errno == EPIPE) {
+          sleep_for_ms(ms);
+          (void)close(fd);
+          _exit(0);
+        }
+        _exit(3);
+      }
+      if (put == 0 || (size_t)put > sizeof(buf)) _exit(3);
+    }
+  }
+  (void)close(sp[1]);
+  int ok = read_sync_byte(sp[0]);
+  (void)close(sp[0]);
+  if (!ok) {
+    reap_child(gc);
+    return 3;
+  }
+  (void)close(STDOUT_FILENO);
+  if (parent_exit == 1) return 0;
+  reap_child(gc);
+  return 3;
+}
+
+static int cmd_gc_bg_fifo(const char *alive_fifo, const char *stop_fifo,
+                          const char *marker, const char *ms_s) {
+  uint64_t ms = 0;
+  if (!parse_u64(ms_s, &ms) || ms > (uint64_t)INT_MAX) return 2;
+  int sp[2];
+  if (pipe_above_2(sp) != 0) return 3;
+  pid_t gc = fork();
+  if (gc < 0) {
+    (void)close(sp[0]);
+    (void)close(sp[1]);
+    return 3;
+  }
+  if (gc == 0) {
+    (void)close(sp[0]);
+    (void)close(STDIN_FILENO);
+    (void)close(STDOUT_FILENO);
+    (void)close(STDERR_FILENO);
+    int alive_fd = open_fifo_nb(alive_fifo, O_WRONLY);
+    if (alive_fd < 0) _exit(3);
+    int stop_fd = open_fifo_nb(stop_fifo, O_RDONLY);
+    if (stop_fd < 0) _exit(3);
+    if (write_all(sp[1], "K", 1) != 0) _exit(3);
+    (void)close(sp[1]);
+    struct pollfd pfd;
+    pfd.fd = stop_fd;
+    pfd.events = POLLIN;
+    int prc;
+    do {
+      pfd.revents = 0;
+      prc = poll(&pfd, 1, (int)ms);
+    } while (prc < 0 && errno == EINTR);
+    if (prc > 0 && (pfd.revents & POLLHUP) != 0) {
+      (void)cmd_touch(marker);
+    }
+    (void)close(stop_fd);
+    (void)close(alive_fd);
+    _exit(0);
+  }
+  (void)close(sp[1]);
+  int ok = read_sync_byte(sp[0]);
+  (void)close(sp[0]);
+  if (!ok) {
+    reap_child(gc);
+    return 3;
+  }
+  return 0;
 }
 
 int main(int argc, char **argv) {
@@ -315,6 +466,12 @@ int main(int argc, char **argv) {
   if (strcmp(cmd, "touch") == 0 && argc == 3) return cmd_touch(argv[2]);
   if (strcmp(cmd, "touch_dual") == 0 && argc == 5) {
     return cmd_touch_dual(argv[2], argv[3], argv[4]);
+  }
+  if (strcmp(cmd, "gc_flood_fifo") == 0 && argc == 5) {
+    return cmd_gc_flood_fifo(argv[2], argv[3], argv[4]);
+  }
+  if (strcmp(cmd, "gc_bg_fifo") == 0 && argc == 6) {
+    return cmd_gc_bg_fifo(argv[2], argv[3], argv[4], argv[5]);
   }
   return 2;
 }

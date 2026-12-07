@@ -463,6 +463,7 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
       (void)close(exec_w);
       exec_w = moved;
     }
+    if (setpgid(0, 0) != 0) report_and_exit(exec_w, STAGE_SETUP, errno);
     int want[3] = { in_p[0], out_p[1], err_p[1] };
     for (int i = 0; i < 3; i++) {
       if (want[i] < 3) {
@@ -618,7 +619,10 @@ LEAN_EXPORT lean_obj_res leanswe_process_run(
   close_fd(&out_fd);
   close_fd(&err_fd);
   close_fd(&exec_fd);
-  if (fatal_err != 0 || output_too_large) (void)kill(pid, SIGKILL);
+  if (fatal_err != 0 || output_too_large) {
+    (void)kill(pid, SIGKILL);
+    if (pid > 1) (void)kill(-pid, SIGKILL);
+  }
 
   int wstatus = 0;
   pid_t wr;

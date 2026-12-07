@@ -24,6 +24,15 @@ private opaque rawMkfifo (path : @& ByteArray) (mode : UInt32) : IO Bool
 @[extern "leanswe_fuzz_fs_chdir"]
 private opaque rawChdir (path : @& ByteArray) : IO Bool
 
+@[extern "leanswe_fuzz_fs_open_fifo"]
+private opaque rawOpenFifo (path : @& ByteArray) (rdwr : Bool) : IO UInt32
+
+@[extern "leanswe_fuzz_fs_read_eof"]
+private opaque rawReadEof (fd : UInt32) : IO Bool
+
+@[extern "leanswe_fuzz_fs_close_fd"]
+private opaque rawCloseFd (fd : UInt32) : IO Unit
+
 @[extern "leanswe_fuzz_process_get_rlim_stack"]
 private opaque rawGetRlimStack : IO (Option UInt64 × Option UInt64)
 
@@ -47,6 +56,12 @@ private def hasPfx (bs pfx : ByteArray) : Bool :=
 
 private def assertTrue (tag : String) (ok : Bool) : IO Unit := do
   if !ok then throw (IO.userError s!"process fuzz failed ({tag})")
+
+private def waitFifoEof (fd : UInt32) : IO Bool := do
+  for _ in [:500] do
+    if ← rawReadEof fd then return true
+    IO.sleep 10
+  return false
 
 private def fsOk {α : Type} (tag : String) (act : IO (Except LeanSwe.Io.Fs.FsError α)) : IO α := do
   match ← act with
@@ -560,6 +575,23 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
           else
             ExecPlan.exact exitTwo
         | _, _ => ExecPlan.exact exitTwo
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "gc_flood_fifo" then
+      if call.args.size == 4 && (parseU64Bytes? call.args[2]!).isSome &&
+          (call.args[3]! == b "0" || call.args[3]! == b "1") then
+        .exec (fun r _ => r == { emptyOk with status := .exited 3 }) [] (fun _ _ => true)
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "gc_bg_fifo" then
+      if call.args.size == 5 then
+        match parseU64Bytes? call.args[4]! with
+        | some ms =>
+          if ms <= 2147483647 then
+            .exec (fun r _ => r == emptyOk || r == { emptyOk with status := .exited 3 })
+          else
+            ExecPlan.exact exitTwo
+        | none => ExecPlan.exact exitTwo
       else
         ExecPlan.exact exitTwo
     else
@@ -1335,6 +1367,95 @@ private def checkDirectedMaxOutput (probe : ByteArray) (oracle : ChildOracle)
   env ← trackUnlink "unlink touch_dual ok" envTdOk tdFile
   pure env
 
+private def checkDirectedPgid (probe : ByteArray) (oracle : ChildOracle) (tmpDir : ByteArray)
+    (env0 : Env) : IO Env := do
+  let mut env := env0
+  let floodFifo := joinPath tmpDir (b "pgid_flood_fifo")
+  let aliveFifo := joinPath tmpDir (b "pgid_alive_fifo")
+  let stopFifo := joinPath tmpDir (b "pgid_stop_fifo")
+  let marker := joinPath tmpDir (b "pgid_bg_marker")
+  env ← trackMkfifo "mkfifo pgid flood" env floodFifo 0o600
+  env ← trackMkfifo "mkfifo pgid alive" env aliveFifo 0o600
+  env ← trackMkfifo "mkfifo pgid stop" env stopFifo 0o600
+
+  for lbl in #["0", "1"] do
+    let rfd ← rawOpenFifo floodFifo false
+    try
+      assertTrue s!"gc_flood_fifo pe={lbl} pre eof false" (!(← rawReadEof rfd))
+      let sp : RunSpec := {
+        program := probe
+        args := #[b "gc_flood_fifo", floodFifo, b "30000", b lbl]
+        maxOutputBytes := some 16
+      }
+      let out ← run sp
+      assertTrue s!"gc_flood_fifo pe={lbl} outputTooLarge" (out matches .error .outputTooLarge)
+      expectStep s!"gc_flood_fifo pe={lbl}" oracle env sp out
+      assertTrue s!"gc_flood_fifo pe={lbl} fifo eof" (← waitFifoEof rfd)
+    finally
+      rawCloseFd rfd
+
+  let aliveFd ← rawOpenFifo aliveFifo false
+  try
+    assertTrue "gc_bg_fifo pre eof false" (!(← rawReadEof aliveFd))
+    let stopFd ← rawOpenFifo stopFifo true
+    try
+      let bgSpec : RunSpec := {
+        program := probe
+        args := #[b "gc_bg_fifo", aliveFifo, stopFifo, marker, b "30000"]
+        maxOutputBytes := none
+      }
+      let bgOut ← run bgSpec
+      assertEmptyOk "gc_bg_fifo" bgOut
+      expectStep "gc_bg_fifo" oracle env bgSpec bgOut
+    finally
+      rawCloseFd stopFd
+    assertTrue "gc_bg_fifo alive fifo eof" (← waitFifoEof aliveFd)
+    assertTrue "gc_bg_fifo marker empty file"
+      ((← fsOk "lstat gc_bg_fifo marker" (LeanSwe.Io.Fs.lstat marker)) matches .file 0 _)
+    fsOk "unlink gc_bg_fifo marker" (LeanSwe.Io.Fs.unlink marker)
+  finally
+    rawCloseFd aliveFd
+
+  env ← trackUnlink "unlink pgid flood" env floodFifo
+  env ← trackUnlink "unlink pgid alive" env aliveFifo
+  env ← trackUnlink "unlink pgid stop" env stopFifo
+
+  let exitThree : RunResult := { emptyOk with status := .exited 3 }
+  let missing := joinPath tmpDir (b "pgid_missing_fifo")
+  let unopenMarker := joinPath tmpDir (b "pgid_unopen_marker")
+  let unopenCases : Array (String × Array ByteArray) := #[
+    ("gc_flood_fifo missing pe=0", #[b "gc_flood_fifo", missing, b "10", b "0"]),
+    ("gc_flood_fifo missing pe=1", #[b "gc_flood_fifo", missing, b "10", b "1"]),
+    ("gc_bg_fifo missing", #[b "gc_bg_fifo", missing, missing, unopenMarker, b "10"])
+  ]
+  for (lbl, args) in unopenCases do
+    let sp : RunSpec := { program := probe, args }
+    let out ← run sp
+    assertTrue s!"{lbl} exit 3" (match out with | .ok r => r == exitThree | .error _ => false)
+    expectStep lbl oracle env sp out
+  assertTrue "gc_bg_fifo missing no marker"
+    ((← LeanSwe.Io.Fs.lstat unopenMarker) matches .error .notFound)
+
+  let fresh := joinPath tmpDir (b "pgid_bad_fresh")
+  let badCases : Array (String × Array ByteArray) := #[
+    ("gc_flood_fifo bad ms", #[b "gc_flood_fifo", fresh, b "bad", b "0"]),
+    ("gc_flood_fifo bad pe", #[b "gc_flood_fifo", fresh, b "10", b "2"]),
+    ("gc_flood_fifo short arity", #[b "gc_flood_fifo", fresh, b "10"]),
+    ("gc_flood_fifo u64 overflow", #[b "gc_flood_fifo", fresh, b "18446744073709551616", b "0"]),
+    ("gc_bg_fifo bad ms", #[b "gc_bg_fifo", fresh, fresh, fresh, b "bad"]),
+    ("gc_bg_fifo ms over int_max", #[b "gc_bg_fifo", fresh, fresh, fresh, b "2147483648"]),
+    ("gc_bg_fifo short arity", #[b "gc_bg_fifo", fresh])
+  ]
+  for (lbl, args) in badCases do
+    let sp : RunSpec := { program := probe, args }
+    let out ← run sp
+    assertTrue s!"{lbl} exit 2" (match out with | .ok r => r == exitTwo | .error _ => false)
+    expectStep lbl oracle env sp out
+    assertTrue s!"{lbl} no fresh file"
+      ((← LeanSwe.Io.Fs.lstat fresh) matches .error .notFound)
+
+  pure env
+
 private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle : ChildOracle)
     (tmpDir noPermDir parentCwd : ByteArray) (env0 : Env) (dacMatch : Bool) :
     IO (Env × RandFixtures) := do
@@ -1807,6 +1928,7 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
     (!step oracle env.1 env.2 touchSpec touchOut { env.1 with fs := FsState.empty })
   env ← trackUnlink "unlink touched" envTouched touchFile
   env ← checkDirectedMaxOutput probe oracle tmpDir noExecFile pat arg4m env
+  env ← checkDirectedPgid probe oracle tmpDir env
   let fx : RandFixtures := {
     tmpDir
     subDir
