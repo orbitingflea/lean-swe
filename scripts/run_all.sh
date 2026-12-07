@@ -8,23 +8,9 @@ fi
 
 dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd -- "$dir/.."
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
 
-LEAN_PATH="" lean -R "$dir" -DwarningAsError=true \
-  -o "$tmp/AuditCommon.olean" "$dir/AuditCommon.lean"
-
-scripts=(
-  CheckImportsComplete.lean
-  CheckHonesty.lean
-  CheckManifest.lean
-  CheckExtern.lean
-  CheckLayers.lean
-  CheckLayer1NoProofs.lean
-)
-
-for script in "${scripts[@]}"; do
-  LEAN_PATH="$tmp" lean -DwarningAsError=true --run "$dir/$script"
+for tc in proofs/lean-toolchain harness/lean-toolchain; do
+  cmp -s lean-toolchain "$tc" || { echo "TOOLCHAIN_MISMATCH: $tc" >&2; exit 1; }
 done
 
-echo "ALL_CHECKS: ok"
+LEAN_PATH="" lean -DwarningAsError=true --run "$dir/Audit.lean"
