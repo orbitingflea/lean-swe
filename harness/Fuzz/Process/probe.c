@@ -463,6 +463,79 @@ static int cmd_gc_bg_fifo(const char *alive_fifo, const char *stop_fifo,
   return 0;
 }
 
+static int cmd_self_escape_flood(const char *pid_file, const char *fifo, const char *ms_s) {
+  uint64_t ms = 0;
+  if (!parse_u64(ms_s, &ms)) return 2;
+  if (fcntl(STDOUT_FILENO, F_GETFD) < 0) return 3;
+  if (ignore_sigpipe() != 0) return 3;
+  int rp[2];
+  if (pipe_above_2(rp) != 0) return 3;
+  pid_t h = fork();
+  if (h < 0) {
+    (void)close(rp[0]);
+    (void)close(rp[1]);
+    return 3;
+  }
+  if (h == 0) {
+    (void)close(rp[1]);
+    (void)read_sync_byte(rp[0]);
+    (void)close(rp[0]);
+    _exit(0);
+  }
+  (void)close(rp[0]);
+  int moved = (setpgid(h, h) == 0 && setpgid(0, h) == 0 && getpgrp() == h);
+  (void)close(rp[1]);
+  reap_child(h);
+  if (!moved) return 3;
+  pid_t p = getpid();
+  if (p <= 0) return 3;
+  char pbuf[32];
+  int n = snprintf(pbuf, sizeof(pbuf), "%llu", (unsigned long long)p);
+  if (n <= 0 || (size_t)n >= sizeof(pbuf)) return 3;
+  int fd = open_fifo_nb(fifo, O_WRONLY);
+  if (fd < 0) return 3;
+  int pfd;
+  do {
+    pfd = open(pid_file, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  } while (pfd < 0 && errno == EINTR);
+  if (pfd < 0) {
+    (void)close(fd);
+    return 3;
+  }
+  if (write_all(pfd, pbuf, (size_t)n) != 0) {
+    (void)close(pfd);
+    (void)unlink(pid_file);
+    (void)close(fd);
+    return 3;
+  }
+  if (close(pfd) != 0 && errno != EINTR) {
+    (void)unlink(pid_file);
+    (void)close(fd);
+    return 3;
+  }
+  uint8_t buf[PROBE_BUF_SIZE];
+  memset(buf, 'F', sizeof(buf));
+  for (;;) {
+    ssize_t put = write(STDOUT_FILENO, buf, sizeof(buf));
+    if (put < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EPIPE) {
+        sleep_for_ms(ms);
+        (void)close(fd);
+        _exit(0);
+      }
+      (void)unlink(pid_file);
+      (void)close(fd);
+      _exit(3);
+    }
+    if (put == 0 || (size_t)put > sizeof(buf)) {
+      (void)unlink(pid_file);
+      (void)close(fd);
+      _exit(3);
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
   const char *cmd = argv[1];
@@ -503,6 +576,9 @@ int main(int argc, char **argv) {
   }
   if (strcmp(cmd, "gc_bg_fifo") == 0 && argc == 6) {
     return cmd_gc_bg_fifo(argv[2], argv[3], argv[4], argv[5]);
+  }
+  if (strcmp(cmd, "self_escape_flood") == 0 && argc == 5) {
+    return cmd_self_escape_flood(argv[2], argv[3], argv[4]);
   }
   return 2;
 }

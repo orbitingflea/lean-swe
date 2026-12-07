@@ -31,6 +31,7 @@ structure Proc where
   cwd : AbsPath := .root
   env : Array EnvEntry := #[]
   pgid : Pid := 0
+  zombie : Bool := false
   stdin : InStream := {}
   stdout : OutStream := {}
   stderr : OutStream := {}
@@ -55,14 +56,15 @@ def ProcsState.selfEnv? (ps : ProcsState) : Option (Array EnvEntry) :=
   ps.selfProc?.map (·.env)
 
 def ProcsState.isValid (ps : ProcsState) : Bool :=
-  ps.table.contains ps.self &&
+  (match ps.selfProc? with | some p => !p.zombie | none => false) &&
     ps.table.fold (init := true) fun acc _ proc => acc && proc.isValid
 
-def ProcsState.hasPgid (ps : ProcsState) (g : Pid) : Bool :=
-  ps.table.fold (init := false) fun acc _ p => acc || p.pgid == g
+def ProcsState.hasLivePgid (ps : ProcsState) (g : Pid) : Bool :=
+  ps.table.fold (init := false) fun acc _ p => acc || (!p.zombie && p.pgid == g)
 
 def ProcsState.isFreshGroup (ps : ProcsState) (g : Pid) : Bool :=
-  g > 1 && g != ps.self && !ps.table.contains g && !ps.hasPgid g
+  g > 1 && g != ps.self &&
+    ps.table.fold (init := true) fun acc pid p => acc && pid != g && p.pgid != g
 
 def ProcsState.nextFreshPid (ps : ProcsState) : Pid :=
   1 + ps.table.fold (init := max 1 ps.self) fun acc pid p => max acc (max pid p.pgid)

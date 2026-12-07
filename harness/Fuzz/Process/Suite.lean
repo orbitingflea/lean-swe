@@ -42,6 +42,9 @@ private opaque rawSetRlimStackSoft (soft : @& Option UInt64) : IO Bool
 @[extern "leanswe_fuzz_process_get_ids"]
 private opaque rawGetIds : IO (UInt64 × UInt64)
 
+@[extern "leanswe_fuzz_process_child_state"]
+private opaque rawChildState (pid : UInt64) : IO UInt8
+
 private abbrev Gen := StateM Rng
 private abbrev Env := World × ExecMeta
 
@@ -406,10 +409,38 @@ private def makeExactLenPath (base : ByteArray) (targetLen : Nat) : IO ByteArray
     cur := cur.push 0x2f ++ repByte 0x61 segLen
   return cur
 
+private def observeSelfProcs (w : World) : IO World := do
+  let (obsPid, obsPgid) ← rawGetIds
+  let pid := obsPid.toNat
+  let pgid := obsPgid.toNat
+  let table :=
+    if pid == w.procs.self then
+      match w.procs.table.get? pid with
+      | some p => w.procs.table.insert pid { p with pgid }
+      | none => w.procs.table
+    else
+      w.procs.table
+  pure { w with procs := { w.procs with self := pid, table } }
+
+private def observeChildProc (w : World) (realChildPid : Pid) : IO World := do
+  if realChildPid == 0 || realChildPid > 2147483647 then
+    throw (IO.userError s!"invalid realChildPid for observation: {realChildPid}")
+  let w1 ← observeSelfProcs w
+  match ← rawChildState realChildPid.toUInt64 with
+  | 0 => pure w1
+  | 1 => pure { w1 with procs := { w1.procs with table := w1.procs.table.insert realChildPid {} } }
+  | 2 =>
+    pure {
+      w1 with
+      procs := { w1.procs with table := w1.procs.table.insert realChildPid { zombie := true } }
+    }
+  | s => throw (IO.userError s!"unexpected child state {s} for pid {realChildPid}")
+
 private def expectStep (tag : String) (oracle : ChildOracle) (env : Env) (spec : RunSpec)
     (out : Except ProcessError RunResult) (w' : World := env.1)
-    (childPid : Pid := env.1.procs.nextFreshPid) : IO Unit := do
-  if !step oracle env.1 env.2 spec out w' childPid then
+    (childPid : Pid := env.1.procs.nextFreshPid) (probeChild : Bool := false) : IO Unit := do
+  let wObs ← if probeChild then observeChildProc w' childPid else observeSelfProcs w'
+  if !step oracle env.1 env.2 spec out wObs childPid then
     let desc := match out with
       | .error e => s!".error {repr e}"
       | .ok r => s!".ok status={repr r.status} out={r.stdout.size} err={r.stderr.size}"
@@ -515,6 +546,44 @@ private def runGcBgCase (tag : String) (probe : ByteArray) (oracle : ChildOracle
     fsOk s!"unlink {tag} marker" (LeanSwe.Io.Fs.unlink marker)
   finally
     rawCloseFd aliveFd
+
+private def runSelfEscapeFloodCase (tag : String) (probe : ByteArray) (oracle : ChildOracle)
+    (env : Env) (pidFile fifo : ByteArray) (cap : UInt64) : IO Unit := do
+  let pidAbs ← requireCanonical s!"{tag} pidFile" pidFile
+  let rfd ← rawOpenFifo fifo false
+  try
+    assertTrue s!"{tag} pre eof false" (!(← rawReadEof rfd))
+    let sp : RunSpec := {
+      program := probe
+      args := #[b "self_escape_flood", pidFile, fifo, b "30000"]
+      maxOutputBytes := some cap
+    }
+    let t0 ← IO.monoNanosNow
+    let out ← run sp
+    let t1 ← IO.monoNanosNow
+    assertTrue s!"{tag} outputTooLarge" (out matches .error .outputTooLarge)
+    assertTrue s!"{tag} fast abort" (t1 - t0 < 15_000_000_000)
+    let eof ← waitFifoEof rfd
+    let pidData ← fsOk s!"{tag} read pidFile" (LeanSwe.Io.Fs.readFile pidFile)
+    let (pmd, puid, pgid) ← requireLstatMeta s!"{tag} pidFile" pidFile
+    assertTrue s!"{tag} lstat pidFile"
+      ((← fsOk s!"{tag} lstat pidFile" (LeanSwe.Io.Fs.lstat pidFile)) == .file pidData.size pmd)
+    let some realChildPid := parseU64Bytes? pidData
+      | throw (IO.userError s!"{tag}: invalid pid file bytes")
+    let envPid := setNode env pidAbs (.file pidData pmd) (puid, pgid)
+    checkValid s!"{tag} envPid" envPid
+    let w' :=
+      if eof then envPid.1
+      else {
+        envPid.1 with
+        procs := { envPid.1.procs with table := envPid.1.procs.table.insert realChildPid {} }
+      }
+    expectStep tag oracle env sp out w' realChildPid (probeChild := true)
+    assertTrue s!"{tag} fifo eof" eof
+    fsOk s!"unlink {tag} pidFile" (LeanSwe.Io.Fs.unlink pidFile)
+  finally
+    rawCloseFd rfd
+    discard <| LeanSwe.Io.Fs.unlink pidFile
 
 private def freshCreateTarget? (call : ExecCall) (raw : ByteArray) : Option AbsPath := do
   let tp ← Fs.Model.parseCanonical? raw
@@ -661,7 +730,7 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
     else if cmd == b "gc_flood_fifo" then
       if call.args.size == 4 && (parseU64Bytes? call.args[2]!).isSome &&
           (call.args[3]! == b "0" || call.args[3]! == b "1") then
-        .exec (fun r w' => r == exitThree && !w'.procs.hasPgid call.childPgid) [] (fun _ _ => true)
+        .exec (fun r w' => r == exitThree && !w'.procs.hasLivePgid call.childPgid) [] (fun _ _ => true)
       else
         ExecPlan.exact exitTwo
     else if cmd == b "gc_bg_fifo" then
@@ -671,11 +740,27 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
           if ms <= 2147483647 then
             let stopIsFifo := isTrackedFifo call call.args[2]!
             .exec fun r w' =>
-              (r == emptyOk && (!stopIsFifo || ms == 0 || w'.procs.hasPgid call.childPgid)) ||
-                (r == exitThree && !w'.procs.hasPgid call.childPgid)
+              (r == emptyOk && (!stopIsFifo || ms == 0 || w'.procs.hasLivePgid call.childPgid)) ||
+                (r == exitThree && !w'.procs.hasLivePgid call.childPgid)
           else
             ExecPlan.exact exitTwo
         | none => ExecPlan.exact exitTwo
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "self_escape_flood" then
+      if call.args.size == 4 && (parseU64Bytes? call.args[3]!).isSome then
+        match freshCreateTarget? call call.args[1]! with
+        | some tp =>
+          .exec
+            (fun r w' =>
+              r == exitThree && !w'.procs.hasLivePgid call.childPgid &&
+                w'.fs.nodes.get? tp == none)
+            []
+            (fun _ w' =>
+              match w'.fs.nodes.get? tp with
+              | some (.file d _) => d == b (toString call.childPid)
+              | _ => false)
+        | none => .exec fun _ _ => false
       else
         ExecPlan.exact exitTwo
     else
@@ -1468,6 +1553,126 @@ private def checkPureModel : IO Unit := do
   assertTrue "pure gc_bg_fifo regular stop file allows missing pgid" <|
     step pOracle wBg emBg bgRegSpec (.ok emptyOk) wBg cpid
 
+  let psZombieSelf : ProcsState := {
+    psColl with table := psColl.table.insert 5 { selfProc5 with zombie := true }
+  }
+  assertTrue "pure ProcsState.isValid rejects zombie self" (!psZombieSelf.isValid)
+  let wZombieSelf : World := { wColl with procs := psZombieSelf }
+  assertTrue "pure step rejects zombie self in w" <|
+    !step okOracle wZombieSelf emFake { program := b "/bin/p" } (.ok okRes) wColl cpid
+  assertTrue "pure step rejects zombie self in w'" <|
+    !step okOracle wColl emFake { program := b "/bin/p" } (.ok okRes) wZombieSelf cpid
+
+  let psZombieEntry : ProcsState := {
+    psColl with table := psColl.table.insert 30 { pgid := 40, zombie := true }
+  }
+  assertTrue "pure ProcsState.isValid accepts zombie non-self" psZombieEntry.isValid
+  assertTrue "pure isFreshGroup rejects zombie pid" (!psZombieEntry.isFreshGroup 30)
+  assertTrue "pure isFreshGroup rejects zombie pgid" (!psZombieEntry.isFreshGroup 40)
+  assertTrue "pure hasLivePgid ignores zombie pgid" (!psZombieEntry.hasLivePgid 40)
+  assertTrue "pure nextFreshPid exceeds zombie pid and pgid" <|
+    psZombieEntry.nextFreshPid == 41 && psZombieEntry.isFreshGroup 41
+
+  let wLiveChild : World := {
+    wColl with procs := { psColl with table := psColl.table.insert cpid { pgid := cpid, zombie := false } }
+  }
+  let wZombieChild : World := {
+    wColl with procs := { psColl with table := psColl.table.insert cpid { pgid := cpid, zombie := true } }
+  }
+  let wZombieEscChild : World := {
+    wColl with procs := { psColl with table := psColl.table.insert cpid { pgid := cpid + 5, zombie := true } }
+  }
+  for (lbl, wBad) in #[
+    ("live child", wLiveChild),
+    ("zombie child", wZombieChild),
+    ("zombie escaped child", wZombieEscChild)
+  ] do
+    assertTrue s!"pure {lbl} rejected on ok" <|
+      !step okOracle wColl emFake { program := b "/bin/p" } (.ok okRes) wBad cpid
+    assertTrue s!"pure {lbl} rejected on outputTooLarge" <|
+      !step alwaysTooLargeOracle wColl emFake { program := b "/bin/p", maxOutputBytes := some 0 }
+        (.error .outputTooLarge) wBad cpid
+
+  let gcPid := max (cpid + 1) psColl.nextFreshPid
+  let wLiveGc : World := {
+    wColl with procs := { psColl with table := psColl.table.insert gcPid { pgid := cpid, zombie := false } }
+  }
+  let wZombieGc : World := {
+    wColl with procs := { psColl with table := psColl.table.insert gcPid { pgid := cpid, zombie := true } }
+  }
+  let wBgLiveGc : World := {
+    wBg with procs := { wBg.procs with table := wBg.procs.table.insert gcPid { pgid := cpid, zombie := false } }
+  }
+  let wBgZombieGc : World := {
+    wBg with procs := { wBg.procs with table := wBg.procs.table.insert gcPid { pgid := cpid, zombie := true } }
+  }
+  assertTrue "pure zombie gc accepted on outputTooLarge" <|
+    step alwaysTooLargeOracle wColl emFake { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wZombieGc cpid
+  assertTrue "pure live gc rejected on outputTooLarge" <|
+    !step alwaysTooLargeOracle wColl emFake { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wLiveGc cpid
+  assertTrue "pure gc_bg_fifo ok rejects zombie gc" <|
+    !step pOracle wBg emBg bgTrackedSpec (.ok emptyOk) wBgZombieGc cpid
+  assertTrue "pure gc_bg_fifo ok accepts live gc" <|
+    step pOracle wBg emBg bgTrackedSpec (.ok emptyOk) wBgLiveGc cpid
+  assertTrue "pure gc_bg_fifo exit 3 accepts zombie gc" <|
+    step pOracle wBg emBg bgTrackedSpec (.ok exitThree) wBgZombieGc cpid
+  assertTrue "pure gc_flood_fifo exit 3 accepts zombie gc" <|
+    step pOracle wColl emFake floodPureSpec (.ok exitThree) wZombieGc cpid
+
+  for (lbl, args) in #[
+    ("self_escape_flood root bad ms", #[b "self_escape_flood", b "/", b "f", b "bad"]),
+    ("self_escape_flood overflow ms", #[b "self_escape_flood", b "/tmp/d/new", b "f", b "18446744073709551616"]),
+    ("self_escape_flood short arity", #[b "self_escape_flood", b "/tmp/d/new", b "f"]),
+    ("self_escape_flood extra arity", #[b "self_escape_flood", b "/tmp/d/new", b "f", b "10", b "x"])
+  ] do
+    assertTrue s!"pure {lbl} accepts exit 2" <|
+      step pOracle wColl emFake { program := b "/bin/p", args, maxOutputBytes := some 0 }
+        (.ok exitTwo) wColl cpid
+  let escPureSpec : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "self_escape_flood", b "/tmp/d/new", b "/tmp/d/f", b "30000"]
+    maxOutputBytes := some 0
+  }
+  let wEscMatch : World := {
+    wColl with fs := { wColl.fs with nodes := wColl.fs.nodes.insert tp (.file (b (toString cpid)) 0o600) }
+  }
+  let wEscWrong : World := {
+    wColl with fs := { wColl.fs with nodes := wColl.fs.nodes.insert tp (.file (b (toString (cpid + 1))) 0o600) }
+  }
+  let wEscZombieGc : World := { wEscMatch with procs := wZombieGc.procs }
+  let wEscZombieChild : World := { wEscMatch with procs := wZombieChild.procs }
+  assertTrue "pure self_escape_flood exit 3 accepts clean" <|
+    step pOracle wColl emFake escPureSpec (.ok exitThree) wColl cpid
+  assertTrue "pure self_escape_flood exit 3 accepts zombie gc" <|
+    step pOracle wColl emFake escPureSpec (.ok exitThree) wZombieGc cpid
+  assertTrue "pure self_escape_flood exit 3 rejects live pgid" <|
+    !step pOracle wColl emFake escPureSpec (.ok exitThree) wGc cpid
+  assertTrue "pure self_escape_flood exit 3 rejects stray file" <|
+    !step pOracle wColl emFake escPureSpec (.ok exitThree) wEscMatch cpid
+  assertTrue "pure self_escape_flood outputTooLarge accepts matching pid" <|
+    step pOracle wColl emFake escPureSpec (.error .outputTooLarge) wEscMatch cpid
+  assertTrue "pure self_escape_flood outputTooLarge accepts zombie gc with matching pid" <|
+    step pOracle wColl emFake escPureSpec (.error .outputTooLarge) wEscZombieGc cpid
+  assertTrue "pure self_escape_flood outputTooLarge rejects zombie direct child" <|
+    !step pOracle wColl emFake escPureSpec (.error .outputTooLarge) wEscZombieChild cpid
+  assertTrue "pure self_escape_flood outputTooLarge rejects wrong pid bytes" <|
+    !step pOracle wColl emFake escPureSpec (.error .outputTooLarge) wEscWrong cpid
+  assertTrue "pure self_escape_flood outputTooLarge rejects absent file" <|
+    !step pOracle wColl emFake escPureSpec (.error .outputTooLarge) wColl cpid
+  let escNonFreshSpec : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "self_escape_flood", b "/", b "/tmp/d/f", b "10"]
+    maxOutputBytes := some 0
+  }
+  assertTrue "pure self_escape_flood non-fresh rejects exit 3" <|
+    !step pOracle wColl emFake escNonFreshSpec (.ok exitThree) wColl cpid
+  assertTrue "pure self_escape_flood non-fresh rejects exit 2" <|
+    !step pOracle wColl emFake escNonFreshSpec (.ok exitTwo) wColl cpid
+  assertTrue "pure self_escape_flood non-fresh rejects outputTooLarge" <|
+    !step pOracle wColl emFake escNonFreshSpec (.error .outputTooLarge) wColl cpid
+
 private def packSizes (tag : String) (chunkSz overhead rem : Nat) : IO (Array Nat) := do
   let step := chunkSz + overhead
   assertTrue s!"{tag}: rem >= overhead" (rem >= overhead)
@@ -1617,10 +1822,14 @@ private def checkDirectedPgid (probe : ByteArray) (oracle : ChildOracle) (tmpDir
   let pgidSpec : RunSpec := { program := probe, args := #[b "pgid"] }
   let pgidOut ← run pgidSpec
   assertTrue "pgid ok" (pgidOut matches .ok _)
-  let pgidCpid := match pgidOut with
-    | .ok r => (parseFirstDec? r.stdout).getD env.1.procs.nextFreshPid
-    | .error _ => env.1.procs.nextFreshPid
-  expectStep "pgid" oracle env pgidSpec pgidOut env.1 pgidCpid
+  let (pgidCpid, pgidProbe) := match pgidOut with
+    | .ok r =>
+      match parseFirstDec? r.stdout with
+      | some p => (p, true)
+      | none => (env.1.procs.nextFreshPid, false)
+    | .error _ => (env.1.procs.nextFreshPid, false)
+  assertTrue "pgid parsed pid" pgidProbe
+  expectStep "pgid" oracle env pgidSpec pgidOut env.1 pgidCpid (probeChild := true)
   let pgidExtraSpec : RunSpec := { program := probe, args := #[b "pgid", b "extra"] }
   let pgidExtraOut ← run pgidExtraSpec
   assertTrue "pgid extra exit 2"
@@ -1681,6 +1890,64 @@ private def checkDirectedPgid (probe : ByteArray) (oracle : ChildOracle) (tmpDir
   ]
   for (lbl, args) in badCases do
     let sp : RunSpec := { program := probe, args }
+    let out ← run sp
+    assertTrue s!"{lbl} exit 2" (match out with | .ok r => r == exitTwo | .error _ => false)
+    expectStep lbl oracle env sp out
+    assertTrue s!"{lbl} no fresh file"
+      ((← LeanSwe.Io.Fs.lstat fresh) matches .error .notFound)
+
+  let escPid := joinPath tmpDir (b "pgid_esc_pid")
+  for cap in (#[0, 16] : Array UInt64) do
+    runSelfEscapeFloodCase s!"self_escape_flood cap={cap}" probe oracle env escPid aliveFifo cap
+
+  let escMissingSpec : RunSpec := {
+    program := probe
+    args := #[b "self_escape_flood", escPid, missing, b "10"]
+    maxOutputBytes := some 0
+  }
+  let escMissingOut ← run escMissingSpec
+  assertTrue "self_escape_flood missing exit 3"
+    (match escMissingOut with | .ok r => r == exitThree | .error _ => false)
+  expectStep "self_escape_flood missing" oracle env escMissingSpec escMissingOut
+  assertTrue "self_escape_flood missing no pid file"
+    ((← LeanSwe.Io.Fs.lstat escPid) matches .error .notFound)
+
+  let escExcl := joinPath tmpDir (b "pgid_esc_excl")
+  for (lbl, wantMode) in #[("0400", (0o400 : UInt32)), ("0600", (0o600 : UInt32))] do
+    env ← trackWriteFile s!"write esc_excl {lbl}" env escExcl (b "keep")
+    env ← trackChmod s!"chmod esc_excl {lbl}" env escExcl wantMode
+    let exclFd ← rawOpenFifo aliveFifo false
+    try
+      assertTrue s!"self_escape_flood excl {lbl} pre eof false" (!(← rawReadEof exclFd))
+      let sp : RunSpec := {
+        program := probe
+        args := #[b "self_escape_flood", escExcl, aliveFifo, b "10"]
+        maxOutputBytes := some 0
+      }
+      let out ← run sp
+      assertTrue s!"self_escape_flood excl {lbl} exit 3"
+        (match out with | .ok r => r == exitThree | .error _ => false)
+      expectStep s!"self_escape_flood excl {lbl}" (fun _ => ExecPlan.exact exitThree) env sp out
+      assertTrue s!"self_escape_flood excl {lbl} fifo eof" (← waitFifoEof exclFd)
+    finally
+      rawCloseFd exclFd
+    let (actualMode, _, _) ← requireLstatMeta s!"esc_excl {lbl}" escExcl
+    assertTrue s!"self_escape_flood excl {lbl} mode" (actualMode == wantMode)
+    assertTrue s!"self_escape_flood excl {lbl} lstat"
+      ((← fsOk s!"lstat esc_excl {lbl}" (LeanSwe.Io.Fs.lstat escExcl)) == .file 4 actualMode)
+    assertTrue s!"self_escape_flood excl {lbl} contents"
+      ((← fsOk s!"read esc_excl {lbl}" (LeanSwe.Io.Fs.readFile escExcl)) == b "keep")
+    env ← trackUnlink s!"unlink esc_excl {lbl}" env escExcl
+
+  let escBadCases : Array (String × Array ByteArray) := #[
+    ("self_escape_flood root bad ms", #[b "self_escape_flood", b "/", b "f", b "bad"]),
+    ("self_escape_flood bad ms", #[b "self_escape_flood", fresh, fresh, b "bad"]),
+    ("self_escape_flood u64 overflow", #[b "self_escape_flood", fresh, fresh, b "18446744073709551616"]),
+    ("self_escape_flood short arity", #[b "self_escape_flood", fresh, fresh]),
+    ("self_escape_flood extra arity", #[b "self_escape_flood", fresh, fresh, b "10", b "extra"])
+  ]
+  for (lbl, args) in escBadCases do
+    let sp : RunSpec := { program := probe, args, maxOutputBytes := some 0 }
     let out ← run sp
     assertTrue s!"{lbl} exit 2" (match out with | .ok r => r == exitTwo | .error _ => false)
     expectStep lbl oracle env sp out
@@ -2363,25 +2630,35 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
     let (maxOutputBytes, rng) := rng.choose #[none, some 0, some 1, some 2, some 64] none
     let sp : RunSpec := { program := probe, args := #[b "pgid"], maxOutputBytes }
     let out ← run sp
-    let cpid := match out with
-      | .ok r => (parseFirstDec? r.stdout).getD env.1.procs.nextFreshPid
-      | .error _ => env.1.procs.nextFreshPid
-    expectStep s!"rand[{idx}] pgid" oracle env sp out env.1 cpid
+    let (cpid, probeChild) := match out with
+      | .ok r =>
+        match parseFirstDec? r.stdout with
+        | some p => (p, true)
+        | none => (env.1.procs.nextFreshPid, false)
+      | .error _ => (env.1.procs.nextFreshPid, false)
+    expectStep s!"rand[{idx}] pgid" oracle env sp out env.1 cpid (probeChild := probeChild)
     pure rng
   | 9 =>
-    let (isFlood, rng) := rng.nextBool
-    if isFlood then
+    let (sub, rng) := rng.nextNat 3
+    match sub with
+    | 0 =>
       let (peBit, rng) := rng.nextBool
       let pe := if peBit then "1" else "0"
       let (capNat, rng) := rng.nextRange 0 64
       runGcFloodCase s!"rand[{idx}] gc_flood_fifo pe={pe}" probe oracle env
         fx.pgidAliveFifo pe capNat.toUInt64
       pure rng
-    else
+    | 1 =>
       let (cap, rng) := rng.choose #[none, some 0, some 64] none
       let marker := joinPath fx.tmpDir (b "pgid_rand_marker")
       runGcBgCase s!"rand[{idx}] gc_bg_fifo" probe oracle env
         fx.pgidAliveFifo fx.pgidStopFifo marker cap
+      pure rng
+    | _ =>
+      let (capNat, rng) := rng.nextRange 0 64
+      let pidFile := joinPath fx.tmpDir (b "pgid_rand_esc_pid")
+      runSelfEscapeFloodCase s!"rand[{idx}] self_escape_flood" probe oracle env
+        pidFile fx.pgidAliveFifo capNat.toUInt64
       pure rng
   | _ =>
     let isRoot := env.2.fs.euid == 0

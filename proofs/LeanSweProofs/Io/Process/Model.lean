@@ -159,29 +159,38 @@ def mayBeTooBig (em : ExecMeta) (spec : RunSpec) (effEnv : Array EnvEntry) : Boo
   maxStr > 32 * em.pageSize || stackBytes + count * 8 + em.pageSize > argLimit || !stackOk
 
 /-- Relational step predicate for `run`. Spawns the direct child with a fresh caller-namespace
-`childPid > 1` and isolated process group `childPgid = childPid`. On `.ok`, the direct child is
-reaped (`!w'.procs.table.contains childPid`) while surviving descendants in `childPid` remain
-permitted and governed by `accept`. On `.error .outputTooLarge`, both `childPid` and all members
-of process group `childPid` are absent from `w'.procs.table`.
+`childPid > 1` and isolated process group `childPgid = childPid`. Both `w.procs.table` and
+`w'.procs.table` model every non-reaped process (thread group) in the caller's PID namespace:
+`zombie = false` while at least one thread in the process has not finished exiting, and
+`zombie = true` once the entire thread group has terminated awaiting reaping by its parent. Reaped
+processes are absent from `table`.
 
-Boundary assumptions (`w.procs.table` and `w'.procs.table` model live, non-terminated processes in
-the caller's PID namespace):
+On both `.ok` and `.error .outputTooLarge`, `!w'.procs.table.contains childPid` enforces that the
+direct child is both terminated and reaped. Pre-exec errors preserve `worldEq w w'`, keeping
+`childPid` absent. On `.ok`, surviving descendants in `PGID = childPid` remain permitted and are
+governed by `accept`. On `.error .outputTooLarge`, `!w'.procs.hasLivePgid childPid` enforces that
+no live process remains in `PGID = childPid`, while permitting already-terminated zombie
+descendants (`zombie = true`) awaiting reaping, whether held by a parent that escaped
+`PGID = childPid` or reparented to PID `1` or a subreaper before reaping.
+
+Boundary assumptions:
 1. Caller `pgid` stability (`World.externalStep` and `step`): no concurrent mutation of the
    caller's own process group (`setpgid(2)` or `setsid(2)` in-process, or pre-exec parent
    `setpgid(2)`) occurs during the modeled step.
 2. Single PID namespace: parent and child execute in the caller's PID namespace (no pending
    `unshare(CLONE_NEWPID)` or `setns(2)` before `run`), so every forked child has caller-namespace
-   `childPid > 1`.
+   `childPid > 1`. `isFreshGroup` reserves both live and zombie PIDs and PGIDs in `w.procs.table`.
 3. No post-`waitpid` reuse or external group join (`.ok` and `.error .outputTooLarge`): no
    external process is assigned PID or PGID `childPid` after `waitpid(2)` returns before `w'` is
    observed, and no task outside `PGID = childPid` (unrelated or descendant, first-time or
    rejoining) moves into `PGID = childPid` via `setpgid(2)` or `setsid(2)` while any live, dying,
-   or zombie task holds that group.
+   or zombie task holds that group. `isFreshGroup` reserves both live and zombie PIDs and PGIDs.
 4. Permitted `SIGKILL` and settled teardown (`.error .outputTooLarge`): no child or descendant
    holds credentials (including setuid-root, peer non-root setuid executables, file capabilities,
    or saved-set-UID switches) or host/LSM/seccomp/ptrace policy rejecting the caller's `SIGKILL`,
-   and `w'.procs.table` is observed after kernel teardown completes for `SIGKILL`-queued tasks
-   (excluding tasks hung indefinitely in uninterruptible sleep on host faults). -/
+   and `w'.procs.table` is observed after `SIGKILL`-queued tasks finish termination (becoming
+   reaped or `zombie = true`, excluding tasks hung indefinitely in uninterruptible sleep on host
+   faults). -/
 def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
     (out : Except ProcessError RunResult) (w' : World)
     (childPid : Pid := w.procs.nextFreshPid) : Bool :=
@@ -257,7 +266,7 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                       match spec.maxOutputBytes with
                       | none => false
                       | some cap =>
-                        !w'.procs.table.contains childPid && !w'.procs.hasPgid childPid &&
+                        !w'.procs.table.contains childPid && !w'.procs.hasLivePgid childPid &&
                           World.externalStep w w' && acceptTooLarge cap.toNat w'
                     | .error _ => acceptErr (mergeErrs mayExec mayLoad)
                     | .ok r =>
