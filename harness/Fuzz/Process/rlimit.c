@@ -3,10 +3,14 @@
 #include <errno.h>
 #include <lean/lean.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(rlim_t) == sizeof(uint64_t) && (rlim_t)-1 > 0, "rlim_t must be unsigned 64-bit");
+_Static_assert(sizeof(pid_t) == 4 && (pid_t)-1 < 0 && sizeof(id_t) >= sizeof(pid_t),
+               "pid_t must be signed 32-bit and fit in id_t");
 
 static lean_obj_res mk_err(int err) {
   return lean_io_result_mk_error(lean_decode_io_error(err > 0 ? err : EIO, NULL));
@@ -79,4 +83,27 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_process_get_ids(void) {
   lean_ctor_set(pair, 0, lean_box_uint64((uint64_t)pid));
   lean_ctor_set(pair, 1, lean_box_uint64((uint64_t)pgid));
   return lean_io_result_mk_ok(pair);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_process_child_state(uint64_t pid_u64) {
+  if (pid_u64 == 0 || pid_u64 > (uint64_t)INT32_MAX) return mk_err(EINVAL);
+  siginfo_t si;
+  int rc;
+  do {
+    memset(&si, 0, sizeof(si));
+    rc = waitid(P_PID, (id_t)(pid_t)pid_u64, &si, WEXITED | WNOHANG | WNOWAIT);
+  } while (rc < 0 && errno == EINTR);
+  if (rc < 0) {
+    int e = errno;
+    if (e == ECHILD) return lean_io_result_mk_ok(lean_box(0));
+    return mk_err(e);
+  }
+  if (rc == 0) {
+    if (si.si_pid == 0) return lean_io_result_mk_ok(lean_box(1));
+    if (si.si_pid > 0 && (uint64_t)si.si_pid == pid_u64) {
+      return lean_io_result_mk_ok(lean_box(2));
+    }
+    return mk_err(EIO);
+  }
+  return mk_err(EIO);
 }
