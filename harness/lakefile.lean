@@ -1,9 +1,16 @@
 import Lake
 open Lake DSL
 
-#eval (if System.Platform.isWindows || System.Platform.isOSX then
-    Lean.throwError "LeanSwe harness requires Linux (x86_64 or aarch64)"
-  else pure () : Lean.Elab.Command.CommandElabM Unit)
+#eval (do
+  let t := System.Platform.target
+  let ok :=
+    !System.Platform.isWindows && !System.Platform.isOSX && !System.Platform.isEmscripten &&
+      (t.startsWith "x86_64-" || t.startsWith "aarch64-") &&
+      ((t.splitOn "-linux-").length > 1 || t.endsWith "-linux") &&
+      (t.splitOn "-android").length == 1
+  if !ok then
+    Lean.throwError s!"LeanSwe harness requires Linux (x86_64 or aarch64), got target '{t}'"
+  : Lean.Elab.Command.CommandElabM Unit)
 
 package «lean-swe-harness» where
   packagesDir := "../.lake/packages"
@@ -22,48 +29,38 @@ require «lean-swe» from ".."
 lean_lib Fuzz where
   globs := #[.submodules `Fuzz]
 
-target sig_pump.o pkg : System.FilePath := do
-  let oFile := pkg.buildDir / "c" / "sig_pump.o"
-  let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Common" / "sig_pump.c"
+private def buildCObj (pkg : Package) (obj : String) (src : System.FilePath) :
+    FetchM (Job System.FilePath) := do
+  let oFile := pkg.buildDir / "c" / obj
+  let srcJob ← inputTextFile src
   let weakArgs := #["-I", (← getLeanIncludeDir).toString]
-  let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
-  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
+  let flags := #["-O2", "-fPIC", "-std=c11", "-Wall", "-Wextra", "-Werror"]
+  buildO oFile srcJob weakArgs flags "cc" getLeanTrace
+
+target sig_pump.o pkg : System.FilePath :=
+  buildCObj pkg "sig_pump.o" (pkg.dir / "Fuzz" / "Common" / "sig_pump.c")
 
 @[default_target]
 extern_lib libleanswe_fuzz_sig pkg := do
-  let oJob ← sig_pump.o.fetch
-  let name := nameToStaticLib "leanswe_fuzz_sig"
-  buildStaticLib (pkg.staticLibDir / name) #[oJob]
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_fuzz_sig") #[← sig_pump.o.fetch]
 
-target exec_env.o pkg : System.FilePath := do
-  let oFile := pkg.buildDir / "c" / "exec_env.o"
-  let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "EnvVars" / "exec_env.c"
-  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
-  let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
-  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
+target exec_env.o pkg : System.FilePath :=
+  buildCObj pkg "exec_env.o" (pkg.dir / "Fuzz" / "EnvVars" / "exec_env.c")
 
 @[default_target]
 extern_lib libleanswe_fuzz_exec_env pkg := do
-  let oJob ← exec_env.o.fetch
-  let name := nameToStaticLib "leanswe_fuzz_exec_env"
-  buildStaticLib (pkg.staticLibDir / name) #[oJob]
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_fuzz_exec_env") #[← exec_env.o.fetch]
 
 @[default_target]
 lean_exe «leanswe-envvars-probe» where
   root := `Fuzz.EnvVars.Probe
 
-target fs_fuzz.o pkg : System.FilePath := do
-  let oFile := pkg.buildDir / "c" / "fs_fuzz.o"
-  let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Fs" / "fs_fuzz.c"
-  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
-  let traceArgs := #["-O2", "-fPIC", "-std=c11", "-Wall", "-Wextra", "-Werror"]
-  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
+target fs_fuzz.o pkg : System.FilePath :=
+  buildCObj pkg "fs_fuzz.o" (pkg.dir / "Fuzz" / "Fs" / "fs_fuzz.c")
 
 @[default_target]
 extern_lib libleanswe_fs_fuzz pkg := do
-  let oJob ← fs_fuzz.o.fetch
-  let name := nameToStaticLib "leanswe_fs_fuzz"
-  buildStaticLib (pkg.staticLibDir / name) #[oJob]
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_fs_fuzz") #[← fs_fuzz.o.fetch]
 
 @[default_target]
 lean_exe «leanswe-fs-probe» where
@@ -81,35 +78,23 @@ target «leanswe-process-probe» pkg : System.FilePath := do
       args := flags ++ #["-o", binFile.toString, srcFile.toString]
     }
 
-target rlimit.o pkg : System.FilePath := do
-  let oFile := pkg.buildDir / "c" / "rlimit.o"
-  let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Process" / "rlimit.c"
-  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
-  let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
-  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
+target rlimit.o pkg : System.FilePath :=
+  buildCObj pkg "rlimit.o" (pkg.dir / "Fuzz" / "Process" / "rlimit.c")
 
 @[default_target]
 extern_lib libleanswe_process_rlimit pkg := do
-  let oJob ← rlimit.o.fetch
-  let name := nameToStaticLib "leanswe_process_rlimit"
-  buildStaticLib (pkg.staticLibDir / name) #[oJob]
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_process_rlimit") #[← rlimit.o.fetch]
 
 @[default_target]
 lean_exe «leanswe-process-rlimit» where
   root := `Fuzz.Process.RlimitProbe
 
-target stdio_fuzz.o pkg : System.FilePath := do
-  let oFile := pkg.buildDir / "c" / "stdio_fuzz.o"
-  let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Stdio" / "stdio_fuzz.c"
-  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
-  let traceArgs := #["-fPIC", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror"]
-  buildO oFile srcJob weakArgs traceArgs "cc" getLeanTrace
+target stdio_fuzz.o pkg : System.FilePath :=
+  buildCObj pkg "stdio_fuzz.o" (pkg.dir / "Fuzz" / "Stdio" / "stdio_fuzz.c")
 
 @[default_target]
 extern_lib libleanswe_stdio_fuzz pkg := do
-  let oJob ← stdio_fuzz.o.fetch
-  let name := nameToStaticLib "leanswe_stdio_fuzz"
-  buildStaticLib (pkg.staticLibDir / name) #[oJob]
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_stdio_fuzz") #[← stdio_fuzz.o.fetch]
 
 @[default_target]
 lean_exe «leanswe-stdio-probe» where

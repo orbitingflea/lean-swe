@@ -39,15 +39,18 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: |
-            ./.lake/build
-            ./proofs/.lake/build
-            ./harness/.lake/build
+            ./.lake/build/lib/lean
+            ./.lake/build/ir
+            ./proofs/.lake/build/lib/lean
+            ./proofs/.lake/build/ir
+            ./harness/.lake/build/lib/lean
+            ./harness/.lake/build/ir
           key: >-
-            lake-build-v2-${{ runner.os }}-${{ runner.arch }}-${{
+            lake-build-v3-${{ runner.os }}-${{ runner.arch }}-${{
             hashFiles('./lean-toolchain', './proofs/lean-toolchain', './harness/lean-toolchain')
             }}-${{ github.sha }}
           restore-keys: >-
-            lake-build-v2-${{ runner.os }}-${{ runner.arch }}-${{
+            lake-build-v3-${{ runner.os }}-${{ runner.arch }}-${{
             hashFiles('./lean-toolchain', './proofs/lean-toolchain', './harness/lean-toolchain')
             }}-
 
@@ -55,13 +58,6 @@ jobs:
         run: |
           python3 -c '
           from pathlib import Path
-          import shutil
-
-          def rm(p):
-              if p.is_dir() and not p.is_symlink():
-                  shutil.rmtree(p)
-              else:
-                  p.unlink(missing_ok=True)
 
           for base, root in (
               (Path("."), "LeanSwe"),
@@ -71,14 +67,7 @@ jobs:
               build = base / ".lake" / "build"
               if not build.is_dir():
                   continue
-              for sub in ("bin", "c"):
-                  rm(build / sub)
-              lib_dir = build / "lib"
-              if lib_dir.is_dir():
-                  for entry in list(lib_dir.iterdir()):
-                      if entry.name != "lean":
-                          rm(entry)
-              lean_lib = lib_dir / "lean"
+              lean_lib = build / "lib" / "lean"
               for tree in (lean_lib, build / "ir"):
                   if not tree.is_dir():
                       continue
@@ -132,22 +121,149 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends uidmap
           fi
-          if ! err="$(LC_ALL=C LANGUAGE= unshare -rm --map-users=auto --map-groups=auto -- true 2>&1)"; then
-            printf '%s\n' "$err" >&2
+          probe_py='
+          import sys
+
+          def covers(path, max_id):
+              ranges = []
+              with open(path, encoding="ascii") as f:
+                  for line in f:
+                      parts = line.split()
+                      if not parts:
+                          continue
+                      if len(parts) != 3 or not all(p.isascii() and p.isdigit() for p in parts):
+                          return False
+                      lo, _, ln = (int(p) for p in parts)
+                      if ln > 0:
+                          ranges.append((lo, lo + ln))
+              ranges.sort()
+              covered = 0
+              for lo, hi in ranges:
+                  if lo > covered:
+                      return False
+                  if hi > covered:
+                      covered = hi
+                      if covered > max_id:
+                          return True
+              return False
+
+          checks = {"uid": ("/proc/self/uid_map", 2), "gid": ("/proc/self/gid_map", 3)}
+          missing = [k for k in sys.argv[1:] if not covers(*checks[k])]
+          if missing:
+              sys.stderr.write("SUBID_RANGE_TOO_SMALL:" + ",".join(missing) + "\n")
+              raise SystemExit(1)
+          '
+          probe_ns() {
+            case "$1" in
+              both) LC_ALL=C LANGUAGE= unshare -rm --map-users=auto --map-groups=auto -- python3 -c "$probe_py" uid gid ;;
+              uid) LC_ALL=C LANGUAGE= unshare -rm --map-users=auto -- python3 -c "$probe_py" uid ;;
+              gid) LC_ALL=C LANGUAGE= unshare -rm --map-groups=auto -- python3 -c "$probe_py" gid ;;
+            esac
+          }
+          is_subid_err() {
+            case "$1" in
+              *"SUBID_RANGE_TOO_SMALL:"*|*"/etc/subuid"*|*"/etc/subgid"*|*"newuidmap: "*" not allowed"*|*"newgidmap: "*" not allowed"*|*"subuid overflow"*|*"subgid overflow"*|*"failed to parse subid map"*)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+          rc=0
+          err="$(probe_ns both 2>&1)" || rc=$?
+          if (( rc != 0 )); then
+            if [ -n "$err" ]; then
+              printf '%s\n' "$err" >&2
+            fi
+            if ! is_subid_err "$err"; then
+              exit "$rc"
+            fi
+            need_uid=0
+            need_gid=0
             case "$err" in
-              *"/etc/subuid"*|*"/etc/subgid"*|*"newuidmap: "*" not allowed"*|*"newgidmap: "*" not allowed"*|*"subuid overflow"*|*"subgid overflow"*|*"failed to parse subid map"*)
-                user="$(id -un)"
-                uid="$(id -u)"
-                gid="$(id -g)"
-                sudo python3 - "$user" "$uid" "$gid" <<'PY'
-          import os, sys
+              *"SUBID_RANGE_TOO_SMALL:uid,gid"*)
+                need_uid=1
+                need_gid=1
+                ;;
+              *"SUBID_RANGE_TOO_SMALL:uid"*)
+                need_uid=1
+                ;;
+              *"SUBID_RANGE_TOO_SMALL:gid"*)
+                need_gid=1
+                ;;
+              *)
+                prc=0
+                perr="$(probe_ns uid 2>&1)" || prc=$?
+                if (( prc != 0 )); then
+                  if ! is_subid_err "$perr"; then
+                    if [ -n "$perr" ]; then
+                      printf '%s\n' "$perr" >&2
+                    fi
+                    exit "$prc"
+                  fi
+                  need_uid=1
+                fi
+                prc=0
+                perr="$(probe_ns gid 2>&1)" || prc=$?
+                if (( prc != 0 )); then
+                  if ! is_subid_err "$perr"; then
+                    if [ -n "$perr" ]; then
+                      printf '%s\n' "$perr" >&2
+                    fi
+                    exit "$prc"
+                  fi
+                  need_gid=1
+                fi
+                ;;
+            esac
+            if (( need_uid || need_gid )); then
+              user="$(id -un)"
+              uid="$(id -u)"
+              gid="$(id -g)"
+              sudo python3 - "$user" "$uid" "$gid" "$need_uid" "$need_gid" <<'PY'
+          import os, sys, tempfile
+
+          def pick_start(kept, reserved_id):
+              intervals = [(reserved_id, reserved_id + 1)]
+              for ln in kept:
+                  if ln.lstrip().startswith(b"#"):
+                      continue
+                  parts = ln.split(b":", 3)
+                  if (
+                      len(parts) >= 3
+                      and parts[1].isascii()
+                      and parts[1].isdigit()
+                      and parts[2].isascii()
+                      and parts[2].isdigit()
+                  ):
+                      s, c = int(parts[1]), int(parts[2])
+                      if c > 0:
+                          intervals.append((s, s + c))
+              intervals.sort()
+              cand = 100000
+              for s, e in intervals:
+                  if cand + 65536 <= s:
+                      break
+                  if e > cand:
+                      cand = e
+              if cand + 65536 > 0xFFFFFFFF:
+                  raise SystemExit("no free 65536-id subid range below 0xFFFFFFFF")
+              return cand
 
           user, uid, gid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+          need_uid, need_gid = sys.argv[4] == "1", sys.argv[5] == "1"
           if not user or user[0] in "+-" or any(c in user for c in ":\r\n"):
               raise SystemExit(f"invalid runner username: {user!r}")
           user_b = os.fsencode(user)
-          for path, self_id in (("/etc/subuid", uid), ("/etc/subgid", gid)):
-              start = 200000 if 100000 <= self_id < 165536 else 100000
+          owners = {user_b, str(uid).encode("ascii")}
+          targets = []
+          if need_uid:
+              targets.append(("/etc/subuid", uid))
+          if need_gid:
+              targets.append(("/etc/subgid", gid))
+          planned = []
+          for path, reserved_id in targets:
               try:
                   with open(path, "rb") as f:
                       data = f.read()
@@ -156,18 +272,34 @@ jobs:
               lines = data.split(b"\n")
               if lines and lines[-1] == b"":
                   lines.pop()
-              kept = [ln for ln in lines if b":" not in ln or ln.split(b":", 1)[0] != user_b]
+              kept = [
+                  ln for ln in lines
+                  if ln.lstrip().startswith(b"#") or b":" not in ln or ln.split(b":", 1)[0] not in owners
+              ]
+              start = pick_start(kept, reserved_id)
               entry = user_b + f":{start}:65536".encode("ascii")
-              with open(path, "wb") as f:
-                  f.write(b"\n".join([entry] + kept) + b"\n")
-              os.chmod(path, 0o644)
+              planned.append((path, b"\n".join([entry] + kept) + b"\n"))
+          for path, content in planned:
+              tmp = None
+              try:
+                  with tempfile.NamedTemporaryFile(
+                      dir="/etc", prefix=f".{os.path.basename(path)}.", delete=False
+                  ) as f:
+                      tmp = f.name
+                      f.write(content)
+                      f.flush()
+                  os.chmod(tmp, 0o644)
+                  os.replace(tmp, path)
+              except BaseException:
+                  if tmp is not None:
+                      try:
+                          os.unlink(tmp)
+                      except OSError:
+                          pass
+                  raise
           PY
-                LC_ALL=C LANGUAGE= unshare -rm --map-users=auto --map-groups=auto -- true
-                ;;
-              *)
-                exit 1
-                ;;
-            esac
+            fi
+            probe_ns both
           fi
 
       - name: Run fuzz harness check
@@ -195,10 +327,13 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: |
-            ./.lake/build
-            ./proofs/.lake/build
-            ./harness/.lake/build
+            ./.lake/build/lib/lean
+            ./.lake/build/ir
+            ./proofs/.lake/build/lib/lean
+            ./proofs/.lake/build/ir
+            ./harness/.lake/build/lib/lean
+            ./harness/.lake/build/ir
           key: >-
-            lake-build-v2-${{ runner.os }}-${{ runner.arch }}-${{
+            lake-build-v3-${{ runner.os }}-${{ runner.arch }}-${{
             hashFiles('./lean-toolchain', './proofs/lean-toolchain', './harness/lean-toolchain')
             }}-${{ github.sha }}
