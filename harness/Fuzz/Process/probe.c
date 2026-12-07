@@ -482,70 +482,14 @@ static int cmd_gc_bg_fifo(const char *alive_fifo, const char *stop_fifo,
   return 0;
 }
 
-static int cmd_gc_sleep_fifo(const char *fifo, const char *ms_s, const char *pe_s) {
-  uint64_t ms = 0;
-  if (!parse_u64(ms_s, &ms)) return 2;
-  int pe;
-  if (strcmp(pe_s, "0") == 0) pe = 0;
-  else if (strcmp(pe_s, "1") == 0) pe = 1;
-  else return 2;
-  if (pe == 1 && fcntl(STDOUT_FILENO, F_GETFD) < 0) return 3;
-  int sp[2];
-  if (pipe_above_2(sp) != 0) return 3;
-  pid_t gc = fork();
-  if (gc < 0) {
-    (void)close(sp[0]);
-    (void)close(sp[1]);
-    return 3;
-  }
-  if (gc == 0) {
-    (void)close(sp[0]);
-    (void)close(STDIN_FILENO);
-    (void)close(STDERR_FILENO);
-    if (pe == 0) (void)close(STDOUT_FILENO);
-    int fd = open_fifo_nb(fifo, O_WRONLY);
-    if (fd < 0) {
-      (void)close(sp[1]);
-      _exit(3);
-    }
-    if (write_all(sp[1], "K", 1) != 0) {
-      (void)close(fd);
-      (void)close(sp[1]);
-      _exit(3);
-    }
-    (void)close(sp[1]);
-    sleep_for_ms(ms);
-    (void)close(fd);
-    _exit(0);
-  }
-  (void)close(sp[1]);
-  int ok = read_sync_byte(sp[0]);
-  (void)close(sp[0]);
-  if (!ok) {
-    (void)kill(gc, SIGKILL);
-    reap_child(gc);
-    return 3;
-  }
-  (void)close(STDOUT_FILENO);
-  if (pe == 1) return 0;
-  (void)close(STDIN_FILENO);
-  (void)close(STDERR_FILENO);
-  reap_child(gc);
-  return 0;
-}
-
-static int cmd_self_escape_flood(const char *pid_file, const char *fifo, const char *ms_s) {
-  uint64_t ms = 0;
-  if (!parse_u64(ms_s, &ms)) return 2;
-  if (fcntl(STDOUT_FILENO, F_GETFD) < 0) return 3;
-  if (ignore_sigpipe() != 0) return 3;
+static int escape_child_pgid(void) {
   int rp[2];
-  if (pipe_above_2(rp) != 0) return 3;
+  if (pipe_above_2(rp) != 0) return -1;
   pid_t h = fork();
   if (h < 0) {
     (void)close(rp[0]);
     (void)close(rp[1]);
-    return 3;
+    return -1;
   }
   if (h == 0) {
     (void)close(rp[1]);
@@ -557,30 +501,161 @@ static int cmd_self_escape_flood(const char *pid_file, const char *fifo, const c
   int moved = (setpgid(h, h) == 0 && setpgid(0, h) == 0 && getpgrp() == h);
   (void)close(rp[1]);
   reap_child(h);
-  if (!moved) return 3;
-  pid_t p = getpid();
-  if (p <= 0) return 3;
+  return moved ? 0 : -1;
+}
+
+static int write_pid_line(const char *pid_file, pid_t pid, int with_nl) {
+  if (pid <= 0) return -1;
   char pbuf[32];
-  int n = snprintf(pbuf, sizeof(pbuf), "%llu", (unsigned long long)p);
-  if (n <= 0 || (size_t)n >= sizeof(pbuf)) return 3;
-  int fd = open_fifo_nb(fifo, O_WRONLY);
-  if (fd < 0) return 3;
+  int n;
+  if (with_nl) {
+    n = snprintf(pbuf, sizeof(pbuf), "%llu\n", (unsigned long long)pid);
+  } else {
+    n = snprintf(pbuf, sizeof(pbuf), "%llu", (unsigned long long)pid);
+  }
+  if (n <= 0 || (size_t)n >= sizeof(pbuf)) return -1;
   int pfd;
   do {
     pfd = open(pid_file, O_WRONLY | O_CREAT | O_EXCL, 0600);
   } while (pfd < 0 && errno == EINTR);
-  if (pfd < 0) {
-    (void)close(fd);
-    return 3;
-  }
+  if (pfd < 0) return -1;
   if (write_all(pfd, pbuf, (size_t)n) != 0) {
     (void)close(pfd);
     (void)unlink(pid_file);
-    (void)close(fd);
-    return 3;
+    return -1;
   }
   if (close(pfd) != 0 && errno != EINTR) {
     (void)unlink(pid_file);
+    return -1;
+  }
+  return 0;
+}
+
+static int cmd_gc_sleep_fifo(const char *pid_file, const char *fifo,
+                             const char *ms_s, const char *pe_s) {
+  uint64_t ms = 0;
+  if (!parse_u64(ms_s, &ms)) return 2;
+  int pe;
+  if (strcmp(pe_s, "0") == 0) pe = 0;
+  else if (strcmp(pe_s, "1") == 0) pe = 1;
+  else return 2;
+  if (pe == 1 && fcntl(STDOUT_FILENO, F_GETFD) < 0) return 3;
+  int sp[2];
+  if (pipe_above_2(sp) != 0) return 3;
+  int ep[2] = { -1, -1 };
+  if (pe == 1 && pipe_above_2(ep) != 0) {
+    (void)close(sp[0]);
+    (void)close(sp[1]);
+    return 3;
+  }
+  pid_t orig_ppid = getpid();
+  if (orig_ppid <= 0) {
+    (void)close(sp[0]);
+    (void)close(sp[1]);
+    if (pe == 1) {
+      (void)close(ep[0]);
+      (void)close(ep[1]);
+    }
+    return 3;
+  }
+  if (pe == 0) {
+    (void)close(STDIN_FILENO);
+    (void)close(STDOUT_FILENO);
+    (void)close(STDERR_FILENO);
+  }
+  pid_t gc = fork();
+  if (gc < 0) {
+    (void)close(sp[0]);
+    (void)close(sp[1]);
+    if (pe == 1) {
+      (void)close(ep[0]);
+      (void)close(ep[1]);
+    }
+    return 3;
+  }
+  if (gc == 0) {
+    (void)close(sp[0]);
+    if (pe == 1) {
+      (void)close(ep[1]);
+      (void)close(STDIN_FILENO);
+      (void)close(STDERR_FILENO);
+    }
+    int fd = open_fifo_nb(fifo, O_WRONLY);
+    if (fd < 0) {
+      (void)close(sp[1]);
+      if (pe == 1) (void)close(ep[0]);
+      _exit(3);
+    }
+    if (write_all(sp[1], "K", 1) != 0) {
+      (void)close(fd);
+      (void)close(sp[1]);
+      if (pe == 1) (void)close(ep[0]);
+      _exit(3);
+    }
+    (void)close(sp[1]);
+    if (pe == 1) {
+      (void)read_sync_byte(ep[0]);
+      (void)close(ep[0]);
+      while (orig_ppid > 1 && getppid() == orig_ppid) sleep_for_ms(1);
+    }
+    if (write_pid_line(pid_file, orig_ppid, 1) != 0) {
+      (void)close(fd);
+      _exit(3);
+    }
+    sleep_for_ms(ms);
+    (void)close(fd);
+    _exit(0);
+  }
+  (void)close(sp[1]);
+  if (pe == 1) (void)close(ep[0]);
+  int ok = read_sync_byte(sp[0]);
+  (void)close(sp[0]);
+  if (!ok) {
+    if (pe == 1) (void)close(ep[1]);
+    if (gc > 0) (void)kill(gc, SIGKILL);
+    reap_child(gc);
+    return 3;
+  }
+  if (pe == 1) {
+    (void)close(STDOUT_FILENO);
+    return 0;
+  }
+  int st = 0;
+  pid_t wr;
+  do {
+    wr = waitpid(gc, &st, 0);
+  } while (wr < 0 && errno == EINTR);
+  return (wr == gc && WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 3;
+}
+
+static int cmd_self_escape_sleep(const char *pid_file, const char *fifo, const char *ms_s) {
+  uint64_t ms = 0;
+  if (!parse_u64(ms_s, &ms)) return 2;
+  if (escape_child_pgid() != 0) return 3;
+  pid_t p = getpid();
+  if (p <= 0) return 3;
+  int fd = open_fifo_nb(fifo, O_WRONLY);
+  if (fd < 0) return 3;
+  if (write_pid_line(pid_file, p, 1) != 0) {
+    (void)close(fd);
+    return 3;
+  }
+  sleep_for_ms(ms);
+  (void)close(fd);
+  return 0;
+}
+
+static int cmd_self_escape_flood(const char *pid_file, const char *fifo, const char *ms_s) {
+  uint64_t ms = 0;
+  if (!parse_u64(ms_s, &ms)) return 2;
+  if (fcntl(STDOUT_FILENO, F_GETFD) < 0) return 3;
+  if (ignore_sigpipe() != 0) return 3;
+  if (escape_child_pgid() != 0) return 3;
+  pid_t p = getpid();
+  if (p <= 0) return 3;
+  int fd = open_fifo_nb(fifo, O_WRONLY);
+  if (fd < 0) return 3;
+  if (write_pid_line(pid_file, p, 0) != 0) {
     (void)close(fd);
     return 3;
   }
@@ -654,8 +729,11 @@ int main(int argc, char **argv) {
   if (strcmp(cmd, "gc_bg_fifo") == 0 && argc == 6) {
     return cmd_gc_bg_fifo(argv[2], argv[3], argv[4], argv[5]);
   }
-  if (strcmp(cmd, "gc_sleep_fifo") == 0 && argc == 5) {
-    return cmd_gc_sleep_fifo(argv[2], argv[3], argv[4]);
+  if (strcmp(cmd, "gc_sleep_fifo") == 0 && argc == 6) {
+    return cmd_gc_sleep_fifo(argv[2], argv[3], argv[4], argv[5]);
+  }
+  if (strcmp(cmd, "self_escape_sleep") == 0 && argc == 5) {
+    return cmd_self_escape_sleep(argv[2], argv[3], argv[4]);
   }
   if (strcmp(cmd, "self_escape_flood") == 0 && argc == 5) {
     return cmd_self_escape_flood(argv[2], argv[3], argv[4]);
