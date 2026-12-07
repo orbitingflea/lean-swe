@@ -76,6 +76,9 @@ structure ExecCall where
   args : Array ByteArray
   env : Array EnvEntry
   stdin : ByteArray
+  procs : ProcsState
+  childPid : Pid
+  childPgid : Pid
   deriving Inhabited
 
 inductive ExecPlan where
@@ -155,13 +158,38 @@ def mayBeTooBig (em : ExecMeta) (spec : RunSpec) (effEnv : Array EnvEntry) : Boo
        stackBytes <= max em.pageSize (r - r % em.pageSize))
   maxStr > 32 * em.pageSize || stackBytes + count * 8 + em.pageSize > argLimit || !stackOk
 
+/-- Relational step predicate for `run`. Spawns the direct child with a fresh caller-namespace
+`childPid > 1` and isolated process group `childPgid = childPid`. On `.ok`, the direct child is
+reaped (`!w'.procs.table.contains childPid`) while surviving descendants in `childPid` remain
+permitted and governed by `accept`. On `.error .outputTooLarge`, both `childPid` and all members
+of process group `childPid` are absent from `w'.procs.table`.
+
+Boundary assumptions (`w.procs.table` and `w'.procs.table` model live, non-terminated processes in
+the caller's PID namespace):
+1. Caller `pgid` stability (`World.externalStep` and `step`): no concurrent mutation of the
+   caller's own process group (`setpgid(2)` or `setsid(2)` in-process, or pre-exec parent
+   `setpgid(2)`) occurs during the modeled step.
+2. Single PID namespace: parent and child execute in the caller's PID namespace (no pending
+   `unshare(CLONE_NEWPID)` or `setns(2)` before `run`), so every forked child has caller-namespace
+   `childPid > 1`.
+3. No post-`waitpid` reuse or external group join (`.ok` and `.error .outputTooLarge`): no
+   external process is assigned PID or PGID `childPid` after `waitpid(2)` returns before `w'` is
+   observed, and no task outside `PGID = childPid` (unrelated or descendant, first-time or
+   rejoining) moves into `PGID = childPid` via `setpgid(2)` or `setsid(2)` while any live, dying,
+   or zombie task holds that group.
+4. Permitted `SIGKILL` and settled teardown (`.error .outputTooLarge`): no child or descendant
+   holds credentials (including setuid-root, peer non-root setuid executables, file capabilities,
+   or saved-set-UID switches) or host/LSM/seccomp/ptrace policy rejecting the caller's `SIGKILL`,
+   and `w'.procs.table` is observed after kernel teardown completes for `SIGKILL`-queued tasks
+   (excluding tasks hung indefinitely in uninterruptible sleep on host faults). -/
 def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
-    (out : Except ProcessError RunResult) (w' : World) : Bool :=
+    (out : Except ProcessError RunResult) (w' : World)
+    (childPid : Pid := w.procs.nextFreshPid) : Bool :=
   let acceptErr (allowed : List ProcessError) : Bool :=
     worldEq w w' && match out with
       | .error e => e != .outputTooLarge && allowed.contains e
       | .ok _ => false
-  if !w.isValid || !w'.isValid || !em.isValid w then false
+  if !w.isValid || !w'.isValid || !em.isValid w || !w.procs.isFreshGroup childPid then false
   else match w.procs.selfProc? with
     | none => false
     | some self =>
@@ -217,6 +245,9 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                     args := spec.args
                     env := effEnv
                     stdin := spec.stdin
+                    procs := w.procs
+                    childPid
+                    childPgid := childPid
                   }
                   match oracle call with
                   | .loadErr allowed => acceptErr (mergeErrs allowed mayExec)
@@ -225,13 +256,17 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                     | .error .outputTooLarge =>
                       match spec.maxOutputBytes with
                       | none => false
-                      | some cap => World.externalStep w w' && acceptTooLarge cap.toNat w'
+                      | some cap =>
+                        !w'.procs.table.contains childPid && !w'.procs.hasPgid childPid &&
+                          World.externalStep w w' && acceptTooLarge cap.toNat w'
                     | .error _ => acceptErr (mergeErrs mayExec mayLoad)
                     | .ok r =>
                       let withinCap := match spec.maxOutputBytes with
                         | none => true
                         | some cap => r.stdout.size + r.stderr.size <= cap.toNat
-                      withinCap && validExitStatus r.status && World.externalStep w w' && accept r w'
+                      withinCap && validExitStatus r.status &&
+                        !w'.procs.table.contains childPid &&
+                        World.externalStep w w' && accept r w'
             | some (.dir _) => failProg [.permissionDenied]
             | some (.symlink _) => failProg [.symlinkLoop]
             | none =>

@@ -4,6 +4,7 @@
 #include <lean/lean.h>
 #include <stdint.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 _Static_assert(sizeof(rlim_t) == sizeof(uint64_t) && (rlim_t)-1 > 0, "rlim_t must be unsigned 64-bit");
 
@@ -68,4 +69,14 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_process_set_rlim_stack_soft(b_lean_obj_arg
   int e = errno;
   if (e == EPERM || e == EINVAL) return lean_io_result_mk_ok(lean_box(0));
   return mk_err(e);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_process_get_ids(void) {
+  pid_t pid = getpid();
+  pid_t pgid = getpgrp();
+  if (pid <= 0 || pgid < 0) return mk_err(EIO);
+  lean_obj_res pair = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(pair, 0, lean_box_uint64((uint64_t)pid));
+  lean_ctor_set(pair, 1, lean_box_uint64((uint64_t)pgid));
+  return lean_io_result_mk_ok(pair);
 }

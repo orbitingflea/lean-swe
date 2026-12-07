@@ -332,6 +332,17 @@ static int cmd_touch_dual(const char *path, const char *out_s, const char *err_s
   return emit_dual(o_tot, e_tot);
 }
 
+static int cmd_pgid(void) {
+  pid_t p = getpid();
+  pid_t g = getpgrp();
+  if (p <= 0 || g < 0) return 3;
+  char buf[64];
+  int n = snprintf(buf, sizeof(buf), "%llu %llu",
+                   (unsigned long long)p, (unsigned long long)g);
+  if (n < 0 || (size_t)n >= sizeof(buf)) return 3;
+  return write_all(STDOUT_FILENO, buf, (size_t)n) == 0 ? 0 : 3;
+}
+
 static int cmd_gc_flood_fifo(const char *fifo, const char *ms_s, const char *pe_s) {
   uint64_t ms = 0;
   if (!parse_u64(ms_s, &ms)) return 2;
@@ -342,20 +353,36 @@ static int cmd_gc_flood_fifo(const char *fifo, const char *ms_s, const char *pe_
   if (fcntl(STDOUT_FILENO, F_GETFD) < 0) return 3;
   int sp[2];
   if (pipe_above_2(sp) != 0) return 3;
-  pid_t gc = fork();
-  if (gc < 0) {
+  int ep[2] = { -1, -1 };
+  if (parent_exit == 1 && pipe_above_2(ep) != 0) {
     (void)close(sp[0]);
     (void)close(sp[1]);
     return 3;
   }
+  pid_t orig_ppid = getpid();
+  pid_t gc = fork();
+  if (gc < 0) {
+    (void)close(sp[0]);
+    (void)close(sp[1]);
+    if (parent_exit == 1) {
+      (void)close(ep[0]);
+      (void)close(ep[1]);
+    }
+    return 3;
+  }
   if (gc == 0) {
     (void)close(sp[0]);
+    if (parent_exit == 1) (void)close(ep[1]);
     int fd = open_fifo_nb(fifo, O_WRONLY);
     if (fd < 0) _exit(3);
     if (ignore_sigpipe() != 0) _exit(3);
     if (write_all(sp[1], "K", 1) != 0) _exit(3);
     (void)close(sp[1]);
-    if (parent_exit == 1) sleep_for_ms(20);
+    if (parent_exit == 1) {
+      (void)read_sync_byte(ep[0]);
+      (void)close(ep[0]);
+      while (orig_ppid > 1 && getppid() == orig_ppid) sleep_for_ms(1);
+    }
     uint8_t buf[PROBE_BUF_SIZE];
     memset(buf, 'F', sizeof(buf));
     for (;;) {
@@ -373,9 +400,12 @@ static int cmd_gc_flood_fifo(const char *fifo, const char *ms_s, const char *pe_
     }
   }
   (void)close(sp[1]);
+  if (parent_exit == 1) (void)close(ep[0]);
   int ok = read_sync_byte(sp[0]);
   (void)close(sp[0]);
   if (!ok) {
+    if (parent_exit == 1) (void)close(ep[1]);
+    (void)kill(gc, SIGKILL);
     reap_child(gc);
     return 3;
   }
@@ -467,6 +497,7 @@ int main(int argc, char **argv) {
   if (strcmp(cmd, "touch_dual") == 0 && argc == 5) {
     return cmd_touch_dual(argv[2], argv[3], argv[4]);
   }
+  if (strcmp(cmd, "pgid") == 0 && argc == 2) return cmd_pgid();
   if (strcmp(cmd, "gc_flood_fifo") == 0 && argc == 5) {
     return cmd_gc_flood_fifo(argv[2], argv[3], argv[4]);
   }

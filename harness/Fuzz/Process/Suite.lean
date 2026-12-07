@@ -39,6 +39,9 @@ private opaque rawGetRlimStack : IO (Option UInt64 × Option UInt64)
 @[extern "leanswe_fuzz_process_set_rlim_stack_soft"]
 private opaque rawSetRlimStackSoft (soft : @& Option UInt64) : IO Bool
 
+@[extern "leanswe_fuzz_process_get_ids"]
+private opaque rawGetIds : IO (UInt64 × UInt64)
+
 private abbrev Gen := StateM Rng
 private abbrev Env := World × ExecMeta
 
@@ -404,8 +407,9 @@ private def makeExactLenPath (base : ByteArray) (targetLen : Nat) : IO ByteArray
   return cur
 
 private def expectStep (tag : String) (oracle : ChildOracle) (env : Env) (spec : RunSpec)
-    (out : Except ProcessError RunResult) (w' : World := env.1) : IO Unit := do
-  if !step oracle env.1 env.2 spec out w' then
+    (out : Except ProcessError RunResult) (w' : World := env.1)
+    (childPid : Pid := env.1.procs.nextFreshPid) : IO Unit := do
+  if !step oracle env.1 env.2 spec out w' childPid then
     let desc := match out with
       | .error e => s!".error {repr e}"
       | .ok r => s!".ok status={repr r.status} out={r.stdout.size} err={r.stderr.size}"
@@ -419,6 +423,9 @@ private def emptyOk : RunResult :=
 
 private def exitTwo : RunResult :=
   { status := .exited 2, stdout := ByteArray.empty, stderr := ByteArray.empty }
+
+private def exitThree : RunResult :=
+  { emptyOk with status := .exited 3 }
 
 private def assertEmptyOk (tag : String) (out : Except ProcessError RunResult) : IO Unit := do
   match out with
@@ -439,6 +446,75 @@ private def parseU64Bytes? (bs : ByteArray) : Option Nat := Id.run do
     if acc * 10 + d >= UInt64.size then return none
     acc := acc * 10 + d
   return some acc
+
+private def withGcProc (w : World) (childPid : Pid) : World :=
+  let gcPid := max (childPid + 1) w.procs.nextFreshPid
+  { w with procs := { w.procs with table := w.procs.table.insert gcPid { pgid := childPid } } }
+
+private def isTrackedFifo (call : ExecCall) (raw : ByteArray) : Bool :=
+  match Fs.Model.parseCanonical? raw with
+  | none => false
+  | some p =>
+    match Fs.Model.resolvePath { fs := call.fs } call.host.fs p .followFinal with
+    | .found target false _ _ =>
+      match call.host.fs.others.get? target with
+      | some ⟨.fifo, _⟩ => true
+      | _ => false
+    | _ => false
+
+private def parseFirstDec? (bs : ByteArray) : Option Nat := Id.run do
+  for i in [:bs.size] do
+    if bs.get! i == 0x20 then
+      return parseU64Bytes? (bs.extract 0 i)
+  return none
+
+private def runGcFloodCase (tag : String) (probe : ByteArray) (oracle : ChildOracle) (env : Env)
+    (fifo : ByteArray) (pe : String) (cap : UInt64) : IO Unit := do
+  let rfd ← rawOpenFifo fifo false
+  try
+    assertTrue s!"{tag} pre eof false" (!(← rawReadEof rfd))
+    let sp : RunSpec := {
+      program := probe
+      args := #[b "gc_flood_fifo", fifo, b "30000", b pe]
+      maxOutputBytes := some cap
+    }
+    let out ← run sp
+    assertTrue s!"{tag} outputTooLarge" (out matches .error .outputTooLarge)
+    let eof ← waitFifoEof rfd
+    let childPid := env.1.procs.nextFreshPid
+    let w' := if eof then env.1 else withGcProc env.1 childPid
+    expectStep tag oracle env sp out w' childPid
+    assertTrue s!"{tag} fifo eof" eof
+  finally
+    rawCloseFd rfd
+
+private def runGcBgCase (tag : String) (probe : ByteArray) (oracle : ChildOracle) (env : Env)
+    (aliveFifo stopFifo marker : ByteArray) (cap : Option UInt64 := none) : IO Unit := do
+  let aliveFd ← rawOpenFifo aliveFifo false
+  try
+    assertTrue s!"{tag} pre eof false" (!(← rawReadEof aliveFd))
+    let sp : RunSpec := {
+      program := probe
+      args := #[b "gc_bg_fifo", aliveFifo, stopFifo, marker, b "30000"]
+      maxOutputBytes := cap
+    }
+    let out ← do
+      let stopFd ← rawOpenFifo stopFifo true
+      try
+        let res ← run sp
+        assertEmptyOk tag res
+        pure res
+      finally
+        rawCloseFd stopFd
+    assertTrue s!"{tag} alive fifo eof" (← waitFifoEof aliveFd)
+    let markerOk := (← LeanSwe.Io.Fs.lstat marker) matches .ok (.file 0 _)
+    let childPid := env.1.procs.nextFreshPid
+    let w' := if markerOk then withGcProc env.1 childPid else env.1
+    expectStep tag oracle env sp out w' childPid
+    assertTrue s!"{tag} marker empty file" markerOk
+    fsOk s!"unlink {tag} marker" (LeanSwe.Io.Fs.unlink marker)
+  finally
+    rawCloseFd aliveFd
 
 private def freshCreateTarget? (call : ExecCall) (raw : ByteArray) : Option AbsPath := do
   let tp ← Fs.Model.parseCanonical? raw
@@ -577,10 +653,15 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
         | _, _ => ExecPlan.exact exitTwo
       else
         ExecPlan.exact exitTwo
+    else if cmd == b "pgid" then
+      if call.args.size == 1 then
+        ExecPlan.exact { emptyOk with stdout := b s!"{call.childPid} {call.childPgid}" }
+      else
+        ExecPlan.exact exitTwo
     else if cmd == b "gc_flood_fifo" then
       if call.args.size == 4 && (parseU64Bytes? call.args[2]!).isSome &&
           (call.args[3]! == b "0" || call.args[3]! == b "1") then
-        .exec (fun r _ => r == { emptyOk with status := .exited 3 }) [] (fun _ _ => true)
+        .exec (fun r w' => r == exitThree && !w'.procs.hasPgid call.childPgid) [] (fun _ _ => true)
       else
         ExecPlan.exact exitTwo
     else if cmd == b "gc_bg_fifo" then
@@ -588,7 +669,10 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
         match parseU64Bytes? call.args[4]! with
         | some ms =>
           if ms <= 2147483647 then
-            .exec (fun r _ => r == emptyOk || r == { emptyOk with status := .exited 3 })
+            let stopIsFifo := isTrackedFifo call call.args[2]!
+            .exec fun r w' =>
+              (r == emptyOk && (!stopIsFifo || ms == 0 || w'.procs.hasPgid call.childPgid)) ||
+                (r == exitThree && !w'.procs.hasPgid call.childPgid)
           else
             ExecPlan.exact exitTwo
         | none => ExecPlan.exact exitTwo
@@ -618,6 +702,8 @@ private structure RandFixtures where
   symDirSlash : ByteArray
   symLongSeg : ByteArray
   symMissing : ByteArray
+  pgidAliveFifo : ByteArray
+  pgidStopFifo : ByteArray
 
 private def checkPureModel : IO Unit := do
   let dPath : AbsPath := ⟨[b "tmp", b "d"]⟩
@@ -1230,6 +1316,158 @@ private def checkPureModel : IO Unit := do
     !step pOracle wFake emFake { tdPureSpec with maxOutputBytes := some 7 }
       (.error .outputTooLarge) envTouchOk.1
 
+  assertTrue "pure parseFirstDec space" (parseFirstDec? (b "42 42") == some 42)
+  assertTrue "pure parseFirstDec missing space" (parseFirstDec? (b "42") == none)
+  assertTrue "pure parseFirstDec leading space" (parseFirstDec? (b " 42") == none)
+  assertTrue "pure parseFirstDec empty" (parseFirstDec? (b "") == none)
+  assertTrue "pure parseFirstDec non-digit" (parseFirstDec? (b "abc 42") == none)
+
+  let emptySelf5 : ProcsState := { self := 5, table := {} }
+  assertTrue "pure isFreshGroup rejects self on empty table" (!emptySelf5.isFreshGroup 5)
+  let selfProc5 : Proc := { cwd := dPath, env := #[⟨b "K", b "V"⟩], pgid := 9 }
+  let collTable : Std.HashMap Pid Proc :=
+    (({} : Std.HashMap Pid Proc).insert 5 selfProc5)
+      |>.insert 7 { pgid := 7 }
+      |>.insert 10 { pgid := 20 }
+  let psColl : ProcsState := { self := 5, table := collTable }
+  let cpid := psColl.nextFreshPid
+  assertTrue "pure nextFreshPid exceeds keys and pgids" (cpid == 21 && psColl.isFreshGroup cpid)
+  let wColl : World := { wFake with procs := psColl }
+  checkValid "pure wColl" (wColl, emFake)
+  let loadNotExec : ChildOracle := fun _ => .loadErr [.notExecutable]
+  for badPid in #[0, 1, 5, 7, 9, 10, 20] do
+    assertTrue s!"pure bad childPid {badPid} rejected on pre-validation" <|
+      !step rejectOracle wColl emFake { program := b "relative" } (.error .invalidInput) wColl badPid
+    assertTrue s!"pure bad childPid {badPid} rejected on pre-exec missing" <|
+      !step rejectOracle wColl emFake { program := b "/bin/missing" } (.error .notFound) wColl badPid
+    assertTrue s!"pure bad childPid {badPid} rejected on loadErr" <|
+      !step loadNotExec wColl emFake { program := b "/bin/p" } (.error .notExecutable) wColl badPid
+    assertTrue s!"pure bad childPid {badPid} rejected on exec ok" <|
+      !step okOracle wColl emFake { program := b "/bin/p" } (.ok okRes) wColl badPid
+    assertTrue s!"pure bad childPid {badPid} rejected on exec outputTooLarge" <|
+      !step alwaysTooLargeOracle wColl emFake { program := b "/bin/p", maxOutputBytes := some 0 }
+        (.error .outputTooLarge) wColl badPid
+  assertTrue "pure fresh childPid accepted on pre-validation" <|
+    step rejectOracle wColl emFake { program := b "relative" } (.error .invalidInput) wColl cpid
+  assertTrue "pure fresh childPid accepted on pre-exec missing" <|
+    step rejectOracle wColl emFake { program := b "/bin/missing" } (.error .notFound) wColl cpid
+  assertTrue "pure fresh childPid accepted on loadErr" <|
+    step loadNotExec wColl emFake { program := b "/bin/p" } (.error .notExecutable) wColl cpid
+  assertTrue "pure fresh childPid preserves preexisting proc 7 on outputTooLarge" <|
+    step alwaysTooLargeOracle wColl emFake { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wColl cpid
+
+  let wBadPgid : World := {
+    wColl with
+    procs := { psColl with table := psColl.table.insert 5 { selfProc5 with pgid := 11 } }
+  }
+  assertTrue "pure externalStep rejects self.pgid change" (!World.externalStep wColl wBadPgid)
+  assertTrue "pure ok rejects self.pgid change" <|
+    !step okOracle wColl emFake { program := b "/bin/p" } (.ok okRes) wBadPgid cpid
+  assertTrue "pure outputTooLarge rejects self.pgid change" <|
+    !step alwaysTooLargeOracle wColl emFake { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wBadPgid cpid
+
+  let wUnreaped : World := {
+    wColl with
+    procs := { psColl with table := psColl.table.insert cpid { pgid := cpid } }
+  }
+  let wUnreapedEsc : World := {
+    wColl with
+    procs := { psColl with table := psColl.table.insert cpid { pgid := cpid + 5 } }
+  }
+  assertTrue "pure unreaped direct child rejected on ok" <|
+    !step okOracle wColl emFake { program := b "/bin/p" } (.ok okRes) wUnreaped cpid
+  assertTrue "pure unreaped escaped direct child rejected on ok" <|
+    !step okOracle wColl emFake { program := b "/bin/p" } (.ok okRes) wUnreapedEsc cpid
+  assertTrue "pure unreaped direct child rejected on outputTooLarge" <|
+    !step alwaysTooLargeOracle wColl emFake { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wUnreaped cpid
+  assertTrue "pure unreaped escaped direct child rejected on outputTooLarge" <|
+    !step alwaysTooLargeOracle wColl emFake { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wUnreapedEsc cpid
+
+  let wGc := withGcProc wColl cpid
+  let wEscaped : World := {
+    wColl with
+    procs := { psColl with table := psColl.table.insert (cpid + 1) { pgid := cpid + 1 } }
+  }
+  assertTrue "pure surviving child pgid accepted on ok" <|
+    step okOracle wColl emFake { program := b "/bin/p" } (.ok okRes) wGc cpid
+  assertTrue "pure surviving child pgid rejected on outputTooLarge" <|
+    !step alwaysTooLargeOracle wColl emFake { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wGc cpid
+  assertTrue "pure escaped pgid accepted on outputTooLarge" <|
+    step alwaysTooLargeOracle wColl emFake { program := b "/bin/p", maxOutputBytes := some 0 }
+      (.error .outputTooLarge) wEscaped cpid
+
+  let parentPgidOracle : ChildOracle := fun call =>
+    if call.procs.selfProc?.map (·.pgid) == some 9 &&
+        call.childPgid == call.childPid && call.childPgid != 9 then
+      ExecPlan.exact okRes
+    else
+      .exec fun _ _ => false
+  assertTrue "pure oracle observes parent pgid distinct from childPgid" <|
+    step parentPgidOracle wColl emFake { program := b "/bin/p" } (.ok okRes) wColl cpid
+
+  let pgidPureSpec : RunSpec := { program := b "/bin/p", args := #[b "pgid"] }
+  assertTrue "pure pgid oracle accepts cpid cpid" <|
+    step pOracle wColl emFake pgidPureSpec
+      (.ok { emptyOk with stdout := b s!"{cpid} {cpid}" }) wColl cpid
+  assertTrue "pure pgid oracle rejects cpid parentPgid" <|
+    !step pOracle wColl emFake pgidPureSpec
+      (.ok { emptyOk with stdout := b s!"{cpid} 9" }) wColl cpid
+  assertTrue "pure pgid oracle extra arg exit 2" <|
+    step pOracle wColl emFake { program := b "/bin/p", args := #[b "pgid", b "extra"] }
+      (.ok exitTwo) wColl cpid
+
+  let floodPureSpec : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "gc_flood_fifo", b "/tmp/d/f", b "30000", b "0"]
+  }
+  assertTrue "pure gc_flood_fifo exit 3 accepts clean procs" <|
+    step pOracle wColl emFake floodPureSpec (.ok exitThree) wColl cpid
+  assertTrue "pure gc_flood_fifo exit 3 rejects surviving pgid" <|
+    !step pOracle wColl emFake floodPureSpec (.ok exitThree) wGc cpid
+
+  let fifoStopPath : AbsPath := ⟨[b "tmp", b "d", b "stop_fifo"]⟩
+  let regStopPath : AbsPath := ⟨[b "tmp", b "d", b "stop_reg"]⟩
+  let emWithFifo : ExecMeta := {
+    emFake with
+    fs := {
+      emFake.fs with
+      others := emFake.fs.others.insert fifoStopPath ⟨.fifo, 0o600⟩
+      owners := emFake.fs.owners.insert fifoStopPath (1000, 1000)
+    }
+  }
+  let (wBg, emBg) := setNode (wColl, emWithFifo) regStopPath (.file ByteArray.empty 0o600) (1000, 1000)
+  checkValid "pure wBg" (wBg, emBg)
+  let wBgGc := withGcProc wBg cpid
+  let bgTrackedSpec : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "gc_bg_fifo", b "/tmp/d/a", b "/tmp/d/stop_fifo", b "/tmp/d/m", b "30000"]
+  }
+  assertTrue "pure gc_bg_fifo tracked ok accepts surviving pgid" <|
+    step pOracle wBg emBg bgTrackedSpec (.ok emptyOk) wBgGc cpid
+  assertTrue "pure gc_bg_fifo tracked ok rejects missing pgid" <|
+    !step pOracle wBg emBg bgTrackedSpec (.ok emptyOk) wBg cpid
+  assertTrue "pure gc_bg_fifo tracked exit 3 accepts missing pgid" <|
+    step pOracle wBg emBg bgTrackedSpec (.ok exitThree) wBg cpid
+  assertTrue "pure gc_bg_fifo tracked exit 3 rejects surviving pgid" <|
+    !step pOracle wBg emBg bgTrackedSpec (.ok exitThree) wBgGc cpid
+  let bgZeroSpec : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "gc_bg_fifo", b "/tmp/d/a", b "/tmp/d/stop_fifo", b "/tmp/d/m", b "0"]
+  }
+  assertTrue "pure gc_bg_fifo ms=0 allows missing pgid" <|
+    step pOracle wBg emBg bgZeroSpec (.ok emptyOk) wBg cpid
+  let bgRegSpec : RunSpec := {
+    program := b "/bin/p"
+    args := #[b "gc_bg_fifo", b "/tmp/d/a", b "/tmp/d/stop_reg", b "/tmp/d/m", b "30000"]
+  }
+  assertTrue "pure gc_bg_fifo regular stop file allows missing pgid" <|
+    step pOracle wBg emBg bgRegSpec (.ok emptyOk) wBg cpid
+
 private def packSizes (tag : String) (chunkSz overhead rem : Nat) : IO (Array Nat) := do
   let step := chunkSz + overhead
   assertTrue s!"{tag}: rem >= overhead" (rem >= overhead)
@@ -1368,59 +1606,54 @@ private def checkDirectedMaxOutput (probe : ByteArray) (oracle : ChildOracle)
   pure env
 
 private def checkDirectedPgid (probe : ByteArray) (oracle : ChildOracle) (tmpDir : ByteArray)
-    (env0 : Env) : IO Env := do
+    (env0 : Env) : IO (Env × ByteArray × ByteArray) := do
   let mut env := env0
-  let floodFifo := joinPath tmpDir (b "pgid_flood_fifo")
   let aliveFifo := joinPath tmpDir (b "pgid_alive_fifo")
   let stopFifo := joinPath tmpDir (b "pgid_stop_fifo")
   let marker := joinPath tmpDir (b "pgid_bg_marker")
-  env ← trackMkfifo "mkfifo pgid flood" env floodFifo 0o600
   env ← trackMkfifo "mkfifo pgid alive" env aliveFifo 0o600
   env ← trackMkfifo "mkfifo pgid stop" env stopFifo 0o600
 
+  let pgidSpec : RunSpec := { program := probe, args := #[b "pgid"] }
+  let pgidOut ← run pgidSpec
+  assertTrue "pgid ok" (pgidOut matches .ok _)
+  let pgidCpid := match pgidOut with
+    | .ok r => (parseFirstDec? r.stdout).getD env.1.procs.nextFreshPid
+    | .error _ => env.1.procs.nextFreshPid
+  expectStep "pgid" oracle env pgidSpec pgidOut env.1 pgidCpid
+  let pgidExtraSpec : RunSpec := { program := probe, args := #[b "pgid", b "extra"] }
+  let pgidExtraOut ← run pgidExtraSpec
+  assertTrue "pgid extra exit 2"
+    (match pgidExtraOut with | .ok r => r == exitTwo | .error _ => false)
+  expectStep "pgid extra" oracle env pgidExtraSpec pgidExtraOut
+
   for lbl in #["0", "1"] do
-    let rfd ← rawOpenFifo floodFifo false
-    try
-      assertTrue s!"gc_flood_fifo pe={lbl} pre eof false" (!(← rawReadEof rfd))
-      let sp : RunSpec := {
-        program := probe
-        args := #[b "gc_flood_fifo", floodFifo, b "30000", b lbl]
-        maxOutputBytes := some 16
-      }
-      let out ← run sp
-      assertTrue s!"gc_flood_fifo pe={lbl} outputTooLarge" (out matches .error .outputTooLarge)
-      expectStep s!"gc_flood_fifo pe={lbl}" oracle env sp out
-      assertTrue s!"gc_flood_fifo pe={lbl} fifo eof" (← waitFifoEof rfd)
-    finally
-      rawCloseFd rfd
+    runGcFloodCase s!"gc_flood_fifo pe={lbl}" probe oracle env aliveFifo lbl 16
 
-  let aliveFd ← rawOpenFifo aliveFifo false
+  runGcBgCase "gc_bg_fifo" probe oracle env aliveFifo stopFifo marker none
+
+  let regStop := joinPath tmpDir (b "pgid_reg")
+  let regMarker := joinPath tmpDir (b "pgid_reg_marker")
+  env ← trackWriteFile "write pgid_reg" env regStop ByteArray.empty
+  env ← trackChmod "chmod pgid_reg" env regStop 0o600
+  let regAliveFd ← rawOpenFifo aliveFifo false
   try
-    assertTrue "gc_bg_fifo pre eof false" (!(← rawReadEof aliveFd))
-    let stopFd ← rawOpenFifo stopFifo true
-    try
-      let bgSpec : RunSpec := {
-        program := probe
-        args := #[b "gc_bg_fifo", aliveFifo, stopFifo, marker, b "30000"]
-        maxOutputBytes := none
-      }
-      let bgOut ← run bgSpec
-      assertEmptyOk "gc_bg_fifo" bgOut
-      expectStep "gc_bg_fifo" oracle env bgSpec bgOut
-    finally
-      rawCloseFd stopFd
-    assertTrue "gc_bg_fifo alive fifo eof" (← waitFifoEof aliveFd)
-    assertTrue "gc_bg_fifo marker empty file"
-      ((← fsOk "lstat gc_bg_fifo marker" (LeanSwe.Io.Fs.lstat marker)) matches .file 0 _)
-    fsOk "unlink gc_bg_fifo marker" (LeanSwe.Io.Fs.unlink marker)
+    assertTrue "gc_bg_fifo reg pre eof false" (!(← rawReadEof regAliveFd))
+    let regSpec : RunSpec := {
+      program := probe
+      args := #[b "gc_bg_fifo", aliveFifo, regStop, regMarker, b "30000"]
+      maxOutputBytes := none
+    }
+    let regOut ← run regSpec
+    assertEmptyOk "gc_bg_fifo reg" regOut
+    expectStep "gc_bg_fifo reg" oracle env regSpec regOut env.1
+    assertTrue "gc_bg_fifo reg alive fifo eof" (← waitFifoEof regAliveFd)
+    assertTrue "gc_bg_fifo reg no marker"
+      ((← LeanSwe.Io.Fs.lstat regMarker) matches .error .notFound)
   finally
-    rawCloseFd aliveFd
+    rawCloseFd regAliveFd
+  env ← trackUnlink "unlink pgid_reg" env regStop
 
-  env ← trackUnlink "unlink pgid flood" env floodFifo
-  env ← trackUnlink "unlink pgid alive" env aliveFifo
-  env ← trackUnlink "unlink pgid stop" env stopFifo
-
-  let exitThree : RunResult := { emptyOk with status := .exited 3 }
   let missing := joinPath tmpDir (b "pgid_missing_fifo")
   let unopenMarker := joinPath tmpDir (b "pgid_unopen_marker")
   let unopenCases : Array (String × Array ByteArray) := #[
@@ -1454,7 +1687,7 @@ private def checkDirectedPgid (probe : ByteArray) (oracle : ChildOracle) (tmpDir
     assertTrue s!"{lbl} no fresh file"
       ((← LeanSwe.Io.Fs.lstat fresh) matches .error .notFound)
 
-  pure env
+  pure (env, aliveFifo, stopFifo)
 
 private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle : ChildOracle)
     (tmpDir noPermDir parentCwd : ByteArray) (env0 : Env) (dacMatch : Bool) :
@@ -1928,7 +2161,8 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
     (!step oracle env.1 env.2 touchSpec touchOut { env.1 with fs := FsState.empty })
   env ← trackUnlink "unlink touched" envTouched touchFile
   env ← checkDirectedMaxOutput probe oracle tmpDir noExecFile pat arg4m env
-  env ← checkDirectedPgid probe oracle tmpDir env
+  let (envPgid, pgidAliveFifo, pgidStopFifo) ← checkDirectedPgid probe oracle tmpDir env
+  env := envPgid
   let fx : RandFixtures := {
     tmpDir
     subDir
@@ -1950,6 +2184,8 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
     symDirSlash
     symLongSeg
     symMissing
+    pgidAliveFifo
+    pgidStopFifo
   }
   pure (env, fx)
 
@@ -2046,7 +2282,7 @@ private def resolvedCwdLen? (env : Env) (cwdOpt : Option ByteArray) : Option Nat
 
 private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : ChildOracle)
     (fx : RandFixtures) (dacMatch tmpCwdValid : Bool) (env : Env) : IO Rng := do
-  let (kind, rng) := rng.nextNat 10
+  let (kind, rng) := rng.nextNat 12
   match kind with
   | 0 =>
     let (n, rng) := rng.nextRange 0 8192
@@ -2123,6 +2359,30 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
     let sp := { sp0 with maxOutputBytes }
     expectStep s!"rand[{idx}] invalid" rejectOracle env sp (← run sp)
     pure rng
+  | 8 =>
+    let (maxOutputBytes, rng) := rng.choose #[none, some 0, some 1, some 2, some 64] none
+    let sp : RunSpec := { program := probe, args := #[b "pgid"], maxOutputBytes }
+    let out ← run sp
+    let cpid := match out with
+      | .ok r => (parseFirstDec? r.stdout).getD env.1.procs.nextFreshPid
+      | .error _ => env.1.procs.nextFreshPid
+    expectStep s!"rand[{idx}] pgid" oracle env sp out env.1 cpid
+    pure rng
+  | 9 =>
+    let (isFlood, rng) := rng.nextBool
+    if isFlood then
+      let (peBit, rng) := rng.nextBool
+      let pe := if peBit then "1" else "0"
+      let (capNat, rng) := rng.nextRange 0 64
+      runGcFloodCase s!"rand[{idx}] gc_flood_fifo pe={pe}" probe oracle env
+        fx.pgidAliveFifo pe capNat.toUInt64
+      pure rng
+    else
+      let (cap, rng) := rng.choose #[none, some 0, some 64] none
+      let marker := joinPath fx.tmpDir (b "pgid_rand_marker")
+      runGcBgCase s!"rand[{idx}] gc_bg_fifo" probe oracle env
+        fx.pgidAliveFifo fx.pgidStopFifo marker cap
+      pure rng
   | _ =>
     let isRoot := env.2.fs.euid == 0
     let baseCwdPool : Array (Option ByteArray × Bool) := #[
@@ -2199,12 +2459,14 @@ private def initProbeEnv (probePath : System.FilePath) : IO ProbeInit := do
   let (probeMode, probeUid, probeGid) ← requireLstatMeta "probe" probe
   let parentCwd ← fsOk "parent cwd" LeanSwe.Io.Fs.cwd
   let parentAbs ← requireCanonical "parent cwd" parentCwd
+  let (parentPid, parentPgid) ← rawGetIds
   let inhEnv ← LeanSwe.Io.EnvVars.listEnv
   let wInit : World := {
     fs := FsState.empty
-    procs := ProcsState.single 0 {
+    procs := ProcsState.single parentPid.toNat {
       cwd := parentAbs
       env := inhEnv.map fun (k, v) => ⟨k, v⟩
+      pgid := parentPgid.toNat
     }
   }
   let emInit : ExecMeta := {
