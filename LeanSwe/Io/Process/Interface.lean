@@ -13,7 +13,9 @@ bytes. When `cwd = none`, the child inherits the parent working directory withou
 (empty elements are allowed). When `env = some pairs`, each `(k, v)` requires `!k.isEmpty`, no NUL
 or `'='` (`0x3d`) byte in `k`, and no NUL byte in `v` (duplicate keys are preserved in order). When
 `env = none`, the child inherits parent `environ` entries containing `'='` at index `>= 1`,
-skipping malformed entries. Precondition: no concurrent in-process `environ` mutation during `run`.
+skipping malformed entries. Precondition: no concurrent in-process `environ` mutation or mutation of
+the caller's own process group (`setpgid(2)` or `setsid(2)` in-process, or pre-exec parent
+`setpgid(2)`) during `run`.
 
 `fork(2)` and `execve(2)` preserve the calling thread's signal mask and `SIG_IGN` dispositions
 (including the Lean runtime's startup `SIGPIPE = SIG_IGN`); caught handlers reset to `SIG_DFL`. When
@@ -71,8 +73,9 @@ error-pipe reads, `waitpid(2)` errors, and unexpected wait statuses). `kill(pid,
 signals the direct child even if it changed process groups or sessions. Descendants outside
 `PGID = pid` when `kill(-pid, SIGKILL)` runs (for example after leaving via `setpgid(2)` or
 `setsid(2)`, or being spawned while an ancestor is outside `PGID = pid`) escape group cleanup, and
-elevated-privilege (such as setuid-root) children or descendants rejecting unprivileged `SIGKILL`
-are not killed. Once `setpgid(0, 0)` detaches the child from the parent's foreground process group,
+children or descendants whose credentials (such as setuid-root, peer non-root setuid executables,
+file capabilities, or saved-set-UID switches) reject the caller's `SIGKILL` are not killed. Once
+`setpgid(0, 0)` detaches the child from the parent's foreground process group,
 terminal job-control signals (`SIGINT`, `SIGQUIT`, `SIGTSTP`) are not delivered directly and
 background `/dev/tty` access can raise `SIGTTIN`/`SIGTTOU`.
 
