@@ -54,6 +54,7 @@ structure ExecMeta where
   fs : Fs.Model.HostMeta := {}
   pageSize : Nat := 4096
   rlimStack : Option Nat := some 8388608
+  timeoutSlackNs : Nat := 10_000_000_000
   deriving Inhabited
 
 def ExecMeta.isValid (w : World) (em : ExecMeta) : Bool :=
@@ -87,12 +88,13 @@ inductive ExecPlan where
       (mayLoadErr : List ProcessError := [])
       (acceptTooLarge : Nat → World → Bool := fun _ _ => false)
       (acceptTimedOut : World → Bool := fun _ => false)
+      (maxWorkNs : Option Nat → Option Nat := fun _ => some 0)
 
 instance : Inhabited ExecPlan := ⟨.exec fun _ _ => false⟩
 
-def ExecPlan.exact (res : RunResult) : ExecPlan :=
+def ExecPlan.exact (res : RunResult) (maxWorkNs : Option Nat := some 0) : ExecPlan :=
   .exec (fun r _ => r == res) [] (fun cap _ => res.stdout.size + res.stderr.size > cap)
-    (fun _ => true)
+    (fun _ => true) (fun _ => maxWorkNs)
 
 abbrev ChildOracle := ExecCall → ExecPlan
 
@@ -169,19 +171,25 @@ processes are absent from `table`.
 
 On `.ok`, `.error .outputTooLarge`, and executable `.error .timedOut`,
 `!w'.procs.table.contains childPid` enforces that the direct child is both terminated and reaped.
+`elapsedNs` is an optional `CLOCK_MONOTONIC` span in nanoseconds bracketing `run`. Whenever
+`spec.timeoutMs = some ms` (with `deadlineNs = ms.toNat * 1_000_000`), `elapsedNs` is required
+(failing closed on `none`) and every branch enforces `elapsedNs <= deadlineNs + em.timeoutSlackNs`.
+When `spec.timeoutMs = none`, `elapsedNs` is unchecked and `.error .timedOut` is always rejected.
 Pre-validation errors never return `.error .timedOut`. Post-validation pre-exec errors (including
-`.loadErr`) preserve `worldEq w w'`, keeping `childPid` absent, and accept `.error .timedOut` when
-`spec.timeoutMs = some ms` and `elapsedNs.all (· >= ms.toNat * 1000000)`. `elapsedNs` is an
-optional `CLOCK_MONOTONIC` span in nanoseconds bracketing `run`; when `spec.timeoutMs = none`,
-`.error .timedOut` is always rejected. On `.ok`, surviving descendants in `PGID = childPid` remain
-permitted and are governed by `accept`. On `.error .outputTooLarge` and executable
+`.loadErr`) preserve `worldEq w w'`, keeping `childPid` absent, and accept `.error .timedOut` only
+when `spec.timeoutMs = some ms`, `ms.toNat * 1_000_000 <= em.timeoutSlackNs`, and
+`elapsedNs.any (· >= ms.toNat * 1_000_000)`. On `.ok`, surviving descendants in `PGID = childPid`
+remain permitted and are governed by `accept`. On `.error .outputTooLarge` and executable
 `.error .timedOut`, `!w'.procs.hasLivePgid childPid` enforces that no live process remains in
 `PGID = childPid`, while permitting already-terminated zombie descendants (`zombie = true`)
 awaiting reaping, whether held by a parent that escaped `PGID = childPid` or reparented to PID `1`
 or a subreaper before reaping. Executable `.error .timedOut` additionally requires
-`World.externalStep w w'` and `acceptTimedOut w'`; because a timeout can fire before the child
-mutates external state (including before `execve(2)` completes), executable `acceptTimedOut` must
-allow unchanged `w`.
+`maxWorkNs (spec.maxOutputBytes.map UInt64.toNat)` to be `none` or `some workNs` with
+`deadlineNs <= workNs + em.timeoutSlackNs`, `elapsedNs.any (· >= deadlineNs)`,
+`World.externalStep w w'`, and `acceptTimedOut w'`. `ExecPlan.exec.maxWorkNs` defaults to
+`fun _ => some 0` (fail closed); return `none` for children with unbounded work. Because a timeout
+can fire before the child mutates external state (including before `execve(2)` completes),
+executable `acceptTimedOut` must allow unchanged `w`.
 
 Boundary assumptions:
 1. Caller `pgid` stability (`World.externalStep` and `step`): no concurrent mutation of the
@@ -201,20 +209,47 @@ Boundary assumptions:
    file capabilities, or saved-set-UID switches) or host/LSM/seccomp/ptrace policy rejecting the
    caller's `SIGKILL`, and `w'.procs.table` is observed after `SIGKILL`-queued tasks finish
    termination (becoming reaped or `zombie = true`, excluding tasks hung indefinitely in
-   uninterruptible sleep on host faults). -/
+   uninterruptible sleep on host faults).
+5. Bounded host overhead and timer slack: whenever `spec.timeoutMs = some ms`
+   (`deadlineNs = ms.toNat * 1_000_000`), both bounds hold within `em.timeoutSlackNs` nanoseconds:
+   (a) Deadline response (all outcomes, including `maxWorkNs = none`, `workNs > deadlineNs`, and
+   pre-validation errors): total elapsed time satisfies `elapsedNs <= deadlineNs + em.timeoutSlackNs`.
+   (b) Completion progress (pre-exec errors, `.loadErr`, and `.exec` calls where `maxWorkNs`
+   returns `some workNs`): total overhead beyond `0` (pre-exec/`.loadErr`) or `workNs` is at most
+   `em.timeoutSlackNs`, so calls with `deadlineNs > workNs + em.timeoutSlackNs` finish before the
+   deadline and do not return `.error .timedOut`.
+   Overhead encompasses specification validation, argument, environment, and `stdin` allocation and
+   copying (including alternative implementations that copy `spec.stdin`), pipe and descriptor
+   setup/duplication/closing, `fork(2)`/`chdir(2)`/`execve(2)`, `pidfd_open(2)`, signal-mask and
+   pending-signal operations, external monotonic clock bracketing, kernel timer slack and
+   coalescing (`PR_SET_TIMERSLACK`, `ppoll(2)` accuracy estimation, and inherited child timer
+   slack), scheduling preemption, in-loop pipe reads/writes and `EINTR` retries, output buffer
+   growth, post-deadline pipe draining, post-loop buffer copy-out and deallocation,
+   `SIGKILL`+`waitpid(2)` teardown, and bounded child setup, polling (such as reparent waits), and
+   I/O absorbed into `workNs = 0` by the oracle. Intentionally unmodeled: non-timeout latency
+   strictly below `deadlineNs + em.timeoutSlackNs`, `timeoutMs = none` latency, and partial
+   side-effect milestone timing when `workNs > deadlineNs`. -/
 def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
     (out : Except ProcessError RunResult) (w' : World)
     (childPid : Pid := w.procs.nextFreshPid) (elapsedNs : Option Nat := none) : Bool :=
-  let timedOutAllowed : Bool :=
+  let withinDeadline : Bool :=
+    match spec.timeoutMs with
+    | none => true
+    | some ms => elapsedNs.any (· <= ms.toNat * 1000000 + em.timeoutSlackNs)
+  let timedOutAllowed (maxWorkNs : Option Nat) : Bool :=
     match spec.timeoutMs with
     | none => false
-    | some ms => elapsedNs.all (· >= ms.toNat * 1000000)
+    | some ms =>
+      let deadlineNs := ms.toNat * 1000000
+      maxWorkNs.all (deadlineNs <= · + em.timeoutSlackNs) &&
+        elapsedNs.any (· >= deadlineNs)
   let acceptErr (allowed : List ProcessError) (allowTimeout : Bool := false) : Bool :=
     worldEq w w' && match out with
-      | .error .timedOut => allowTimeout && timedOutAllowed
+      | .error .timedOut => allowTimeout && timedOutAllowed (some 0)
       | .error e => e != .outputTooLarge && allowed.contains e
       | .ok _ => false
-  if !w.isValid || !w'.isValid || !em.isValid w || !w.procs.isFreshGroup childPid then false
+  if !w.isValid || !w'.isValid || !em.isValid w || !w.procs.isFreshGroup childPid ||
+      !withinDeadline then false
   else match w.procs.selfProc? with
     | none => false
     | some self =>
@@ -276,7 +311,7 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                   }
                   match oracle call with
                   | .loadErr allowed => acceptErr (mergeErrs allowed mayExec) true
-                  | .exec accept mayLoad acceptTooLarge acceptTimedOut =>
+                  | .exec accept mayLoad acceptTooLarge acceptTimedOut maxWorkNs =>
                     match out with
                     | .error .outputTooLarge =>
                       match spec.maxOutputBytes with
@@ -285,7 +320,7 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                         !w'.procs.table.contains childPid && !w'.procs.hasLivePgid childPid &&
                           World.externalStep w w' && acceptTooLarge cap.toNat w'
                     | .error .timedOut =>
-                      timedOutAllowed &&
+                      timedOutAllowed (maxWorkNs (spec.maxOutputBytes.map UInt64.toNat)) &&
                         !w'.procs.table.contains childPid && !w'.procs.hasLivePgid childPid &&
                         World.externalStep w w' && acceptTimedOut w'
                     | .error _ => acceptErr (mergeErrs mayExec mayLoad)
