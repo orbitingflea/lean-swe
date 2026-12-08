@@ -16,12 +16,11 @@ Invalid paths or targets return `.error .invalidInput` with unchanged filesystem
 resolution allows at most `40` total symbolic link expansions per path argument (`rename` enforces
 this limit independently on `src` and `dst`); exceeding `40` expansions returns
 `.error .symlinkLoop`. Permission checks follow effective UID, effective GID, supplementary groups,
-and host `fs.protected_symlinks` (enforced on trailing symlink expansion, and permitted to deny
-non-trailing or parent symlink expansion), `fs.protected_regular`, and `fs.protected_fifos` sysctls
-(`writeFile` opens with `O_CREAT`, applying sticky-directory open restrictions to existing entries,
-including non-FIFO special files in world-writable sticky directories even when
-`fs.protected_fifos = 0`). When multiple modeled error conditions hold simultaneously on an
-operation, any applicable `FsError` may be returned without a fixed check order.
+and the host `fs.protected_symlinks` sysctl (enforced on trailing symlink expansion, and permitted
+to deny non-trailing or parent symlink expansion). `writeFile` opens existing entries without
+`O_CREAT` and falls back to `O_CREAT` on `ENOENT`. When multiple modeled error conditions hold
+simultaneously on an operation, any applicable `FsError` may be returned without a fixed check
+order.
 
 Modeled outcomes return `Except FsError`. Fatal host, quota, mount, and link-limit errors
 (`ENOMEM`, `ENOSPC`, `EDQUOT`, `EIO`, `EMFILE`, `ENFILE`, `EFAULT`, `EROFS`, `ETXTBSY`, `EFBIG`,
@@ -35,9 +34,8 @@ filesystems with symlink target limits below `4095` bytes (such as XFS or `fscry
 swapfiles, POSIX ACLs, SELinux or LSM policies, unmapped user-namespace IDs, immutable or
 append-only flags, `RLIMIT_FSIZE`, mount flags (`nosuid`, `noexec`, `nodev`, `nosymfollow`, `ro`,
 `grpid`, `bsdgroups`), advisory locks, working directories unreachable from the process root
-(`chroot` or mount-namespace boundaries), overmounted working directories or ancestors, concurrent
-external filesystem mutations during multi-syscall `>= 4096`-byte `cwd` walks, recursive tree
-operations, atomic temp-rename writes, and streaming file descriptors.
+(`chroot` or mount-namespace boundaries), overmounted working directories or ancestors, recursive
+tree operations, atomic temp-rename writes, and streaming file descriptors.
 
 Known side effects: `writeFile` opening a reader-held FIFO delivers EOF when rejected via `fstat`
 and closed; `readFile` opening a writer-held FIFO triggers `EPIPE` or `SIGPIPE` on the writer's
@@ -87,10 +85,9 @@ private opaque rawReadLink (path : @& ByteArray) : IO (Except FsError ByteArray)
 @[extern "leanswe_fs_chmod"]
 private opaque rawChmod (path : @& ByteArray) (mode : UInt32) : IO (Except FsError Unit)
 
-/-- Return raw absolute path bytes of the process working directory, including paths `>= 4096`
-bytes when retrievable. Returns `.error .notFound` if removed, `.error .permissionDenied` if
-walking an unreadable or unsearchable ancestor or unsearchable working directory is denied, and
-`.error .invalidInput` if a path of `4096` bytes or more fails with `ENAMETOOLONG`. -/
+/-- Return canonical absolute path bytes of the process working directory when shorter than `4096`
+bytes. Returns `.error .notFound` if removed, and `.error .invalidInput` if `4096` bytes or
+longer. -/
 def cwd : IO (Except FsError ByteArray) := rawCwd
 
 /-- Read the full contents of the regular file at canonical absolute `path`. -/

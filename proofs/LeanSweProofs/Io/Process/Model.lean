@@ -123,16 +123,14 @@ private def mapFsErrs (es : List FsError) : List ProcessError :=
     | some pe => pushErr acc pe
     | none => acc
 
-private def failWith (w : World) (m : Fs.Model.HostMeta) (req : Std.HashMap AbsPath UInt32)
-    (must : List FsError) (may : List ProcessError) : List ProcessError :=
-  mergeErrs (mapFsErrs (Fs.Model.flushPerms w m req must)) may
+private def failWith (must : List FsError) (may : List ProcessError) : List ProcessError :=
+  mergeErrs (mapFsErrs must) may
 
 private def mayProtErrs (mp : Bool) : List ProcessError :=
   if mp then [.permissionDenied] else []
 
 private inductive ResolveFollowRes where
-  | ok (target : AbsPath) (trail : Bool) (req : Std.HashMap AbsPath UInt32)
-      (may : List ProcessError)
+  | ok (target : AbsPath) (trail : Bool) (may : List ProcessError)
   | fail (allowed : List ProcessError)
 
 private def resolveFollow (w : World) (m : Fs.Model.HostMeta) (raw : ByteArray) :
@@ -141,9 +139,9 @@ private def resolveFollow (w : World) (m : Fs.Model.HostMeta) (raw : ByteArray) 
   | none => .fail [.invalidInput]
   | some p =>
     match Fs.Model.resolvePath w m p .followFinal with
-    | .err errs _ req mp => .fail (failWith w m req errs (mayProtErrs mp))
-    | .missing _ _ _ req mp => .fail (failWith w m req [.notFound] (mayProtErrs mp))
-    | .found target trail req mp => .ok target trail req (mayProtErrs mp)
+    | .err errs _ mp => .fail (failWith errs (mayProtErrs mp))
+    | .missing _ _ _ mp => .fail (failWith [.notFound] (mayProtErrs mp))
+    | .found target trail mp => .ok target trail (mayProtErrs mp)
 
 def mayBeTooBig (em : ExecMeta) (spec : RunSpec) (effEnv : Array EnvEntry) : Bool :=
   let progNul := spec.program.size + 1
@@ -262,13 +260,13 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
           | some raw =>
             match resolveFollow w em.fs raw with
             | .fail allowed => .error allowed
-            | .ok target _ req may =>
-              match Fs.Model.expectDir w em.fs target req with
-              | .err e req' => .error (failWith w em.fs req' [e] may)
-              | .ok _ req' =>
-                let must := mapFsErrs (Fs.Model.flushPerms w em.fs req' [])
-                if !must.isEmpty then .error (mergeErrs must may)
-                else .ok (target, { em with fs := { em.fs with cwd := .alive } }, may)
+            | .ok target _ may =>
+              match Fs.Model.expectDir w em.fs target with
+              | .err e => .error (failWith [e] may)
+              | .ok _ =>
+                .ok (target,
+                  { em with fs := { em.fs with deadCwds := em.fs.deadCwds.erase w.procs.self } },
+                  may)
         match chdirRes with
         | .error allowed => acceptErr allowed true
         | .ok (childCwd, childHost, may1) =>
@@ -277,10 +275,10 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
             if mayBeTooBig em spec effEnv then [.invalidInput] else []
           match resolveFollow w em.fs spec.program with
           | .fail allowed => acceptErr (mergeErrs (mergeErrs allowed may1) bigMay) true
-          | .ok target trail req may2 =>
+          | .ok target trail may2 =>
             let mayExec := mergeErrs (mergeErrs may1 may2) bigMay
             let failProg (es : List FsError) : Bool :=
-              acceptErr (failWith w em.fs req es mayExec) true
+              acceptErr (failWith es mayExec) true
             match w.fs.nodes.get? target with
             | some (.file data mode) =>
               if trail then failProg [.notDir]
@@ -288,10 +286,7 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                 let denied :=
                   if Fs.Model.isPrivileged em.fs then (mode &&& 0o111) == 0
                   else Fs.Model.permDenied em.fs target mode 1
-                let must := mapFsErrs (Fs.Model.flushPerms w em.fs req
-                  (if denied then [.permissionDenied] else []))
-                if !must.isEmpty then
-                  acceptErr (mergeErrs must mayExec) true
+                if denied then failProg [.permissionDenied]
                 else if data.isEmpty then
                   acceptErr (pushErr mayExec .notExecutable) true
                 else
