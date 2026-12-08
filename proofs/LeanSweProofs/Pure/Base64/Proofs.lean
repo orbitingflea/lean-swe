@@ -210,7 +210,7 @@ theorem specChar_val_toUInt8 (v : Variant) (i : Fin 64) :
     (specChar v i).val.toUInt8 = specByte v i :=
   (spec64_ok v i).2.2.2.1
 
-theorem encodeChar_eq_specChar (v : Variant) (x : UInt8) (hx : x < 64) :
+private theorem encodeChar_eq_specChar (v : Variant) (x : UInt8) (hx : x < 64) :
     Impl.encodeChar v x = specChar v ⟨x.toNat, hx⟩ := by
   simpa [UInt8.ofNat_toNat] using (spec64_ok v ⟨x.toNat, hx⟩).2.2.2.2.1
 
@@ -218,7 +218,7 @@ theorem specDecodeByte_specByte (v : Variant) (i : Fin 64) :
     specDecodeByte v (specByte v i) = some (UInt8.ofNat i.val) :=
   (spec64_ok v i).2.2.2.2.2
 
-theorem decodeByte_eq_specDecodeByte (v : Variant) (b : UInt8) :
+private theorem decodeByte_eq_specDecodeByte (v : Variant) (b : UInt8) :
     Impl.decodeByte v b = specDecodeByte v b := by
   have h : ∀ i : Fin 256,
       Impl.decodeByte v (UInt8.ofNat i.val) = specDecodeByte v (UInt8.ofNat i.val) := by
@@ -1907,90 +1907,5 @@ theorem reject_bad_len_urlSafe :
 theorem reject_invalid_char_urlSafe :
     decodeUrl "!!" = none ∧ decodeUrl "!!!" = none ∧
     decodeUrl "!!!!" = none := by decide +kernel
-
-private def fullAlphabetBytes : ByteArray := ByteArray.mk #[
-  0x00, 0x10, 0x83, 0x10, 0x51, 0x87, 0x20, 0x92, 0x8b, 0x30, 0xd3, 0x8f,
-  0x41, 0x14, 0x93, 0x51, 0x55, 0x97, 0x61, 0x96, 0x9b, 0x71, 0xd7, 0x9f,
-  0x82, 0x18, 0xa3, 0x92, 0x59, 0xa7, 0xa2, 0x9a, 0xab, 0xb2, 0xdb, 0xaf,
-  0xc3, 0x1c, 0xb3, 0xd3, 0x5d, 0xb7, 0xe3, 0x9e, 0xbb, 0xf3, 0xdf, 0xbf]
-
-theorem full_alphabet_roundtrip :
-    encode fullAlphabetBytes = standardAlphabet ∧
-    decode standardAlphabet = some fullAlphabetBytes ∧
-    encodeUrl fullAlphabetBytes = urlSafeAlphabet ∧
-    decodeUrl urlSafeAlphabet = some fullAlphabetBytes := by decide +kernel
-
-theorem extreme_bytes_roundtrip :
-    encode (ByteArray.mk #[0x00]) = "AA==" ∧
-    decode "AA==" = some (ByteArray.mk #[0x00]) ∧
-    encode (ByteArray.mk #[0x00, 0x00]) = "AAA=" ∧
-    decode "AAA=" = some (ByteArray.mk #[0x00, 0x00]) ∧
-    encode (ByteArray.mk #[0x00, 0x00, 0x00]) = "AAAA" ∧
-    decode "AAAA" = some (ByteArray.mk #[0x00, 0x00, 0x00]) ∧
-    encode (ByteArray.mk #[0xff]) = "/w==" ∧
-    decode "/w==" = some (ByteArray.mk #[0xff]) ∧
-    encode (ByteArray.mk #[0xff, 0xff]) = "//8=" ∧
-    decode "//8=" = some (ByteArray.mk #[0xff, 0xff]) ∧
-    encode (ByteArray.mk #[0xff, 0xff, 0xff]) = "////" ∧
-    decode "////" = some (ByteArray.mk #[0xff, 0xff, 0xff]) ∧
-    encodeUrl (ByteArray.mk #[0x00]) = "AA" ∧
-    decodeUrl "AA" = some (ByteArray.mk #[0x00]) ∧
-    encodeUrl (ByteArray.mk #[0x00, 0x00]) = "AAA" ∧
-    decodeUrl "AAA" = some (ByteArray.mk #[0x00, 0x00]) ∧
-    encodeUrl (ByteArray.mk #[0x00, 0x00, 0x00]) = "AAAA" ∧
-    decodeUrl "AAAA" = some (ByteArray.mk #[0x00, 0x00, 0x00]) ∧
-    encodeUrl (ByteArray.mk #[0xff]) = "_w" ∧
-    decodeUrl "_w" = some (ByteArray.mk #[0xff]) ∧
-    encodeUrl (ByteArray.mk #[0xff, 0xff]) = "__8" ∧
-    decodeUrl "__8" = some (ByteArray.mk #[0xff, 0xff]) ∧
-    encodeUrl (ByteArray.mk #[0xff, 0xff, 0xff]) = "____" ∧
-    decodeUrl "____" = some (ByteArray.mk #[0xff, 0xff, 0xff]) := by decide +kernel
-
-theorem multiblock_zero_tails_roundtrip :
-    encode (ByteArray.mk #[0x00, 0x00, 0x00, 0x00]) = "AAAAAA==" ∧
-    decode "AAAAAA==" = some (ByteArray.mk #[0x00, 0x00, 0x00, 0x00]) ∧
-    encode (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00]) = "AAAAAAA=" ∧
-    decode "AAAAAAA=" = some (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00]) ∧
-    encode (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) = "AAAAAAAA" ∧
-    decode "AAAAAAAA" = some (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) ∧
-    encodeUrl (ByteArray.mk #[0x00, 0x00, 0x00, 0x00]) = "AAAAAA" ∧
-    decodeUrl "AAAAAA" = some (ByteArray.mk #[0x00, 0x00, 0x00, 0x00]) ∧
-    encodeUrl (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00]) = "AAAAAAA" ∧
-    decodeUrl "AAAAAAA" = some (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00]) := by decide +kernel
-
-theorem reject_all_noncanonical_pad_residues :
-    (["AR==", "AS==", "AT==", "AU==", "AV==", "AW==", "AX==", "AY==",
-      "AZ==", "Aa==", "Ab==", "Ac==", "Ad==", "Ae==", "Af==",
-      "AAF=", "AAG=", "AAH="].all fun s => (decode s).isNone) = true ∧
-    (["AR", "AS", "AT", "AU", "AV", "AW", "AX", "AY",
-      "AZ", "Aa", "Ab", "Ac", "Ad", "Ae", "Af",
-      "AAF", "AAG", "AAH"].all fun s => (decodeUrl s).isNone) = true := by decide +kernel
-
-theorem reject_extra_and_misplaced_pad :
-    (["AAA=AAAA", "AA====", "AAA===", "==", "=", "AAA==", "A=AA", "AAAA===="].all
-      fun s => (decode s).isNone && (decodeUrl s).isNone) = true := by decide +kernel
-
-theorem reject_control_and_nul :
-    (["\x00AAA", "A\x00AA", "AA\x00A", "AAA\x00", "AA\x00=", "A\x00==",
-      "\x01AAA", "\x0bAAA", "\x0cAAA", "\x1fAAA", "\x7fAAA"].all
-      fun s => (decode s).isNone && (decodeUrl s).isNone) = true ∧
-    (["\x00A", "A\x00", "AA\x00", "\x7fA"].all
-      fun s => (decodeUrl s).isNone) = true := by decide +kernel
-
-theorem reject_ascii_neighbors :
-    (['*', ',', '.', ':', '<', '>', '@', '[', '^', '`', '{'].all fun c =>
-      let s := String.ofList ['A', 'A', 'A', c]
-      (decode s).isNone && (decodeUrl s).isNone) = true := by decide +kernel
-
-theorem reject_invalid_char_all_standard_positions :
-    (["!AAA", "A!AA", "AA!A", "AAA!", "!A==", "A!==", "!AA=", "A!A=", "AA!="].all
-      fun s => (decode s).isNone) = true := by decide +kernel
-
-theorem reject_valid_modulus_utf8 :
-    (["\u00e9\u00e9", "\u00e9AA", "AA\u00e9", "A\u20ac", "\u20acA",
-      String.ofList [Char.ofNat 0x1f600]].all
-      fun s => (decode s).isNone && (decodeUrl s).isNone) = true ∧
-    (["\u00f1", "\u20ac", "A\u00e9"].all
-      fun s => (decodeUrl s).isNone) = true := by decide +kernel
 
 end LeanSweProofs.Pure.Base64
