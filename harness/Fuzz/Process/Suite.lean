@@ -241,7 +241,7 @@ private def trackMkfifo (tag : String) (env : Env) (path : ByteArray) (mode : UI
     em with
     fs := {
       em.fs with
-      others := em.fs.others.insert p ⟨.fifo, actual⟩
+      others := em.fs.others.insert p actual
       owners := em.fs.owners.insert p (uid, gid)
     }
   })
@@ -265,7 +265,7 @@ private def trackChdir (tag : String) (env : Env) (path : ByteArray) : IO Env :=
     env.1 with
     procs := { env.1.procs with table := env.1.procs.table.insert env.1.procs.self { proc with cwd := p } }
   }
-  let env' : Env := (w', { env.2 with fs := { env.2.fs with cwd := .alive } })
+  let env' : Env := (w', { env.2 with fs := { env.2.fs with deadCwds := env.2.fs.deadCwds.erase env.1.procs.self } })
   checkValid tag env'
   pure env'
 
@@ -511,10 +511,7 @@ private def isTrackedFifo (call : ExecCall) (raw : ByteArray) : Bool :=
   | none => false
   | some p =>
     match Fs.Model.resolvePath { fs := call.fs } call.host.fs p .followFinal with
-    | .found target false _ _ =>
-      match call.host.fs.others.get? target with
-      | some ⟨.fifo, _⟩ => true
-      | _ => false
+    | .found target false _ => call.host.fs.others.contains target
     | _ => false
 
 private def parseFirstDec? (bs : ByteArray) : Option Nat := Id.run do
@@ -851,7 +848,7 @@ private def freshCreateTarget? (call : ExecCall) (raw : ByteArray) : Option AbsP
   let base :: revPar := tp.segments.reverse | none
   let w : World := { fs := call.fs }
   match Fs.Model.resolveParent w call.host.fs revPar.reverse base with
-  | .ok par parMode base' _ false =>
+  | .ok par parMode base' false =>
     let resolved : AbsPath := ⟨par.segments ++ [base']⟩
     if !Fs.Model.permDenied call.host.fs par parMode 3 &&
         !Fs.Model.existsAt w call.host.fs resolved then
@@ -879,7 +876,7 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
         (if rendered.size <= 2097152 && call.args.size <= 4096 then some 0 else none)
     else if cmd == b "pwd" then
       let rendered := Fs.Model.renderAbsPath call.childCwd
-      if (call.host.fs.cwd matches .alive) && rendered.size < 4096 then
+      if !call.host.fs.deadCwds.contains call.procs.self && rendered.size < 4096 then
         ExecPlan.exact { emptyOk with stdout := rendered }
       else
         .exec fun _ _ => false
@@ -1765,7 +1762,7 @@ private def checkPureModel : IO Unit := do
   let okRes : RunResult := { status := .exited 0, stdout := b "ok", stderr := ByteArray.empty }
   let okOracle : ChildOracle := fun _ => ExecPlan.exact okRes
   let cwdOracle : ChildOracle := fun call =>
-    if call.childCwd == dPath && call.host.fs.cwd == .alive then ExecPlan.exact okRes
+    if call.childCwd == dPath && !call.host.fs.deadCwds.contains call.procs.self then ExecPlan.exact okRes
     else .loadErr [.invalidInput]
   assertTrue "pure cwd=none ok" <|
     step cwdOracle wNoPerm emNoPerm { program := b "/bin/p", cwd := none } (.ok okRes) wNoPerm
@@ -1783,14 +1780,14 @@ private def checkPureModel : IO Unit := do
       (.error .permissionDenied) wNoPerm
 
   let envRecreated := setNode envNoPerm dPath (.dir 0o755) (1000, 1000)
-  let deadCwd : Fs.Model.CwdState := .dead 0o000 0 0 (.live .root)
-  let emDead : ExecMeta := { envRecreated.2 with fs := { envRecreated.2.fs with cwd := deadCwd } }
+  let deadCwds : Std.HashSet Pid := ({} : Std.HashSet Pid).insert envRecreated.1.procs.self
+  let emDead : ExecMeta := { envRecreated.2 with fs := { envRecreated.2.fs with deadCwds } }
   checkValid "pure recreated dead cwd" (envRecreated.1, emDead)
   let deadCheckOracle : ChildOracle := fun call =>
-    if call.childCwd == dPath && call.host.fs.cwd == deadCwd then ExecPlan.exact okRes
+    if call.childCwd == dPath && call.host.fs.deadCwds.contains call.procs.self then ExecPlan.exact okRes
     else .exec fun _ _ => false
   let aliveCheckOracle : ChildOracle := fun call =>
-    if call.childCwd == dPath && call.host.fs.cwd == .alive then ExecPlan.exact okRes
+    if call.childCwd == dPath && !call.host.fs.deadCwds.contains call.procs.self then ExecPlan.exact okRes
     else .exec fun _ _ => false
   assertTrue "pure dead cwd preserved on cwd=none" <|
     step deadCheckOracle envRecreated.1 emDead { program := b "/bin/p", cwd := none }
@@ -1880,7 +1877,7 @@ private def checkPureModel : IO Unit := do
     fs := {
       envProt0.2.fs with
       protectedSymlinks := true
-      others := envProt0.2.fs.others.insert fifoPath ⟨.fifo, 0o755⟩
+      others := envProt0.2.fs.others.insert fifoPath 0o755
       owners := envProt0.2.fs.owners.insert fifoPath (1000, 1000)
     }
   }
@@ -2123,7 +2120,7 @@ private def checkPureModel : IO Unit := do
   let (wFake, emFake) := envFake
   checkValid "pure wFake" envFake
 
-  let emFakeDead : ExecMeta := { emFake with fs := { emFake.fs with cwd := deadCwd } }
+  let emFakeDead : ExecMeta := { emFake with fs := { emFake.fs with deadCwds } }
   checkValid "pure fake dead cwd" (wFake, emFakeDead)
   let pwdRes : RunResult := { emptyOk with stdout := b "/tmp/d" }
   assertTrue "pure probeOracle pwd rejects dead cwd" <|
@@ -2470,7 +2467,7 @@ private def checkPureModel : IO Unit := do
     emFake with
     fs := {
       emFake.fs with
-      others := emFake.fs.others.insert fifoStopPath ⟨.fifo, 0o600⟩
+      others := emFake.fs.others.insert fifoStopPath 0o600
       owners := emFake.fs.owners.insert fifoStopPath (1000, 1000)
     }
   }
@@ -3707,7 +3704,7 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
     try
       env ← trackChdir "cd dead_cwd" env deadDir
       env ← trackRmdir "rmdir dead_cwd" env deadDir
-      assertTrue "dead_cwd state" (env.2.fs.cwd matches .dead _ _ _ _)
+      assertTrue "dead_cwd state" (env.2.fs.deadCwds.contains env.1.procs.self)
       let deadNone : RunSpec := { program := probe, args := #[b "exit", b "7"], cwd := none }
       let deadNoneOut ← run deadNone
       match deadNoneOut with
@@ -4075,7 +4072,7 @@ private def resolvedCwdLen? (env : Env) (cwdOpt : Option ByteArray) : Option Nat
     | none => none
     | some p =>
       match Fs.Model.resolvePath env.1 env.2.fs p .followFinal with
-      | .found target _ _ _ => some (Fs.Model.renderAbsPath target).size
+      | .found target _ _ => some (Fs.Model.renderAbsPath target).size
       | _ => none
 
 private def randTimeoutPool : Array (Option UInt64) :=
@@ -4352,7 +4349,7 @@ private def initProbeEnv (probePath : System.FilePath) : IO ProbeInit := do
     }
   }
   let emInit : ExecMeta := {
-    fs := { euid, egid, groups, protectedSymlinks, cwd := .alive }
+    fs := { euid, egid, groups, protectedSymlinks }
     pageSize
     rlimStack
   }
@@ -4568,10 +4565,10 @@ private def runProcess (seed : UInt64) (steps : Nat) : IO Unit := do
     env := envDirected
     let tmpCwdValid : Bool :=
       match Fs.Model.resolvePath env.1 env.2.fs ⟨[b "tmp"]⟩ .followFinal with
-      | .found target _ req _ =>
-        match Fs.Model.expectDir env.1 env.2.fs target req with
-        | .ok _ req' => (Fs.Model.flushPerms env.1 env.2.fs req' []).isEmpty
-        | .err _ _ => false
+      | .found target _ _ =>
+        match Fs.Model.expectDir env.1 env.2.fs target with
+        | .ok _ => true
+        | .err _ => false
       | _ => false
     let spawnSteps := (steps + 9) / 10
     let (_, hits) ← withSigalrm 200_000 do
