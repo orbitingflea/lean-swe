@@ -85,12 +85,14 @@ inductive ExecPlan where
       (acceptTooLarge : Nat → World → Bool := fun _ _ => false)
       (acceptTimedOut : World → Bool := fun _ => false)
       (maxWorkNs : Option Nat → Option Nat := fun _ => some 0)
+      (minOkNs : RunResult → Nat := fun _ => 0)
 
 instance : Inhabited ExecPlan := ⟨.exec fun _ _ => false⟩
 
-def ExecPlan.exact (res : RunResult) (maxWorkNs : Option Nat := some 0) : ExecPlan :=
+def ExecPlan.exact (res : RunResult) (maxWorkNs : Option Nat := some 0)
+    (minOkNs : Nat := 0) : ExecPlan :=
   .exec (fun r _ => r == res) [] (fun cap _ => res.stdout.size + res.stderr.size > cap)
-    (fun _ => true) (fun _ => maxWorkNs)
+    (fun _ => true) (fun _ => maxWorkNs) (fun _ => minOkNs)
 
 abbrev ChildOracle := ExecCall → ExecPlan
 
@@ -168,7 +170,13 @@ On `.ok`, `.error .outputTooLarge`, and executable `.error .timedOut`,
 `elapsedNs` is an optional `CLOCK_MONOTONIC` span in nanoseconds bracketing `run`. Whenever
 `spec.timeoutMs = some ms` (with `deadlineNs = ms.toNat * 1_000_000`), `elapsedNs` is required
 (failing closed on `none`) and every branch enforces `elapsedNs <= deadlineNs + em.timeoutSlackNs`.
-When `spec.timeoutMs = none`, `elapsedNs` is unchecked and `.error .timedOut` is always rejected.
+When `spec.timeoutMs = none`, `.error .timedOut` is always rejected and `elapsedNs` is unchecked
+except when an executable `.ok r` outcome has `minOkNs r > 0`. On `.ok r`, `ExecPlan.exec.minOkNs`
+(type `RunResult → Nat`, defaulting to `fun _ => 0`) requires `elapsedNs.any (· >= minOkNs r)`
+whenever `minOkNs r > 0`, failing closed on `none` regardless of `spec.timeoutMs`. When
+`spec.timeoutMs = some ms` and `deadlineNs + em.timeoutSlackNs < minOkNs r`, no `elapsedNs` accepts
+`.ok r`. Whenever `maxWorkNs cap? = some workNs`, oracles must ensure that every reachable `.ok r`
+outcome satisfies `minOkNs r <= workNs`.
 Pre-validation errors never return `.error .timedOut`. Post-validation pre-exec errors (including
 `.loadErr`) preserve `worldEq w w'`, keeping `childPid` absent, and accept `.error .timedOut` only
 when `spec.timeoutMs = some ms`, `ms.toNat * 1_000_000 <= em.timeoutSlackNs`, and
@@ -220,9 +228,16 @@ Boundary assumptions:
    slack), scheduling preemption, in-loop pipe reads/writes and `EINTR` retries, output buffer
    growth, post-deadline pipe draining, post-loop buffer copy-out and deallocation,
    `SIGKILL`+`waitpid(2)` teardown, and bounded child setup, polling (such as reparent waits), and
-   I/O absorbed into `workNs = 0` by the oracle. Intentionally unmodeled: non-timeout latency
-   strictly below `deadlineNs + em.timeoutSlackNs`, `timeoutMs = none` latency, and partial
-   side-effect milestone timing when `workNs > deadlineNs`. -/
+   I/O absorbed into `workNs = 0` by the oracle. Intentionally unmodeled: `.ok r` latency strictly
+   between `minOkNs r` and `deadlineNs + em.timeoutSlackNs` (or at or above `minOkNs r` when
+   `spec.timeoutMs = none`), non-timeout `.error` latency (below `deadlineNs + em.timeoutSlackNs`
+   when `spec.timeoutMs = some ms`, or arbitrary when `spec.timeoutMs = none`), and partial
+   side-effect milestone timing when `workNs > deadlineNs`.
+6. Monotonic clock lower bounds (`.ok r` with `minOkNs r > 0`): `CLOCK_MONOTONIC` is non-decreasing
+   across the bracketed `run` call, host monotonic uptime stays below `2^62` nanoseconds (matching
+   `LeanSweProofs.Io.Clock.sleepNanosLimit`), and oracles encoding relative `nanosleep(2)` lower
+   bounds cap mandatory sleep at `2^62` nanoseconds to stay sound under Linux `ktime_t` clamping at
+   `KTIME_MAX = 2^63 - 1` nanoseconds. -/
 def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
     (out : Except ProcessError RunResult) (w' : World)
     (childPid : Pid := w.procs.nextFreshPid) (elapsedNs : Option Nat := none) : Bool :=
@@ -302,7 +317,7 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                   }
                   match oracle call with
                   | .loadErr allowed => acceptErr (mergeErrs allowed mayExec) true
-                  | .exec accept mayLoad acceptTooLarge acceptTimedOut maxWorkNs =>
+                  | .exec accept mayLoad acceptTooLarge acceptTimedOut maxWorkNs minOkNs =>
                     match out with
                     | .error .outputTooLarge =>
                       match spec.maxOutputBytes with
@@ -319,7 +334,9 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                       let withinCap := match spec.maxOutputBytes with
                         | none => true
                         | some cap => r.stdout.size + r.stderr.size <= cap.toNat
-                      withinCap && validExitStatus r.status &&
+                      let minNs := minOkNs r
+                      let metMinOk := minNs == 0 || elapsedNs.any (· >= minNs)
+                      withinCap && validExitStatus r.status && metMinOk &&
                         !w'.procs.table.contains childPid &&
                         World.externalStep w w' && accept r w'
             | some (.dir _) => failProg [.permissionDenied]
