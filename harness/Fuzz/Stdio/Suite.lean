@@ -22,6 +22,11 @@ private opaque runPty (exe seed : @& String) (stallMs : UInt32) :
 @[extern "leanswe_fuzz_stdio_run_tcp_errq"]
 private opaque runTcpErrq (exe seed : @& String) (isWrite : Bool) (input : @& ByteArray)
     (stallMs : UInt32) : IO (UInt32 × Bool × UInt32 × UInt32 × ByteArray)
+@[extern "leanswe_fuzz_stdio_run_reg"]
+private opaque runReg (exe seed : @& String) (input : @& ByteArray) :
+    IO (UInt32 × ByteArray × ByteArray)
+@[extern "leanswe_fuzz_stdio_run_closed_peer"]
+private opaque runClosedPeer (exe seed : @& String) (mode : UInt32) : IO UInt32
 
 private structure Case where
   stdin : ByteArray := ByteArray.empty
@@ -46,6 +51,7 @@ private def flagNonBlock : UInt32 := 256
 private def flagSigalrm : UInt32 := 512
 private def flagBlockSigpipe : UInt32 := 1024
 private def flagPendingSigpipe : UInt32 := 2048
+private def flagDirIn : UInt32 := 4096
 
 private def hasFlag (flags mask : UInt32) : Bool := (flags &&& mask) != 0
 private def isRemappedNull (flags bit : UInt32) : Bool := hasFlag flags bit
@@ -54,7 +60,8 @@ private def isWrongMode (flags nullBit badBit : UInt32) : Bool :=
 private def isBrokenPipe (flags nullBit badBit pipeBit : UInt32) : Bool :=
   !hasFlag flags nullBit && !hasFlag flags badBit && hasFlag flags pipeBit
 
-private def isClosedIn (flags : UInt32) : Bool := isWrongMode flags flagCloseIn flagWrongIn
+private def isClosedIn (flags : UInt32) : Bool :=
+  !hasFlag flags flagCloseIn && (hasFlag flags flagWrongIn || hasFlag flags flagDirIn)
 private def isClosedOut (flags : UInt32) : Bool :=
   isWrongMode flags flagCloseOut flagWrongOut ||
     isBrokenPipe flags flagCloseOut flagWrongOut flagBreakOut
@@ -85,7 +92,7 @@ where one bs isNull cut closed n :=
 
 private def genRandom : StateM Rng Case := do
   let flags ← if (← modifyGet (·.nextNat 10)) >= 6 then
-    let m0 ← modifyGet (·.choose #[0, flagCloseIn, flagWrongIn] 0)
+    let m0 ← modifyGet (·.choose #[0, flagCloseIn, flagWrongIn, flagDirIn] 0)
     let m1 ← modifyGet (·.choose #[0, flagCloseOut, flagBreakOut, flagWrongOut] 0)
     let m2 ← modifyGet (·.choose #[0, flagCloseErr, flagBreakErr, flagWrongErr] 0)
     pure (m0 ||| m1 ||| m2)
@@ -145,6 +152,18 @@ private def buildCase (seed : UInt64) (idx : Nat) : Case :=
            ops := #[.writeStdout "boom".toUTF8, .writeStderr "boom".toUTF8] }
   | 9 => { flags := flagBreakOut ||| flagBreakErr ||| flagPendingSigpipe
            ops := #[.writeStdout "boom".toUTF8, .writeStderr "boom".toUTF8] }
+  | 10 =>
+    let big := repPat pat 2097152
+    { stdin := repPat pat 8192, chunkCap := 513, flags := flagNonBlock ||| flagSigalrm
+      ops := #[.writeStdout "R".toUTF8, .readStdin 4096, .writeStdout big, .writeStderr big] }
+  | 11 =>
+    { flags := flagBreakOut ||| flagBreakErr ||| flagNonBlock
+      ops := #[.writeStdout e, .writeStdout "boom".toUTF8, .writeStdout e,
+        .writeStdout "boom".toUTF8, .writeStderr e, .writeStderr "boom".toUTF8,
+        .writeStderr e, .writeStderr "boom".toUTF8] }
+  | 12 =>
+    { flags := flagDirIn
+      ops := #[.readStdin 0, .readStdin 1, .readStdin 0, .readStdin 1, .readStdin (1 <<< 64)] }
   | _ => (genRandom.run (Rng.seed (seed ^^^ (idx.toUInt64 * 0x9e3779b97f4a7c15)))).1
 
 -- Exceeds Linux default pipe/FIFO capacity (`16 * PAGE_SIZE`) even on 64 KiB-page `aarch64`.
@@ -161,50 +180,25 @@ private def stallReadSize : Nat := 8192
 private def backoffStallMs : UInt32 := 200
 private def maxBackoffCpuMs : UInt32 := 50
 
-private def ebadfCode : UInt32 := 9
-private def epipeCode : UInt32 := 32
+private def regInPayload (seed : UInt64) : ByteArray :=
+  backoffPayload seed 0x52454749 20000
 
-private inductive ClosedErrno where
-  | ebadf
-  | epipe
+private def regErrPayload (seed : UInt64) : ByteArray :=
+  backoffPayload seed 0x52454745 12345
 
-private def matchesClosedErrno (expected : ClosedErrno) (err : IO.Error) : Bool :=
-  match expected, err with
-  | .ebadf, .invalidArgument none code _ => code == ebadfCode
-  | .epipe, .resourceVanished code _ => code == epipeCode
-  | _, _ => false
-
-private def expectedClosedErrno (c : Case) : Op → Option ClosedErrno
-  | .readStdin n =>
-    if n == 0 then none
-    else if isWrongMode c.flags flagCloseIn flagWrongIn then some .ebadf
-    else none
-  | .writeStdout bs =>
-    if bs.isEmpty then none
-    else if isWrongMode c.flags flagCloseOut flagWrongOut then some .ebadf
-    else if isBrokenPipe c.flags flagCloseOut flagWrongOut flagBreakOut ||
-        (!isRemappedNull c.flags flagCloseOut && c.cutOut > 0) then
-      some .epipe
-    else none
-  | .writeStderr bs =>
-    if bs.isEmpty then none
-    else if isWrongMode c.flags flagCloseErr flagWrongErr then some .ebadf
-    else if isBrokenPipe c.flags flagCloseErr flagWrongErr flagBreakErr ||
-        (!isRemappedNull c.flags flagCloseErr && c.cutErr > 0) then
-      some .epipe
-    else none
-
-private def execOp (c : Case) (op : Op) : IO (Option Outcome) := do
-  let exp := expectedClosedErrno c op
-  try
-    match op with
-    | .readStdin n => pure (some (.read (← readStdin n)))
-    | .writeStdout bs => writeStdout bs; pure (some .written)
-    | .writeStderr bs => writeStderr bs; pure (some .written)
-  catch e =>
-    match exp with
-    | some want => pure (if matchesClosedErrno want e then some .closed else none)
-    | none => pure none
+private def execOp : Op → IO Outcome
+  | .readStdin n => do
+    match ← readStdin n with
+    | .ok bs => pure (.read bs)
+    | .error .closed => pure .closed
+  | .writeStdout bs => do
+    match ← writeStdout bs with
+    | .ok () => pure .written
+    | .error .closed => pure .closed
+  | .writeStderr bs => do
+    match ← writeStderr bs with
+    | .ok () => pure .written
+    | .error .closed => pure .closed
 
 def probeMain (args : List String) : IO UInt32 := do
   let [sStr, iStr] := args | return 2
@@ -213,24 +207,63 @@ def probeMain (args : List String) : IO UInt32 := do
   if iStr == "fifo" then
     initSigpipe 0
     let payload := fifoPayload sNat.toUInt64
-    try
-      writeStdout payload
-      return if (← sigpipeState) == 0 then 0 else 5
-    catch e =>
-      if !matchesClosedErrno .epipe e then return 11
-      return if (← sigpipeState) == 0 then 1 else 5
+    match ← writeStdout payload with
+    | .ok () => return if (← sigpipeState) == 0 then 0 else 5
+    | .error .closed => return if (← sigpipeState) == 0 then 10 else 5
   if iStr == "stall_write" then
     initSigpipe 0
-    writeStderr "R".toUTF8
-    writeStdout (backoffPayload sNat.toUInt64 0x5354414c stallWriteSize)
+    let .ok () ← writeStderr "R".toUTF8 | return 11
+    let .ok () ← writeStdout (backoffPayload sNat.toUInt64 0x5354414c stallWriteSize) | return 11
     return if (← sigpipeState) == 0 then 0 else 5
   if iStr == "stall_read" then
     initSigpipe 0
-    writeStderr "R".toUTF8
+    let .ok () ← writeStderr "R".toUTF8 | return 11
     repeat
-      let chunk ← readStdin 4096
+      let .ok chunk ← readStdin 4096 | return 11
       if chunk.isEmpty then break
-      writeStdout chunk
+      let .ok () ← writeStdout chunk | return 11
+    return if (← sigpipeState) == 0 then 0 else 5
+  if iStr == "reg" then
+    initSigpipe 0
+    let seed := sNat.toUInt64
+    let .ok z ← readStdin 0 | return 11
+    if !z.isEmpty then return 12
+    let .ok () ← writeStdout ByteArray.empty | return 11
+    let .ok () ← writeStderr ByteArray.empty | return 11
+    let mut acc := ByteArray.empty
+    repeat
+      let .ok chunk ← readStdin 4096 | return 11
+      if chunk.isEmpty then break
+      acc := acc ++ chunk
+    let .ok eof1 ← readStdin 64 | return 11
+    let .ok eof2 ← readStdin (1 <<< 64) | return 11
+    if !eof1.isEmpty || !eof2.isEmpty then return 13
+    let .ok () ← writeStdout acc | return 11
+    let .ok () ← writeStderr (regErrPayload seed) | return 11
+    return if (← sigpipeState) == 0 then 0 else 5
+  if iStr == "tcp_rst_read" || iStr == "pty_master_read_closed_slave" then
+    let .ok z0 ← readStdin 0 | return 11
+    if !z0.isEmpty then return 12
+    let .error .closed ← readStdin 16 | return 13
+    let .ok z1 ← readStdin 0 | return 14
+    if !z1.isEmpty then return 15
+    let .error .closed ← readStdin 16 | return 16
+    return 0
+  if iStr == "tcp_rst_write" then
+    initSigpipe 0
+    let .ok () ← writeStdout ByteArray.empty | return 11
+    let .error .closed ← writeStdout "boom".toUTF8 | return 12
+    let .ok () ← writeStdout ByteArray.empty | return 13
+    let .error .closed ← writeStdout "boom".toUTF8 | return 14
+    return if (← sigpipeState) == 0 then 0 else 5
+  if iStr == "pty_slave_closed_master" then
+    initSigpipe 0
+    let .ok eof ← readStdin 16 | return 11
+    if !eof.isEmpty then return 12
+    let .ok () ← writeStdout ByteArray.empty | return 13
+    let .error .closed ← writeStdout "boom".toUTF8 | return 14
+    let .ok () ← writeStdout ByteArray.empty | return 15
+    let .error .closed ← writeStdout "boom".toUTF8 | return 16
     return if (← sigpipeState) == 0 then 0 else 5
   let some idx := iStr.toNat? | return 3
   let c := buildCase sNat.toUInt64 idx
@@ -246,7 +279,7 @@ def probeMain (args : List String) : IO UInt32 := do
   let runBody : IO UInt32 := do
     let mut w := mkWorld c
     for op in c.ops do
-      let some out ← execOp c op | return 11
+      let out ← execOp op
       if (← sigpipeState) != wantSig then return 5
       let some p := w.procs.selfProc? | return 6
       let some w' := step w op out ((writeSpec c p 0 0 op).bind (·.2)) | return 7
@@ -254,11 +287,11 @@ def probeMain (args : List String) : IO UInt32 := do
       w := w'
     if !isClosedIn c.flags && c.cutOut == 0 && c.cutErr == 0 then
       while !(w.procs.selfProc?.map (·.stdin.unread.isEmpty)).getD true do
-        let some out ← execOp c (.readStdin 4096) | return 11
+        let out ← execOp (.readStdin 4096)
         match step w (.readStdin 4096) out with
         | some w' => w := w' | none => return 9
       for n in #[1, 64, 1 <<< 64] do
-        let some out ← execOp c (.readStdin n) | return 11
+        let out ← execOp (.readStdin n)
         if (step w (.readStdin n) out).isNone then return 10
     return 0
   if hasFlag c.flags flagSigalrm then
@@ -294,7 +327,7 @@ private def checkFifo (exe : String) (seed : UInt64) : IO Unit := do
       if got != payload || (step w0 (.writeStdout payload) .written).isNone then
         throw (IO.userError s!"{tag}: .written mismatch r1={r1.size} r2={r2.size}")
       sawWritten := true
-    else if code == 1 then
+    else if code == 10 then
       if got.size >= payload.size || payload.extract 0 got.size != got ||
           (step w0 (.writeStdout payload) .closed (some got.size)).isNone then
         throw (IO.userError s!"{tag}: .closed mismatch r1={r1.size} r2={r2.size}")
@@ -329,9 +362,27 @@ private def checkBackoff (exe : String) (seed : UInt64) : IO Unit := do
   let tcpWriteRes ← runTcpErrq exe (toString seed) true ByteArray.empty backoffStallMs
   checkBackoffRes s!"seed={seed} tcp_errq_write" wPayload (some 1) tcpWriteRes
 
+private def checkRegularFiles (exe : String) (seed : UInt64) : IO Unit := do
+  let inp := regInPayload seed
+  let expErr := regErrPayload seed
+  let (code, gotOut, gotErr) ← runReg exe (toString seed) inp
+  if code != 0 then throw (IO.userError s!"seed={seed} reg: probe exit {code}")
+  if gotOut != inp then
+    throw (IO.userError s!"seed={seed} reg: stdout mismatch got={gotOut.size} exp={inp.size}")
+  if gotErr != expErr then
+    throw (IO.userError s!"seed={seed} reg: stderr mismatch got={gotErr.size} exp={expErr.size}")
+
+private def checkClosedPeers (exe : String) (seed : UInt64) : IO Unit := do
+  let names := #["tcp_rst_read", "tcp_rst_write", "pty_master_read_closed_slave",
+    "pty_slave_closed_master"]
+  for (name, mode) in names.zipIdx do
+    let code ← runClosedPeer exe (toString seed) mode.toUInt32
+    if code != 0 then
+      throw (IO.userError s!"seed={seed} {name}: probe exit {code}")
+
 private def runStdio (seed : UInt64) (steps : Nat) : IO Unit := do
   let exe := ((← IO.appDir) / "leanswe-stdio-probe").toString
-  for idx in [:10 + (steps + 9) / 10] do
+  for idx in [:13 + (steps + 9) / 10] do
     let c := buildCase seed idx
     let (code, gotOut, gotErr) ←
       runProbe exe (toString seed) (toString idx) c.stdin c.chunkCap c.flags c.cutOut c.cutErr
@@ -339,5 +390,7 @@ private def runStdio (seed : UInt64) (steps : Nat) : IO Unit := do
     checkParent s!"seed={seed} case={idx}" c gotOut gotErr
   checkFifo exe seed
   checkBackoff exe seed
+  checkRegularFiles exe seed
+  checkClosedPeers exe seed
 def suite : FuzzSuite := { name := "stdio", run := runStdio }
 end Fuzz.Stdio

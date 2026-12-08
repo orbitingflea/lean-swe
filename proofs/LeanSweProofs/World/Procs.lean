@@ -22,6 +22,7 @@ structure InStream where
   closed : Bool := false
   deriving BEq, DecidableEq, Inhabited
 
+/-- Per-channel output stream state where `written` logs emitted bytes rather than a separate file on disk. -/
 structure OutStream where
   written : ByteArray := ByteArray.empty
   closed : Bool := false
