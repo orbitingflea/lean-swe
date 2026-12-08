@@ -194,12 +194,18 @@ can fire before the child mutates external state (including before `execve(2)` c
 executable `acceptTimedOut` must allow unchanged `w`.
 
 `call.procs.table` inserts `childPid` with `stdin := { unread := spec.stdin, eof := true }` and
-default open empty `stdout` and `stderr`, leaving caller streams unchanged. On `.ok`, the direct
-child observes `spec.stdin` through EOF while `stdin` stays open, so pure `Stdio.Model.step` reads
-match `spec.stdin`. If the direct child stops reading or exits early, a connector may stop sending
-unread bytes. On `.error .timedOut` or `.error .outputTooLarge`, a connector may close child
-standard streams before termination. `acceptTimedOut` and `acceptTooLarge` must tolerate both
-premature `stdin` EOF at any written prefix and closed `stdout` and `stderr`.
+default open empty `stdout` and `stderr`, leaving caller streams unchanged. On `.ok`, a connector
+delivers `spec.stdin` sequentially once to the shared standard input stream on descriptor `0` of the
+direct child. If either a descendant that inherits descriptor `0` or another holder of the shared
+read end consumes bytes from that stream, the connector does not deliver those bytes again to the
+direct child. Delivery continues even after the direct child exits until either the connector
+delivers all bytes of `spec.stdin` to that stream or every holder of the shared read end closes it.
+Once all bytes are delivered to that stream, the connector signals EOF. When no descendant or other
+holder consumes from that stream, the direct child observes `spec.stdin` through EOF under pure
+`Stdio.Model.step` reads while its own `stdin` stays open. On `.error .timedOut` or
+`.error .outputTooLarge`, a connector may close child standard streams before termination.
+`acceptTimedOut` and `acceptTooLarge` must tolerate both premature `stdin` EOF at any written
+prefix and closed `stdout` and `stderr`.
 
 Boundary assumptions:
 1. Caller `pgid` stability (`World.externalStep` and `step`): no concurrent mutation of the
