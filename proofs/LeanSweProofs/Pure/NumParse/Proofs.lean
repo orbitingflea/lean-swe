@@ -263,10 +263,10 @@ private theorem allDecBytes_iff (s : String) (i r : Nat) :
       · simpa [Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using h (j + 1) (by omega)
 
 private theorem scanDigits_snoc_of_some (s : String) (base i r acc : Nat) (prevSep : Bool)
-    (v d : Nat) (hs : Impl.scanDigits s base i r acc prevSep = some v)
+    (v d : Nat) (hs : Impl.scanDigits s base none i r acc prevSep = some v)
     (hne : Impl.strByteAt s (i + r) ≠ 0x5f)
     (hd : Impl.digitVal base (Impl.strByteAt s (i + r)) = some d) :
-    Impl.scanDigits s base i (r + 1) acc prevSep = some (v * base + d) := by
+    Impl.scanDigits s base none i (r + 1) acc prevSep = some (v * base + d) := by
   induction r generalizing i acc prevSep with
   | zero =>
     simp only [Impl.scanDigits] at hs
@@ -276,7 +276,7 @@ private theorem scanDigits_snoc_of_some (s : String) (base i r acc : Nat) (prevS
       simp only [Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hs
       subst hs
       simp only [Nat.add_zero] at hne hd
-      simp [Impl.scanDigits, hne, hd]
+      simp [Impl.scanDigits, Impl.withinLimit, hne, hd]
   | succ r ih =>
     simp only [Impl.scanDigits] at hs ⊢
     by_cases hsep : Impl.strByteAt s i == 0x5f
@@ -291,14 +291,14 @@ private theorem scanDigits_snoc_of_some (s : String) (base i r acc : Nat) (prevS
       cases hdig : Impl.digitVal base (Impl.strByteAt s i) with
       | none => simp [hdig] at hs
       | some d' =>
-        simp only [hdig] at hs ⊢
+        simp only [hdig, Impl.withinLimit, ↓reduceIte] at hs ⊢
         have hidx : i + 1 + r = i + (r + 1) := by omega
         exact ih (i + 1) (acc * base + d') false hs (hidx ▸ hne) (hidx ▸ hd)
 
 private theorem parseDecFrom_formatNatAux (s : String) (start n : Nat)
     (hbytes : ∀ j (hj : j < (Impl.formatNatAux n []).length),
       Impl.strByteAt s (start + j) = ((Impl.formatNatAux n [])[j]'hj).val.toUInt8) :
-    Impl.parseDecFrom s start (start + (Impl.formatNatAux n []).length) = some n := by
+    Impl.parseDecFrom s none start (start + (Impl.formatNatAux n []).length) = some n := by
   by_cases h0 : n = 0
   · subst h0
     have hfmt : Impl.formatNatAux 0 [] = [Impl.digitChar 0] := formatNatAux_lt_ten (by omega)
@@ -333,7 +333,7 @@ private theorem parseDecFrom_formatNatAux (s : String) (start n : Nat)
             hbn]
         change n + 48 - 48 = n; omega
       rw [Impl.parseDecFrom]
-      simp [hfmt, hne0, hge1, hle9, hsub, Impl.scanDigits]
+      simp [hfmt, hne0, hge1, hle9, hsub, Impl.withinLimit, Impl.scanDigits]
     · have hdec : n / 10 < n := Nat.div_lt_self (by omega) (by omega)
       have hsnoc : Impl.formatNatAux n [] =
           Impl.formatNatAux (n / 10) [] ++ [Impl.digitChar (n % 10)] :=
@@ -379,7 +379,7 @@ private theorem parseDecFrom_formatNatAux (s : String) (start n : Nat)
       have hst1 : start < start + (Impl.formatNatAux (n / 10) []).length := by omega
       have hst2 : start < start + (Impl.formatNatAux n []).length := by omega
       simp only [hst1, hst2, ↓reduceIte, beq_iff_eq, hne0, Bool.and_eq_true, decide_eq_true_eq,
-        hge1, hle9, and_self] at ih ⊢
+        hge1, hle9, and_self, Impl.withinLimit] at ih ⊢
       have hrem : start + (Impl.formatNatAux n []).length - (start + 1) =
           (start + (Impl.formatNatAux (n / 10) []).length - (start + 1)) + 1 := by omega
       have hpos : (start + 1) + (start + (Impl.formatNatAux (n / 10) []).length - (start + 1)) =
@@ -398,7 +398,7 @@ termination_by n
 
 private theorem scanDigits_allDec_format (s : String) (i r acc : Nat) (hacc : 0 < acc)
     (hall : allDecBytes s i r = true) :
-    ∃ v, Impl.scanDigits s 10 i r acc false = some v ∧ 0 < v ∧
+    ∃ v, Impl.scanDigits s 10 none i r acc false = some v ∧ 0 < v ∧
       Impl.formatNatAux v [] =
         Impl.formatNatAux acc [] ++
           (List.range r).map fun j => Char.ofNat (Impl.strByteAt s (i + j)).toNat := by
@@ -423,7 +423,7 @@ private theorem scanDigits_allDec_format (s : String) (i r acc : Nat) (hacc : 0 
     have hacc' : 0 < acc * 10 + d := by omega
     rcases ih (i + 1) (acc * 10 + d) hacc' hrest with ⟨v, hscan, hvpos, hvfmt⟩
     refine ⟨v, ?_, hvpos, ?_⟩
-    · simp [Impl.scanDigits, hne, hdig, d, hscan]
+    · simp [Impl.scanDigits, Impl.withinLimit, hne, hdig, d, hscan]
     · have hsnoc : Impl.formatNatAux (acc * 10 + d) [] =
           Impl.formatNatAux acc [] ++ [Impl.digitChar d] := by
         rw [formatNatAux_eq_snoc (show 10 ≤ acc * 10 + d by omega)]
@@ -445,7 +445,7 @@ private theorem scanDigits_allDec_format (s : String) (i r acc : Nat) (hacc : 0 
 
 private theorem parseDecFrom_isPosDecFrom_format (s : String) (start n : Nat)
     (hpos : isPosDecFrom s start n = true) :
-    ∃ v, Impl.parseDecFrom s start n = some v ∧ 0 < v ∧
+    ∃ v, Impl.parseDecFrom s none start n = some v ∧ 0 < v ∧
       Impl.formatNatAux v [] =
         (List.range (n - start)).map fun j => Char.ofNat (Impl.strByteAt s (start + j)).toNat := by
   unfold isPosDecFrom at hpos
@@ -468,7 +468,7 @@ private theorem parseDecFrom_isPosDecFrom_format (s : String) (start n : Nat)
     rcases scanDigits_allDec_format s (start + 1) (n - (start + 1)) d0 hd0_pos hall with
       ⟨v, hscan, hvpos, hvfmt⟩
     refine ⟨v, ?_, hvpos, ?_⟩
-    · simp [Impl.parseDecFrom, hlt, hne0, hge1, hle9, d0, hscan]
+    · simp [Impl.parseDecFrom, Impl.withinLimit, hlt, hne0, hge1, hle9, d0, hscan]
     · have hlen : n - start = (n - (start + 1)) + 1 := by omega
       have hch : Impl.digitChar d0 = Char.ofNat (Impl.strByteAt s start).toNat := by
         unfold Impl.digitChar
@@ -483,80 +483,8 @@ private theorem parseDecFrom_isPosDecFrom_format (s : String) (start n : Nat)
       simp only [Function.comp_def, show start + (j + 1) = start + 1 + j by omega]
   · simp at hpos
 
-private theorem rawDigit_of_ge_0x80 {b : UInt8} (hb : 0x80 ≤ b) :
-    Impl.rawDigit b = none := by
-  have hn : 128 ≤ b.toNat := hb
-  have h1 : ¬(b ≤ 0x39) := fun h => by have : b.toNat ≤ 57 := h; omega
-  have h2 : ¬(b ≤ 0x46) := fun h => by have : b.toNat ≤ 70 := h; omega
-  have h3 : ¬(b ≤ 0x66) := fun h => by have : b.toNat ≤ 102 := h; omega
-  simp [Impl.rawDigit, h1, h2, h3]
-
-private theorem scanDigits_rejects_non_ascii (s : String) (base i r acc : Nat) (prevSep : Bool)
-    (k : Nat) (hlo : i ≤ k) (hhi : k < i + r) (hb : 0x80 ≤ Impl.strByteAt s k) :
-    Impl.scanDigits s base i r acc prevSep = none := by
-  induction r generalizing i acc prevSep with
-  | zero => omega
-  | succ r ih =>
-    unfold Impl.scanDigits
-    by_cases hki : k = i
-    · subst hki
-      have hn : 128 ≤ (Impl.strByteAt s k).toNat := hb
-      have hne : Impl.strByteAt s k ≠ 0x5f := fun h => by
-        have := congrArg UInt8.toNat h
-        change (Impl.strByteAt s k).toNat = 95 at this
-        omega
-      simp [hne, Impl.digitVal, rawDigit_of_ge_0x80 hb]
-    · by_cases hsep : Impl.strByteAt s i == 0x5f
-      · simp only [hsep, ↓reduceIte]
-        cases prevSep with
-        | true => rfl
-        | false =>
-          simp only [Bool.false_eq_true, ↓reduceIte]
-          exact ih (i + 1) acc true (by omega) (by omega)
-      · simp only [hsep, Bool.false_eq_true, ↓reduceIte]
-        cases hdig : Impl.digitVal base (Impl.strByteAt s i) with
-        | none => rfl
-        | some d => exact ih (i + 1) (acc * base + d) false (by omega) (by omega)
-
-private theorem parseDecFrom_rejects_non_ascii (s : String) (start n k : Nat)
-    (hlo : start ≤ k) (hhi : k < n) (hb : 0x80 ≤ Impl.strByteAt s k) :
-    Impl.parseDecFrom s start n = none := by
-  have hst : start < n := by omega
-  unfold Impl.parseDecFrom
-  simp only [hst, ↓reduceIte]
-  by_cases hks : k = start
-  · subst hks
-    have hn : 128 ≤ (Impl.strByteAt s k).toNat := hb
-    have hne0 : Impl.strByteAt s k ≠ 0x30 := fun h => by
-      have := congrArg UInt8.toNat h; change (Impl.strByteAt s k).toNat = 48 at this; omega
-    have hle9 : ¬(Impl.strByteAt s k ≤ 0x39) := fun h => by
-      have : (Impl.strByteAt s k).toNat ≤ 57 := h; omega
-    simp [hne0, hle9]
-  · by_cases hd0 : Impl.strByteAt s start == 0x30
-    · have hne : ¬(start + 1 == n) := by simp; omega
-      simp [hd0, hne]
-    · by_cases hr : 0x31 <= Impl.strByteAt s start && Impl.strByteAt s start <= 0x39
-      · simp only [hd0, Bool.false_eq_true, ↓reduceIte, hr]
-        exact scanDigits_rejects_non_ascii s 10 (start + 1) (n - (start + 1))
-          (Impl.strByteAt s start - 0x30).toNat false k (by omega) (by omega) hb
-      · simp [hd0, hr]
-
-private theorem parsePrefixed_rejects_non_ascii (s : String) (base n k : Nat)
-    (hlo : 2 ≤ k) (hhi : k < n) (hb : 0x80 ≤ Impl.strByteAt s k) :
-    Impl.parsePrefixed s base n = none := by
-  have h2 : 2 < n := by omega
-  unfold Impl.parsePrefixed
-  simp only [h2, ↓reduceIte]
-  by_cases hk2 : k = 2
-  · subst hk2
-    simp [Impl.digitVal, rawDigit_of_ge_0x80 hb]
-  · cases hdig : Impl.digitVal base (Impl.strByteAt s 2) with
-    | none => rfl
-    | some d0 =>
-      exact scanDigits_rejects_non_ascii s base 3 (n - 3) d0 false k (by omega) (by omega) hb
-
 private theorem int64_toInt_bounds (x : Int64) :
-    Impl.int64Min ≤ x.toInt ∧ x.toInt ≤ Impl.int64Max := by
+    (-9223372036854775808 : Int) ≤ x.toInt ∧ x.toInt ≤ 9223372036854775807 := by
   have h1 : -(2 ^ 63 : Int) ≤ x.toBitVec.toInt := by
     simpa using BitVec.le_toInt x.toBitVec
   have h2 : x.toBitVec.toInt < (2 ^ 63 : Int) := by
@@ -565,13 +493,573 @@ private theorem int64_toInt_bounds (x : Int64) :
     x.toBitVec.toInt ≤ 9223372036854775807
   omega
 
-private theorem int64_toInt_ofInt {x : Int} (hlo : Impl.int64Min ≤ x) (hhi : x ≤ Impl.int64Max) :
-    (Int64.ofInt x).toInt = x := by
-  change (BitVec.ofInt 64 x).toInt = x
-  rw [BitVec.toInt_ofInt]
-  have h1 : (-9223372036854775808 : Int) ≤ x := hlo
-  have h2 : x ≤ 9223372036854775807 := hhi
-  exact Int.bmod_eq_of_le (by omega) (by omega)
+private theorem scanDigits_mono (s : String) (base i r acc : Nat) (prevSep : Bool) (v : Nat)
+    (h : Impl.scanDigits s base none i r acc prevSep = some v) : acc ≤ v := by
+  induction r generalizing i acc prevSep with
+  | zero =>
+    cases prevSep <;> simp [Impl.scanDigits] at h
+    exact Nat.le_of_eq h
+  | succ r ih =>
+    unfold Impl.scanDigits at h
+    by_cases hsep : Impl.strByteAt s i == 0x5f
+    · simp only [hsep, ↓reduceIte] at h
+      cases prevSep with
+      | true => simp at h
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte] at h
+        exact ih (i + 1) acc true h
+    · simp only [hsep, Bool.false_eq_true, ↓reduceIte] at h
+      cases hdig : Impl.digitVal base (Impl.strByteAt s i) with
+      | none => simp [hdig] at h
+      | some d =>
+        simp only [hdig, Impl.withinLimit, ↓reduceIte] at h
+        have hbase : 1 ≤ base := by
+          unfold Impl.digitVal at hdig
+          cases hraw : Impl.rawDigit (Impl.strByteAt s i) with
+          | none => simp [hraw] at hdig
+          | some d0 =>
+            simp only [hraw] at hdig
+            split at hdig
+            · omega
+            · simp at hdig
+        have hstep : acc ≤ acc * base + d := by
+          have : acc * 1 ≤ acc * base := Nat.mul_le_mul_left acc hbase
+          omega
+        exact Nat.le_trans hstep (ih (i + 1) (acc * base + d) false h)
+
+private theorem scanDigits_bounded (s : String) (base lim i r acc : Nat) (prevSep : Bool) (v : Nat)
+    (hacc : acc ≤ lim) :
+    Impl.scanDigits s base (some lim) i r acc prevSep = some v ↔
+      Impl.scanDigits s base none i r acc prevSep = some v ∧ v ≤ lim := by
+  induction r generalizing i acc prevSep with
+  | zero =>
+    cases prevSep with
+    | true => simp [Impl.scanDigits]
+    | false =>
+      simp only [Impl.scanDigits, Bool.false_eq_true, ↓reduceIte, Option.some.injEq]
+      constructor
+      · intro h; subst h; exact ⟨rfl, hacc⟩
+      · exact And.left
+  | succ r ih =>
+    unfold Impl.scanDigits
+    by_cases hsep : Impl.strByteAt s i == 0x5f
+    · simp only [hsep, ↓reduceIte]
+      cases prevSep with
+      | true => simp
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        exact ih (i + 1) acc true hacc
+    · simp only [hsep, Bool.false_eq_true, ↓reduceIte]
+      cases hdig : Impl.digitVal base (Impl.strByteAt s i) with
+      | none => simp
+      | some d =>
+        simp only [Impl.withinLimit, ↓reduceIte]
+        by_cases hle : acc * base + d ≤ lim
+        · simp only [decide_eq_true hle, ↓reduceIte]
+          exact ih (i + 1) (acc * base + d) false hle
+        · simp only [decide_eq_false hle, Bool.false_eq_true, ↓reduceIte, reduceCtorEq, false_iff,
+            not_and]
+          intro hsome hv
+          exact hle (Nat.le_trans
+            (scanDigits_mono s base (i + 1) r (acc * base + d) false v hsome) hv)
+
+private theorem parseDecFrom_bounded (s : String) (lim start n v : Nat) :
+    Impl.parseDecFrom s (some lim) start n = some v ↔
+      Impl.parseDecFrom s none start n = some v ∧ v ≤ lim := by
+  unfold Impl.parseDecFrom
+  by_cases hlt : start < n
+  · simp only [hlt, ↓reduceIte]
+    by_cases hd0 : Impl.strByteAt s start == 0x30
+    · simp only [hd0, ↓reduceIte]
+      by_cases h1 : start + 1 == n
+      · simp only [h1, ↓reduceIte, Option.some.injEq]
+        constructor
+        · intro h; subst h; exact ⟨rfl, Nat.zero_le lim⟩
+        · exact And.left
+      · simp [h1]
+    · simp only [hd0, Bool.false_eq_true, ↓reduceIte]
+      by_cases hr : 0x31 <= Impl.strByteAt s start && Impl.strByteAt s start <= 0x39
+      · simp only [hr, ↓reduceIte, Impl.withinLimit]
+        let d := (Impl.strByteAt s start - 0x30).toNat
+        by_cases hle : d ≤ lim
+        · simp only [d, decide_eq_true hle, ↓reduceIte]
+          exact scanDigits_bounded s 10 lim (start + 1) (n - (start + 1)) d false v hle
+        · simp only [d, decide_eq_false hle, Bool.false_eq_true, ↓reduceIte, reduceCtorEq,
+            false_iff, not_and]
+          intro hsome hv
+          exact hle (Nat.le_trans
+            (scanDigits_mono s 10 (start + 1) (n - (start + 1)) d false v hsome) hv)
+      · simp [hr]
+  · simp [hlt]
+
+private theorem option_map_pair_bounded {o1 o2 : Option Nat} {b neg : Bool} {k posLim negLim : Nat}
+    (h : o1 = some k ↔ o2 = some k ∧ k ≤ if b then negLim else posLim) :
+    o1.map (b, ·) = some (neg, k) ↔
+      o2.map (b, ·) = some (neg, k) ∧ k ≤ if neg then negLim else posLim := by
+  constructor
+  · intro hm
+    rcases Option.map_eq_some_iff.mp hm with ⟨a, ha, heq⟩
+    rcases Prod.mk.inj heq with ⟨rfl, rfl⟩
+    rcases h.mp ha with ⟨h2, hk⟩
+    exact ⟨by simp [h2], hk⟩
+  · rintro ⟨hm, hk⟩
+    rcases Option.map_eq_some_iff.mp hm with ⟨a, ha, heq⟩
+    rcases Prod.mk.inj heq with ⟨rfl, rfl⟩
+    have h1 := h.mpr ⟨ha, hk⟩
+    simp [h1]
+
+private theorem parseSigned_bounded (s : String) (posLim negLim : Nat) (neg : Bool) (k : Nat) :
+    Impl.parseSigned s (some posLim) (some negLim) = some (neg, k) ↔
+      Impl.parseSigned s none none = some (neg, k) ∧ k ≤ if neg then negLim else posLim := by
+  unfold Impl.parseSigned
+  by_cases h0 : s.utf8ByteSize == 0
+  · simp [h0]
+  · simp only [h0, Bool.false_eq_true, ↓reduceIte]
+    by_cases hp : Impl.strByteAt s 0 == 0x2b
+    · simp only [hp, ↓reduceIte]
+      exact option_map_pair_bounded (b := false) (parseDecFrom_bounded s posLim 1 s.utf8ByteSize k)
+    · simp only [hp, Bool.false_eq_true, ↓reduceIte]
+      by_cases hm : Impl.strByteAt s 0 == 0x2d
+      · simp only [hm, ↓reduceIte]
+        exact option_map_pair_bounded (b := true) (parseDecFrom_bounded s negLim 1 s.utf8ByteSize k)
+      · simp only [hm, Bool.false_eq_true, ↓reduceIte]
+        by_cases hz : Impl.strByteAt s 0 == 0x30 && 2 <= s.utf8ByteSize
+        · simp only [hz, ↓reduceIte]
+          by_cases hx : Impl.strByteAt s 1 == 0x78 || Impl.strByteAt s 1 == 0x58
+          · simp only [hx, ↓reduceIte]
+            exact option_map_pair_bounded (b := false)
+              (scanDigits_bounded s 16 posLim 2 (s.utf8ByteSize - 2) 0 true k (Nat.zero_le posLim))
+          · simp only [hx, Bool.false_eq_true, ↓reduceIte]
+            by_cases ho : Impl.strByteAt s 1 == 0x6f || Impl.strByteAt s 1 == 0x4f
+            · simp only [ho, ↓reduceIte]
+              exact option_map_pair_bounded (b := false)
+                (scanDigits_bounded s 8 posLim 2 (s.utf8ByteSize - 2) 0 true k (Nat.zero_le posLim))
+            · simp only [ho, Bool.false_eq_true, ↓reduceIte]
+              by_cases hb : Impl.strByteAt s 1 == 0x62 || Impl.strByteAt s 1 == 0x42
+              · simp only [hb, ↓reduceIte]
+                exact option_map_pair_bounded (b := false)
+                  (scanDigits_bounded s 2 posLim 2 (s.utf8ByteSize - 2) 0 true k (Nat.zero_le posLim))
+              · simp [hb]
+        · simp only [hz, Bool.false_eq_true, ↓reduceIte]
+          exact option_map_pair_bounded (b := false) (parseDecFrom_bounded s posLim 0 s.utf8ByteSize k)
+
+def isBaseDigit (base : Nat) (b : UInt8) (d : Nat) : Prop :=
+  d < base ∧ ((0x30 ≤ b ∧ b ≤ 0x39 ∧ d = b.toNat - 0x30) ∨
+    (0x41 ≤ b ∧ b ≤ 0x46 ∧ d = b.toNat - 0x41 + 10) ∨
+    (0x61 ≤ b ∧ b ≤ 0x66 ∧ d = b.toNat - 0x61 + 10))
+
+inductive DigitSeqBytes (base : Nat) : List UInt8 → List Nat → Prop where
+  | single {b d} : isBaseDigit base b d → DigitSeqBytes base [b] [d]
+  | consDigit {b d bs ds} : isBaseDigit base b d → DigitSeqBytes base bs ds → DigitSeqBytes base (b :: bs) (d :: ds)
+  | consSep {b d bs ds} : isBaseDigit base b d → DigitSeqBytes base bs ds → DigitSeqBytes base (b :: 0x5f :: bs) (d :: ds)
+
+def DecMagBytes (bs : List UInt8) (ds : List Nat) : Prop :=
+  (bs = [0x30] ∧ ds = [0]) ∨ (∃ d0 rest, ds = d0 :: rest ∧ 1 ≤ d0 ∧ DigitSeqBytes 10 bs (d0 :: rest))
+
+def evalDigits (base : Nat) : List Nat → Nat
+  | [] => 0
+  | d :: ds => d * base ^ ds.length + evalDigits base ds
+
+inductive ValidIntLitBytes : List UInt8 → Int → Prop where
+  | decUnsigned {bs ds} : DecMagBytes bs ds → ValidIntLitBytes bs (Int.ofNat (evalDigits 10 ds))
+  | decPlus {bs ds} : DecMagBytes bs ds → ValidIntLitBytes (0x2b :: bs) (Int.ofNat (evalDigits 10 ds))
+  | decMinus {bs ds} : DecMagBytes bs ds → ValidIntLitBytes (0x2d :: bs) (-(Int.ofNat (evalDigits 10 ds)))
+  | hex {p : UInt8} {bs ds} : (p = 0x78 ∨ p = 0x58) → DigitSeqBytes 16 bs ds → ValidIntLitBytes (0x30 :: p :: bs) (Int.ofNat (evalDigits 16 ds))
+  | oct {p : UInt8} {bs ds} : (p = 0x6f ∨ p = 0x4f) → DigitSeqBytes 8 bs ds → ValidIntLitBytes (0x30 :: p :: bs) (Int.ofNat (evalDigits 8 ds))
+  | bin {p : UInt8} {bs ds} : (p = 0x62 ∨ p = 0x42) → DigitSeqBytes 2 bs ds → ValidIntLitBytes (0x30 :: p :: bs) (Int.ofNat (evalDigits 2 ds))
+
+def ValidIntLit (s : String) (n : Int) : Prop := ValidIntLitBytes s.toByteArray.data.toList n
+
+def isAsciiWhitespace (b : UInt8) : Bool :=
+  b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d || b == 0x0b || b == 0x0c
+
+private def sliceBytes (s : String) (i : Nat) : Nat → List UInt8
+  | 0 => []
+  | r + 1 => Impl.strByteAt s i :: sliceBytes s (i + 1) r
+
+private theorem sliceBytes_eq_drop (s : String) (i r : Nat) (h : i + r = s.utf8ByteSize) :
+    sliceBytes s i r = s.toByteArray.data.toList.drop i := by
+  induction r generalizing i with
+  | zero =>
+    have hlen : s.toByteArray.data.toList.length = s.utf8ByteSize := by
+      rw [← String.size_toByteArray]; rfl
+    simp [sliceBytes, List.drop_eq_nil_of_le (show s.toByteArray.data.toList.length ≤ i by omega)]
+  | succ r ih =>
+    have hi : i < s.utf8ByteSize := by omega
+    have hil : i < s.toByteArray.data.toList.length := by
+      have : s.toByteArray.data.toList.length = s.utf8ByteSize := by
+        rw [← String.size_toByteArray]; rfl
+      omega
+    rw [sliceBytes, ih (i + 1) (by omega), List.drop_eq_getElem_cons hil]
+    congr 1
+    rw [strByteAt_eq_getUTF8Byte s i hi, String.getUTF8Byte_eq_getElem]
+    rfl
+
+private theorem digitVal_eq_some_iff (base : Nat) (b : UInt8) (d : Nat) :
+    Impl.digitVal base b = some d ↔ isBaseDigit base b d := by
+  unfold Impl.digitVal Impl.rawDigit isBaseDigit
+  by_cases h1 : 0x30 ≤ b ∧ b ≤ 0x39
+  · have hb1 : 0x30 ≤ b.toNat := h1.1
+    have hb2 : b.toNat ≤ 0x39 := h1.2
+    have hsub : (b - 0x30).toNat = b.toNat - 0x30 := UInt8.toNat_sub_of_le b 0x30 h1.1
+    have hnot2 : ¬(0x41 ≤ b ∧ b ≤ 0x46) := fun h => by have : 0x41 ≤ b.toNat := h.1; omega
+    have hnot3 : ¬(0x61 ≤ b ∧ b ≤ 0x66) := fun h => by have : 0x61 ≤ b.toNat := h.1; omega
+    simp only [Bool.and_eq_true, decide_eq_true_eq, h1.1, h1.2, and_self, true_and, ↓reduceIte,
+      hsub]
+    by_cases hlt : b.toNat - 0x30 < base <;> simp only [hlt, ↓reduceIte, Option.some.injEq,
+      reduceCtorEq, false_iff]
+    · constructor
+      · rintro rfl; exact ⟨hlt, Or.inl rfl⟩
+      · rintro ⟨_, rfl | ⟨h2a, h2b, _⟩ | ⟨h3a, h3b, _⟩⟩
+        · rfl
+        · exact absurd ⟨h2a, h2b⟩ hnot2
+        · exact absurd ⟨h3a, h3b⟩ hnot3
+    · rintro ⟨hd, rfl | ⟨h2a, h2b, _⟩ | ⟨h3a, h3b, _⟩⟩
+      · exact hlt hd
+      · exact hnot2 ⟨h2a, h2b⟩
+      · exact hnot3 ⟨h3a, h3b⟩
+  · by_cases h2 : 0x41 ≤ b ∧ b ≤ 0x46
+    · have hb1 : 0x41 ≤ b.toNat := h2.1
+      have hb2 : b.toNat ≤ 0x46 := h2.2
+      have hsub : (b - 0x41).toNat = b.toNat - 0x41 := UInt8.toNat_sub_of_le b 0x41 h2.1
+      have hnot3 : ¬(0x61 ≤ b ∧ b ≤ 0x66) := fun h => by have : 0x61 ≤ b.toNat := h.1; omega
+      simp only [Bool.and_eq_true, decide_eq_true_eq, h1, h2.1, h2.2, and_self, true_and,
+        ↓reduceIte, hsub]
+      by_cases hlt : b.toNat - 0x41 + 10 < base <;> simp only [hlt, ↓reduceIte, Option.some.injEq,
+        reduceCtorEq, false_iff]
+      · constructor
+        · rintro rfl; exact ⟨hlt, Or.inr (Or.inl rfl)⟩
+        · rintro ⟨_, ⟨h1a, h1b, _⟩ | rfl | ⟨h3a, h3b, _⟩⟩
+          · exact absurd ⟨h1a, h1b⟩ h1
+          · rfl
+          · exact absurd ⟨h3a, h3b⟩ hnot3
+      · rintro ⟨hd, ⟨h1a, h1b, _⟩ | rfl | ⟨h3a, h3b, _⟩⟩
+        · exact h1 ⟨h1a, h1b⟩
+        · exact hlt hd
+        · exact hnot3 ⟨h3a, h3b⟩
+    · by_cases h3 : 0x61 ≤ b ∧ b ≤ 0x66
+      · have hsub : (b - 0x61).toNat = b.toNat - 0x61 := UInt8.toNat_sub_of_le b 0x61 h3.1
+        simp only [Bool.and_eq_true, decide_eq_true_eq, h1, h2, h3.1, h3.2, and_self, true_and,
+          ↓reduceIte, hsub]
+        by_cases hlt : b.toNat - 0x61 + 10 < base <;> simp only [hlt, ↓reduceIte, Option.some.injEq,
+          reduceCtorEq, false_iff]
+        · constructor
+          · rintro rfl; exact ⟨hlt, Or.inr (Or.inr rfl)⟩
+          · rintro ⟨_, ⟨h1a, h1b, _⟩ | ⟨h2a, h2b, _⟩ | rfl⟩
+            · exact absurd ⟨h1a, h1b⟩ h1
+            · exact absurd ⟨h2a, h2b⟩ h2
+            · rfl
+        · rintro ⟨hd, ⟨h1a, h1b, _⟩ | ⟨h2a, h2b, _⟩ | rfl⟩
+          · exact h1 ⟨h1a, h1b⟩
+          · exact h2 ⟨h2a, h2b⟩
+          · exact hlt hd
+      · simp only [Bool.and_eq_true, decide_eq_true_eq, h1, h2, h3, ↓reduceIte, reduceCtorEq,
+          false_iff]
+        rintro ⟨_, ⟨h1a, h1b, _⟩ | ⟨h2a, h2b, _⟩ | ⟨h3a, h3b, _⟩⟩
+        · exact h1 ⟨h1a, h1b⟩
+        · exact h2 ⟨h2a, h2b⟩
+        · exact h3 ⟨h3a, h3b⟩
+
+private theorem digitSeqBytes_head {base : Nat} {b : UInt8} {bs : List UInt8} {ds : List Nat}
+    (h : DigitSeqBytes base (b :: bs) ds) : ∃ d rest, ds = d :: rest ∧ isBaseDigit base b d := by
+  generalize hbs : b :: bs = xs at h
+  cases h with
+  | single hd => rcases List.cons.inj hbs with ⟨rfl, _⟩; exact ⟨_, [], rfl, hd⟩
+  | consDigit hd _ => rcases List.cons.inj hbs with ⟨rfl, _⟩; exact ⟨_, _, rfl, hd⟩
+  | consSep hd _ => rcases List.cons.inj hbs with ⟨rfl, _⟩; exact ⟨_, _, rfl, hd⟩
+
+private theorem isBaseDigit_ne_sep {base : Nat} {b : UInt8} {d : Nat}
+    (h : isBaseDigit base b d) : b ≠ 0x5f := by
+  intro heq; subst heq
+  rcases h with ⟨_, ⟨_, h2, _⟩ | ⟨_, h2, _⟩ | ⟨h1, _, _⟩⟩
+  · exact absurd h2 (by decide)
+  · exact absurd h2 (by decide)
+  · exact absurd h1 (by decide)
+
+private theorem isBaseDigit_bounds {base : Nat} {b : UInt8} {d : Nat}
+    (h : isBaseDigit base b d) : (0x2b : UInt8) ≤ b ∧ b ≤ 0x78 := by
+  rcases h with ⟨_, ⟨h1, h2, _⟩ | ⟨h1, h2, _⟩ | ⟨h1, h2, _⟩⟩
+  · have : 0x30 ≤ b.toNat := h1; have : b.toNat ≤ 0x39 := h2
+    exact ⟨show 0x2b ≤ b.toNat by omega, show b.toNat ≤ 0x78 by omega⟩
+  · have : 0x41 ≤ b.toNat := h1; have : b.toNat ≤ 0x46 := h2
+    exact ⟨show 0x2b ≤ b.toNat by omega, show b.toNat ≤ 0x78 by omega⟩
+  · have : 0x61 ≤ b.toNat := h1; have : b.toNat ≤ 0x66 := h2
+    exact ⟨show 0x2b ≤ b.toNat by omega, show b.toNat ≤ 0x78 by omega⟩
+
+private def ScanSeq (base : Nat) (prevSep : Bool) (bs : List UInt8) (ds : List Nat) : Prop :=
+  if prevSep then DigitSeqBytes base bs ds
+  else (bs = [] ∧ ds = []) ∨ DigitSeqBytes base bs ds ∨
+    (∃ rest, bs = 0x5f :: rest ∧ DigitSeqBytes base rest ds)
+
+private theorem scanSeq_cons_ne_sep_iff {base : Nat} {prevSep : Bool} {c : UInt8}
+    {tail : List UInt8} {ds : List Nat} (hne : c ≠ 0x5f) :
+    ScanSeq base prevSep (c :: tail) ds ↔ DigitSeqBytes base (c :: tail) ds := by
+  cases prevSep with
+  | true => simp [ScanSeq]
+  | false =>
+    simp only [ScanSeq, Bool.false_eq_true, ↓reduceIte]
+    constructor
+    · rintro (⟨h, _⟩ | h | ⟨_, h, _⟩)
+      · cases h
+      · exact h
+      · exact absurd (List.cons.inj h).1 hne
+    · exact fun h => Or.inr (Or.inl h)
+
+private theorem digitSeqBytes_cons_iff {base : Nat} {c : UInt8} {tail : List UInt8}
+    {d : Nat} {ds' : List Nat} (hd : isBaseDigit base c d) :
+    DigitSeqBytes base (c :: tail) (d :: ds') ↔ ScanSeq base false tail ds' := by
+  simp only [ScanSeq, Bool.false_eq_true, ↓reduceIte]
+  constructor
+  · intro h
+    cases h with
+    | single _ => exact Or.inl ⟨rfl, rfl⟩
+    | consDigit _ ht => exact Or.inr (Or.inl ht)
+    | consSep _ ht => exact Or.inr (Or.inr ⟨_, rfl, ht⟩)
+  · rintro (⟨rfl, rfl⟩ | ht | ⟨_, rfl, ht⟩)
+    · exact DigitSeqBytes.single hd
+    · exact DigitSeqBytes.consDigit hd ht
+    · exact DigitSeqBytes.consSep hd ht
+
+private theorem scanDigits_eq_some_iff (s : String) (base i r acc : Nat) (prevSep : Bool) (v : Nat) :
+    Impl.scanDigits s base none i r acc prevSep = some v ↔
+      ∃ ds, ScanSeq base prevSep (sliceBytes s i r) ds ∧
+        v = acc * base ^ ds.length + evalDigits base ds := by
+  induction r generalizing i acc prevSep with
+  | zero =>
+    cases prevSep with
+    | true =>
+      simp only [Impl.scanDigits, ↓reduceIte, reduceCtorEq, false_iff, not_exists, not_and]
+      intro ds hseq _
+      simp only [ScanSeq, ↓reduceIte, sliceBytes] at hseq
+      cases hseq
+    | false =>
+      simp only [Impl.scanDigits, Bool.false_eq_true, ↓reduceIte, Option.some.injEq, sliceBytes,
+        ScanSeq]
+      constructor
+      · intro h; subst h
+        exact ⟨[], Or.inl ⟨trivial, rfl⟩, by simp [evalDigits]⟩
+      · rintro ⟨ds, ⟨_, rfl⟩ | hseq | ⟨_, hcons, _⟩, hv⟩
+        · simpa [evalDigits] using hv.symm
+        · cases hseq
+        · cases hcons
+  | succ r ih =>
+    unfold Impl.scanDigits sliceBytes
+    by_cases hsep : Impl.strByteAt s i = 0x5f
+    · simp only [hsep, beq_self_eq_true, ↓reduceIte]
+      cases prevSep with
+      | true =>
+        simp only [↓reduceIte, reduceCtorEq, false_iff, not_exists, not_and]
+        intro ds hseq _
+        simp only [ScanSeq, ↓reduceIte] at hseq
+        rcases digitSeqBytes_head hseq with ⟨_, _, _, hd⟩
+        exact isBaseDigit_ne_sep hd rfl
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte]
+        rw [ih (i + 1) acc true]
+        constructor
+        · rintro ⟨ds, hseq, hv⟩
+          simp only [ScanSeq, ↓reduceIte] at hseq
+          exact ⟨ds, Or.inr (Or.inr ⟨_, rfl, hseq⟩), hv⟩
+        · rintro ⟨ds, hseq, hv⟩
+          simp only [ScanSeq, Bool.false_eq_true, ↓reduceIte] at hseq
+          rcases hseq with ⟨h, _⟩ | h | ⟨_, heq, ht⟩
+          · cases h
+          · rcases digitSeqBytes_head h with ⟨_, _, _, hd⟩
+            exact absurd rfl (isBaseDigit_ne_sep hd)
+          · cases (List.cons.inj heq).2
+            exact ⟨ds, by simpa [ScanSeq] using ht, hv⟩
+    · have hsepb : (Impl.strByteAt s i == 0x5f) = false := beq_false_of_ne hsep
+      simp only [hsepb, Bool.false_eq_true, ↓reduceIte]
+      cases hdig : Impl.digitVal base (Impl.strByteAt s i) with
+      | none =>
+        simp only [reduceCtorEq, false_iff, not_exists, not_and]
+        intro ds hseq _
+        rcases digitSeqBytes_head ((scanSeq_cons_ne_sep_iff hsep).mp hseq) with ⟨_, _, _, hd⟩
+        rw [(digitVal_eq_some_iff _ _ _).mpr hd] at hdig
+        cases hdig
+      | some d =>
+        have hd : isBaseDigit base (Impl.strByteAt s i) d :=
+          (digitVal_eq_some_iff base (Impl.strByteAt s i) d).mp hdig
+        simp only [Impl.withinLimit, ↓reduceIte]
+        rw [ih (i + 1) (acc * base + d) false]
+        constructor
+        · rintro ⟨ds', hseq, hv⟩
+          refine ⟨d :: ds', (scanSeq_cons_ne_sep_iff hsep).mpr ((digitSeqBytes_cons_iff hd).mpr hseq), ?_⟩
+          rw [hv, List.length_cons, evalDigits, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc,
+            Nat.pow_succ']
+        · rintro ⟨ds, hseq, hv⟩
+          have hdseq := (scanSeq_cons_ne_sep_iff hsep).mp hseq
+          rcases digitSeqBytes_head hdseq with ⟨d', ds', rfl, hd'⟩
+          have heqd : d = d' :=
+            Option.some.inj (hdig.symm.trans ((digitVal_eq_some_iff _ _ _).mpr hd'))
+          subst heqd
+          refine ⟨ds', (digitSeqBytes_cons_iff hd).mp hdseq, ?_⟩
+          rw [hv, List.length_cons, evalDigits, Nat.add_mul, Nat.mul_assoc, Nat.add_assoc,
+            Nat.pow_succ']
+
+private theorem decMagBytes_nil_false {ds : List Nat} (h : DecMagBytes [] ds) : False := by
+  rcases h with ⟨h, _⟩ | ⟨_, _, _, _, hs⟩
+  · cases h
+  · cases hs
+
+private theorem decMagBytes_head_digit {b : UInt8} {tail : List UInt8} {d0 : Nat}
+    {rest : List Nat} (h : DigitSeqBytes 10 (b :: tail) (d0 :: rest)) : isBaseDigit 10 b d0 := by
+  rcases digitSeqBytes_head h with ⟨_, _, heq, hd⟩
+  cases (List.cons.inj heq).1
+  exact hd
+
+private theorem isBaseDigit_ten_iff (b : UInt8) (d : Nat) :
+    isBaseDigit 10 b d ↔ 0x30 ≤ b ∧ b ≤ 0x39 ∧ d = b.toNat - 0x30 := by
+  unfold isBaseDigit
+  constructor
+  · rintro ⟨hlt, h1 | ⟨h2a, h2b, rfl⟩ | ⟨h3a, h3b, rfl⟩⟩
+    · exact h1
+    · omega
+    · omega
+  · rintro ⟨h1, h2, rfl⟩
+    have : 0x30 ≤ b.toNat := h1
+    have : b.toNat ≤ 0x39 := h2
+    exact ⟨by omega, Or.inl ⟨h1, h2, rfl⟩⟩
+
+private theorem parseDecFrom_eq_some_iff (s : String) (start n v : Nat) :
+    Impl.parseDecFrom s none start n = some v ↔
+      ∃ ds, DecMagBytes (sliceBytes s start (n - start)) ds ∧ v = evalDigits 10 ds := by
+  unfold Impl.parseDecFrom
+  by_cases hlt : start < n
+  · simp only [hlt, ↓reduceIte]
+    have hrem : n - start = (n - (start + 1)) + 1 := by omega
+    rw [hrem, sliceBytes]
+    by_cases hd0 : Impl.strByteAt s start = 0x30
+    · simp only [hd0, beq_self_eq_true, ↓reduceIte]
+      by_cases h1 : start + 1 = n
+      · have hz : n - (start + 1) = 0 := by omega
+        rw [hz, sliceBytes]
+        simp only [h1, beq_self_eq_true, ↓reduceIte, Option.some.injEq]
+        constructor
+        · intro heq; subst heq; exact ⟨[0], Or.inl ⟨rfl, rfl⟩, rfl⟩
+        · rintro ⟨ds, ⟨_, rfl⟩ | ⟨d0, rest, rfl, hge1, hseq⟩, hv⟩
+          · exact hv.symm
+          · have hbd := (isBaseDigit_ten_iff 0x30 d0).mp (decMagBytes_head_digit hseq)
+            have : d0 = 0 := hbd.2.2
+            omega
+      · have hpos : n - (start + 1) = (n - (start + 2)) + 1 := by omega
+        have h1b : (start + 1 == n) = false := beq_false_of_ne h1
+        simp only [h1b, Bool.false_eq_true, ↓reduceIte, hpos, sliceBytes, reduceCtorEq, false_iff,
+          not_exists, not_and]
+        intro ds hm _
+        rcases hm with ⟨heq, _⟩ | ⟨d0, rest, rfl, hge1, hseq⟩
+        · cases (List.cons.inj heq).2
+        · have hbd := (isBaseDigit_ten_iff 0x30 d0).mp (decMagBytes_head_digit hseq)
+          have : d0 = 0 := hbd.2.2
+          omega
+    · have hd0b : (Impl.strByteAt s start == 0x30) = false := beq_false_of_ne hd0
+      simp only [hd0b, Bool.false_eq_true, ↓reduceIte]
+      by_cases hr : 0x31 ≤ Impl.strByteAt s start ∧ Impl.strByteAt s start ≤ 0x39
+      · have hge0 : (0x30 : UInt8) ≤ Impl.strByteAt s start := by
+          have : 0x31 ≤ (Impl.strByteAt s start).toNat := hr.1
+          change 0x30 ≤ (Impl.strByteAt s start).toNat; omega
+        have hsub : (Impl.strByteAt s start - 0x30).toNat = (Impl.strByteAt s start).toNat - 0x30 :=
+          UInt8.toNat_sub_of_le _ 0x30 hge0
+        have hd_ge1 : 1 ≤ (Impl.strByteAt s start - 0x30).toNat := by
+          have : 0x31 ≤ (Impl.strByteAt s start).toNat := hr.1; omega
+        have hd_bd : isBaseDigit 10 (Impl.strByteAt s start) (Impl.strByteAt s start - 0x30).toNat :=
+          (isBaseDigit_ten_iff _ _).mpr ⟨hge0, hr.2, hsub⟩
+        simp only [Bool.and_eq_true, decide_eq_true_eq, hr, and_self, ↓reduceIte, Impl.withinLimit]
+        rw [scanDigits_eq_some_iff]
+        constructor
+        · rintro ⟨rest, hseq, hv⟩
+          refine ⟨(Impl.strByteAt s start - 0x30).toNat :: rest,
+            Or.inr ⟨_, rest, rfl, hd_ge1, (digitSeqBytes_cons_iff hd_bd).mpr hseq⟩, hv⟩
+        · rintro ⟨ds, ⟨heq, _⟩ | ⟨d0, rest, rfl, _, hseq⟩, hv⟩
+          · exact absurd (List.cons.inj heq).1 hd0
+          · have hbd := (isBaseDigit_ten_iff _ d0).mp (decMagBytes_head_digit hseq)
+            have heqd : d0 = (Impl.strByteAt s start - 0x30).toNat := by omega
+            subst heqd
+            exact ⟨rest, (digitSeqBytes_cons_iff hd_bd).mp hseq, hv⟩
+      · simp only [Bool.and_eq_true, decide_eq_true_eq, hr, ↓reduceIte, reduceCtorEq, false_iff,
+          not_exists, not_and]
+        intro ds hm _
+        rcases hm with ⟨heq, _⟩ | ⟨d0, rest, rfl, hge1, hseq⟩
+        · exact hd0 (List.cons.inj heq).1
+        · have hbd := (isBaseDigit_ten_iff _ d0).mp (decMagBytes_head_digit hseq)
+          have : 0x30 ≤ (Impl.strByteAt s start).toNat := hbd.1
+          have : d0 = (Impl.strByteAt s start).toNat - 0x30 := hbd.2.2
+          exact hr ⟨show 0x31 ≤ (Impl.strByteAt s start).toNat by omega, hbd.2.1⟩
+  · have hz : n - start = 0 := by omega
+    simp only [hlt, ↓reduceIte, hz, sliceBytes, reduceCtorEq, false_iff, not_exists, not_and]
+    intro ds hm _
+    exact decMagBytes_nil_false hm
+
+private theorem digitSeqBytes_byte_bounds {base : Nat} {bs : List UInt8} {ds : List Nat}
+    (h : DigitSeqBytes base bs ds) : ∀ b ∈ bs, (0x2b : UInt8) ≤ b ∧ b ≤ 0x78 := by
+  induction h with
+  | single hd =>
+    intro b hb
+    simp only [List.mem_singleton] at hb
+    subst hb
+    exact isBaseDigit_bounds hd
+  | consDigit hd _ ih =>
+    intro b hb
+    rcases List.mem_cons.mp hb with rfl | hr
+    · exact isBaseDigit_bounds hd
+    · exact ih b hr
+  | consSep hd _ ih =>
+    intro b hb
+    rcases List.mem_cons.mp hb with rfl | hr
+    · exact isBaseDigit_bounds hd
+    · rcases List.mem_cons.mp hr with rfl | hr2
+      · decide
+      · exact ih b hr2
+
+private theorem decMagBytes_byte_bounds {bs : List UInt8} {ds : List Nat}
+    (h : DecMagBytes bs ds) : ∀ b ∈ bs, (0x2b : UInt8) ≤ b ∧ b ≤ 0x78 := by
+  rcases h with ⟨rfl, _⟩ | ⟨_, _, _, _, hs⟩
+  · intro b hb; simp only [List.mem_singleton] at hb; subst hb; decide
+  · exact digitSeqBytes_byte_bounds hs
+
+private theorem validIntLitBytes_byte_bounds {bs : List UInt8} {n : Int}
+    (hv : ValidIntLitBytes bs n) : ∀ b ∈ bs, (0x2b : UInt8) ≤ b ∧ b ≤ 0x78 := by
+  intro b hb
+  cases hv with
+  | decUnsigned hm => exact decMagBytes_byte_bounds hm b hb
+  | decPlus hm =>
+    rcases List.mem_cons.mp hb with rfl | hr
+    · decide
+    · exact decMagBytes_byte_bounds hm b hr
+  | decMinus hm =>
+    rcases List.mem_cons.mp hb with rfl | hr
+    · decide
+    · exact decMagBytes_byte_bounds hm b hr
+  | hex hp hs =>
+    rcases List.mem_cons.mp hb with rfl | hr
+    · decide
+    · rcases List.mem_cons.mp hr with rfl | hr2
+      · rcases hp with rfl | rfl <;> decide
+      · exact digitSeqBytes_byte_bounds hs b hr2
+  | oct hp hs =>
+    rcases List.mem_cons.mp hb with rfl | hr
+    · decide
+    · rcases List.mem_cons.mp hr with rfl | hr2
+      · rcases hp with rfl | rfl <;> decide
+      · exact digitSeqBytes_byte_bounds hs b hr2
+  | bin hp hs =>
+    rcases List.mem_cons.mp hb with rfl | hr
+    · decide
+    · rcases List.mem_cons.mp hr with rfl | hr2
+      · rcases hp with rfl | rfl <;> decide
+      · exact digitSeqBytes_byte_bounds hs b hr2
+
+private theorem validIntLit_byte_bounds {s : String} {n : Int} (hv : ValidIntLit s n)
+    (i : Nat) (h : i < s.utf8ByteSize) :
+    (0x2b : UInt8) ≤ s.getUTF8Byte ⟨i⟩ h ∧ s.getUTF8Byte ⟨i⟩ h ≤ 0x78 := by
+  have hil : i < s.toByteArray.data.toList.length := by
+    have : s.toByteArray.data.toList.length = s.utf8ByteSize := by
+      rw [← String.size_toByteArray]; rfl
+    omega
+  have hmem : s.getUTF8Byte ⟨i⟩ h ∈ s.toByteArray.data.toList := by
+    rw [String.getUTF8Byte_eq_getElem]
+    exact List.getElem_mem hil
+  exact validIntLitBytes_byte_bounds hv _ hmem
 
 theorem parseInt_empty : parseInt "" = none := by
   decide +kernel
@@ -720,13 +1208,13 @@ theorem parseInt_formatInt (n : Int) : parseInt (formatInt n) = some n := by
       have hcsne : cs.length ≠ 0 := Nat.ne_of_gt hne
       have hne0b : (Impl.strByteAt (String.ofList cs) 0 == 0x30) = false := beq_false_of_ne hne0
       change Impl.parseInt (String.ofList cs) = some (Int.ofNat (m + 1))
-      unfold Impl.parseInt
+      unfold Impl.parseInt Impl.parseSigned
       simp only [hsz, beq_iff_eq, hcsne, hnep, hnem, hne0b,
         Bool.false_and, Bool.false_eq_true, ↓reduceIte]
       have hpd := parseDecFrom_formatNatAux (String.ofList cs) 0 (m + 1) fun j hj => by
         simpa [cs] using strByteAt_ofList_ascii cs hascii j hj
       simp only [Nat.zero_add] at hpd
-      rw [show Impl.parseDecFrom (String.ofList cs) 0 cs.length = some (m + 1) from hpd]
+      rw [show Impl.parseDecFrom (String.ofList cs) none 0 cs.length = some (m + 1) from hpd]
       rfl
   | negSucc m =>
     let cs := '-' :: Impl.formatNatAux (m + 1) []
@@ -742,7 +1230,7 @@ theorem parseInt_formatInt (n : Int) : parseInt (formatInt n) = some n := by
       rw [strByteAt_ofList_ascii cs hascii 0 (by simp [cs])]
       rfl
     change Impl.parseInt (String.ofList cs) = some (Int.negSucc m)
-    unfold Impl.parseInt
+    unfold Impl.parseInt Impl.parseSigned
     simp only [hsz, hb0, beq_iff_eq,
       show 1 + (Impl.formatNatAux (m + 1) []).length ≠ 0 by omega,
       show (0x2d : UInt8) ≠ 0x2b by decide, ↓reduceIte]
@@ -762,7 +1250,7 @@ theorem formatInt_parseInt_canonical (s : String) (n : Int)
     (hc : isCanonicalDecimal s = true) (hp : parseInt s = some n) : formatInt n = s := by
   unfold isCanonicalDecimal at hc
   change Impl.parseInt s = some n at hp
-  unfold Impl.parseInt at hp
+  unfold Impl.parseInt Impl.parseSigned at hp
   by_cases hlen0 : s.utf8ByteSize == 0
   · simp [hlen0] at hc
   · simp only [hlen0, Bool.false_eq_true, ↓reduceIte] at hc hp
@@ -795,7 +1283,7 @@ theorem formatInt_parseInt_canonical (s : String) (n : Int)
         simp only [hb0_eq, beq_iff_eq, show (0x2d : UInt8) ≠ 0x2b by decide, ↓reduceIte] at hp
         rcases parseDecFrom_isPosDecFrom_format s 1 s.utf8ByteSize hc with ⟨v, hpd, hvpos, hvfmt⟩
         rw [hpd] at hp
-        simp only [Option.map_some, Option.some.injEq] at hp
+        simp only [Option.map_some, ↓reduceIte, Option.some.injEq] at hp
         cases v with
         | zero => omega
         | succ k =>
@@ -870,7 +1358,7 @@ theorem formatInt_parseInt_canonical (s : String) (n : Int)
           Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hp
         rcases parseDecFrom_isPosDecFrom_format s 0 s.utf8ByteSize hc with ⟨v, hpd, _, hvfmt⟩
         rw [hpd] at hp
-        simp only [Option.map_some, Option.some.injEq] at hp
+        simp only [Option.map_some, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hp
         subst hp
         let cs := Impl.formatNatAux v []
         have hascii := formatNatAux_ascii v
@@ -918,123 +1406,301 @@ theorem parseInt_iff_formatInt_of_canonical (s : String) (n : Int)
 theorem parseInt64_iff_parseInt (s : String) (x : Int64) :
     parseInt64 s = some x ↔ parseInt s = some x.toInt := by
   change Impl.parseInt64 s = some x ↔ Impl.parseInt s = some x.toInt
-  unfold Impl.parseInt64
-  cases hp : Impl.parseInt s with
-  | none => simp
-  | some n =>
-    constructor
-    · intro h
-      by_cases h1 : Impl.int64Min ≤ n
-      · by_cases h2 : n ≤ Impl.int64Max
-        · simp only [Bool.and_eq_true, decide_eq_true_eq, h1, h2, and_self, ↓reduceIte,
-            Option.some.injEq] at h
-          subst h
-          rw [int64_toInt_ofInt h1 h2]
-        · simp [h1, h2] at h
-      · simp [h1] at h
-    · intro h
-      have hn : n = x.toInt := Option.some.inj h
-      subst hn
-      rcases int64_toInt_bounds x with ⟨hlo, hhi⟩
-      simp [hlo, hhi]
+  unfold Impl.parseInt64 Impl.parseInt
+  constructor
+  · intro h
+    rcases Option.map_eq_some_iff.mp h with ⟨⟨neg, k⟩, hs, hx⟩
+    rcases (parseSigned_bounded s Impl.int64MaxMag Impl.int64MinMag neg k).mp hs with ⟨hu, hk⟩
+    rw [hu, Option.map_some, Option.some.injEq]
+    subst hx
+    cases neg with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte] at hk ⊢
+      have hlt : k < 2 ^ 63 := by change k ≤ 9223372036854775807 at hk; omega
+      exact (Int64.toInt_ofNat_of_lt hlt).symm
+    | true =>
+      simp only [↓reduceIte] at hk ⊢
+      have hle : k ≤ 2 ^ 63 := by change k ≤ 9223372036854775808 at hk; omega
+      exact (Int64.toInt_neg_ofNat_of_le hle).symm
+  · intro h
+    rcases Option.map_eq_some_iff.mp h with ⟨⟨neg, k⟩, hu, hto⟩
+    rcases int64_toInt_bounds x with ⟨hlo, hhi⟩
+    cases neg with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte] at hto
+      have hto' : (k : Int) = x.toInt := hto
+      have hk : k ≤ Impl.int64MaxMag := by change k ≤ 9223372036854775807; omega
+      have hs := (parseSigned_bounded s Impl.int64MaxMag Impl.int64MinMag false k).mpr ⟨hu, hk⟩
+      rw [hs, Option.map_some, Option.some.injEq]
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      apply Int64.toInt.inj
+      have hlt : k < 2 ^ 63 := by change k ≤ 9223372036854775807 at hk; omega
+      rw [Int64.toInt_ofNat_of_lt hlt]
+      exact hto
+    | true =>
+      simp only [↓reduceIte] at hto
+      have hto' : -(k : Int) = x.toInt := hto
+      have hk : k ≤ Impl.int64MinMag := by change k ≤ 9223372036854775808; omega
+      have hs := (parseSigned_bounded s Impl.int64MaxMag Impl.int64MinMag true k).mpr ⟨hu, hk⟩
+      rw [hs, Option.map_some, Option.some.injEq]
+      simp only [↓reduceIte]
+      apply Int64.toInt.inj
+      have hle : k ≤ 2 ^ 63 := by change k ≤ 9223372036854775808 at hk; omega
+      rw [Int64.toInt_neg_ofNat_of_le hle]
+      exact hto
 
 theorem parseInt64_formatInt (x : Int64) : parseInt64 (formatInt x.toInt) = some x := by
   rw [parseInt64_iff_parseInt]
   exact parseInt_formatInt x.toInt
 
-theorem parseInt64_bounds (s : String) (x : Int64) (h : parseInt64 s = some x) :
-    (-9223372036854775808 : Int) ≤ x.toInt ∧ x.toInt ≤ 9223372036854775807 := by
-  unfold parseInt64 Impl.parseInt64 at h
-  cases hp : Impl.parseInt s with
-  | none => simp [hp] at h
-  | some n =>
-    simp only [hp] at h
-    by_cases h1 : Impl.int64Min ≤ n
-    · by_cases h2 : n ≤ Impl.int64Max
-      · simp only [Bool.and_eq_true, decide_eq_true_eq, h1, h2, and_self, ↓reduceIte,
-          Option.some.injEq] at h
-        subst h
-        rw [int64_toInt_ofInt h1 h2]
-        exact ⟨h1, h2⟩
-      · simp [h1, h2] at h
-    · simp [h1] at h
+theorem parseInt64_bounds (s : String) (x : Int64) (_h : parseInt64 s = some x) :
+    (-9223372036854775808 : Int) ≤ x.toInt ∧ x.toInt ≤ 9223372036854775807 :=
+  int64_toInt_bounds x
 
 theorem parseInt64_of_out_of_bounds (s : String) (n : Int) (h : parseInt s = some n)
     (ho : n < -9223372036854775808 ∨ 9223372036854775807 < n) : parseInt64 s = none := by
-  change Impl.parseInt64 s = none
-  unfold Impl.parseInt64
-  change Impl.parseInt s = some n at h
-  rw [h]
-  have hbf : (decide (Impl.int64Min ≤ n) && decide (n ≤ Impl.int64Max)) = false := by
-    cases ho with
-    | inl hlt =>
-      have : ¬(Impl.int64Min ≤ n) := by change ¬((-9223372036854775808 : Int) ≤ n); omega
-      simp [this]
-    | inr hgt =>
-      have : ¬(n ≤ Impl.int64Max) := by change ¬(n ≤ 9223372036854775807); omega
-      simp [this]
-  simp [hbf]
+  cases h64 : parseInt64 s with
+  | none => rfl
+  | some x =>
+    have hx := (parseInt64_iff_parseInt s x).mp h64
+    have heq : n = x.toInt := Option.some.inj (h.symm.trans hx)
+    rcases int64_toInt_bounds x with ⟨hlo, hhi⟩
+    omega
+
+theorem parseInt_eq_some_iff (s : String) (n : Int) : parseInt s = some n ↔ ValidIntLit s n := by
+  have hbytes : s.toByteArray.data.toList = sliceBytes s 0 s.utf8ByteSize := by
+    simpa using (sliceBytes_eq_drop s 0 s.utf8ByteSize (Nat.zero_add _)).symm
+  unfold ValidIntLit
+  rw [hbytes]
+  change Impl.parseInt s = some n ↔ _
+  unfold Impl.parseInt Impl.parseSigned
+  by_cases h0 : s.utf8ByteSize = 0
+  · simp only [h0, beq_self_eq_true, ↓reduceIte, Option.map_none, reduceCtorEq, sliceBytes,
+      false_iff]
+    intro hv
+    cases hv with
+    | decUnsigned hm => exact decMagBytes_nil_false hm
+  · have h0b : (s.utf8ByteSize == 0) = false := beq_false_of_ne h0
+    simp only [h0b, Bool.false_eq_true, ↓reduceIte]
+    have hsplit1 : sliceBytes s 0 s.utf8ByteSize =
+        Impl.strByteAt s 0 :: sliceBytes s 1 (s.utf8ByteSize - 1) := by
+      have : s.utf8ByteSize = (s.utf8ByteSize - 1) + 1 := by omega
+      conv => lhs; rw [this, sliceBytes]
+    by_cases hp : Impl.strByteAt s 0 = 0x2b
+    · simp only [hp, beq_self_eq_true, ↓reduceIte, Option.map_map]
+      rw [hsplit1, hp]
+      constructor
+      · intro h
+        rcases Option.map_eq_some_iff.mp h with ⟨k, hk, rfl⟩
+        rcases (parseDecFrom_eq_some_iff s 1 s.utf8ByteSize k).mp hk with ⟨ds, hmag, rfl⟩
+        exact ValidIntLitBytes.decPlus hmag
+      · intro hv
+        cases hv with
+        | decUnsigned hm =>
+          rcases hm with ⟨heq, _⟩ | ⟨d0, rest, rfl, _, hseq⟩
+          · exact absurd (List.cons.inj heq).1 (by decide)
+          · have hbd := (isBaseDigit_ten_iff 0x2b d0).mp (decMagBytes_head_digit hseq)
+            exact absurd hbd.1 (by decide)
+        | decPlus hm =>
+          have hk := (parseDecFrom_eq_some_iff s 1 s.utf8ByteSize (evalDigits 10 _)).mpr
+            ⟨_, hm, rfl⟩
+          simp [hk]
+    · have hpb : (Impl.strByteAt s 0 == 0x2b) = false := beq_false_of_ne hp
+      simp only [hpb, Bool.false_eq_true, ↓reduceIte]
+      by_cases hm : Impl.strByteAt s 0 = 0x2d
+      · simp only [hm, beq_self_eq_true, ↓reduceIte, Option.map_map]
+        rw [hsplit1, hm]
+        constructor
+        · intro h
+          rcases Option.map_eq_some_iff.mp h with ⟨k, hk, rfl⟩
+          rcases (parseDecFrom_eq_some_iff s 1 s.utf8ByteSize k).mp hk with ⟨ds, hmag, rfl⟩
+          exact ValidIntLitBytes.decMinus hmag
+        · intro hv
+          cases hv with
+          | decUnsigned hmag =>
+            rcases hmag with ⟨heq, _⟩ | ⟨d0, rest, rfl, _, hseq⟩
+            · exact absurd (List.cons.inj heq).1 (by decide)
+            · have hbd := (isBaseDigit_ten_iff 0x2d d0).mp (decMagBytes_head_digit hseq)
+              exact absurd hbd.1 (by decide)
+          | decMinus hmag =>
+            have hk := (parseDecFrom_eq_some_iff s 1 s.utf8ByteSize (evalDigits 10 _)).mpr
+              ⟨_, hmag, rfl⟩
+            simp [hk]
+      · have hmb : (Impl.strByteAt s 0 == 0x2d) = false := beq_false_of_ne hm
+        simp only [hmb, Bool.false_eq_true, ↓reduceIte]
+        by_cases hz : Impl.strByteAt s 0 = 0x30 ∧ 2 ≤ s.utf8ByteSize
+        · rcases hz with ⟨hz0, hge2⟩
+          have hsplit2 : sliceBytes s 0 s.utf8ByteSize =
+              0x30 :: Impl.strByteAt s 1 :: sliceBytes s 2 (s.utf8ByteSize - 2) := by
+            have : s.utf8ByteSize - 1 = (s.utf8ByteSize - 2) + 1 := by omega
+            rw [hsplit1, hz0, this, sliceBytes]
+          have hnoDec : ∀ ds, ¬DecMagBytes
+              (0x30 :: Impl.strByteAt s 1 :: sliceBytes s 2 (s.utf8ByteSize - 2)) ds := by
+            intro ds hmag
+            rcases hmag with ⟨heq, _⟩ | ⟨d0, rest, rfl, hge1, hseq⟩
+            · cases (List.cons.inj heq).2
+            · have hbd := (isBaseDigit_ten_iff 0x30 d0).mp (decMagBytes_head_digit hseq)
+              have : d0 = 0 := hbd.2.2
+              omega
+          simp only [hz0, beq_self_eq_true, decide_eq_true hge2, Bool.and_true, ↓reduceIte]
+          rw [hsplit2]
+          by_cases hx : Impl.strByteAt s 1 = 0x78 ∨ Impl.strByteAt s 1 = 0x58
+          · have hxb : (Impl.strByteAt s 1 == 0x78 || Impl.strByteAt s 1 == 0x58) = true := by
+              rcases hx with h | h <;> simp [h]
+            simp only [hxb, ↓reduceIte, Option.map_map]
+            constructor
+            · intro h
+              rcases Option.map_eq_some_iff.mp h with ⟨k, hk, rfl⟩
+              rcases (scanDigits_eq_some_iff s 16 2 (s.utf8ByteSize - 2) 0 true k).mp hk with
+                ⟨ds, hseq, rfl⟩
+              simp only [ScanSeq, ↓reduceIte] at hseq
+              simpa [Nat.zero_mul, Nat.zero_add] using ValidIntLitBytes.hex hx hseq
+            · intro hv
+              cases hv with
+              | decUnsigned hmag => exact absurd hmag (hnoDec _)
+              | @hex _ _ ds _ hseq =>
+                have hk := (scanDigits_eq_some_iff s 16 2 (s.utf8ByteSize - 2) 0 true
+                  (evalDigits 16 ds)).mpr ⟨ds, by simpa [ScanSeq] using hseq, by simp⟩
+                simp [hk]
+              | oct h _ => rcases hx with hx | hx <;> rcases h with h | h <;>
+                  exact absurd (hx.symm.trans h) (by decide)
+              | bin h _ => rcases hx with hx | hx <;> rcases h with h | h <;>
+                  exact absurd (hx.symm.trans h) (by decide)
+          · have hxb : (Impl.strByteAt s 1 == 0x78 || Impl.strByteAt s 1 == 0x58) = false := by
+              simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+              exact ⟨fun h => hx (Or.inl h), fun h => hx (Or.inr h)⟩
+            simp only [hxb, Bool.false_eq_true, ↓reduceIte]
+            by_cases ho : Impl.strByteAt s 1 = 0x6f ∨ Impl.strByteAt s 1 = 0x4f
+            · have hob : (Impl.strByteAt s 1 == 0x6f || Impl.strByteAt s 1 == 0x4f) = true := by
+                rcases ho with h | h <;> simp [h]
+              simp only [hob, ↓reduceIte, Option.map_map]
+              constructor
+              · intro h
+                rcases Option.map_eq_some_iff.mp h with ⟨k, hk, rfl⟩
+                rcases (scanDigits_eq_some_iff s 8 2 (s.utf8ByteSize - 2) 0 true k).mp hk with
+                  ⟨ds, hseq, rfl⟩
+                simp only [ScanSeq, ↓reduceIte] at hseq
+                simpa [Nat.zero_mul, Nat.zero_add] using ValidIntLitBytes.oct ho hseq
+              · intro hv
+                cases hv with
+                | decUnsigned hmag => exact absurd hmag (hnoDec _)
+                | hex h _ => exact absurd h hx
+                | @oct _ _ ds _ hseq =>
+                  have hk := (scanDigits_eq_some_iff s 8 2 (s.utf8ByteSize - 2) 0 true
+                    (evalDigits 8 ds)).mpr ⟨ds, by simpa [ScanSeq] using hseq, by simp⟩
+                  simp [hk]
+                | bin h _ => rcases ho with ho | ho <;> rcases h with h | h <;>
+                    exact absurd (ho.symm.trans h) (by decide)
+            · have hob : (Impl.strByteAt s 1 == 0x6f || Impl.strByteAt s 1 == 0x4f) = false := by
+                simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+                exact ⟨fun h => ho (Or.inl h), fun h => ho (Or.inr h)⟩
+              simp only [hob, Bool.false_eq_true, ↓reduceIte]
+              by_cases hb : Impl.strByteAt s 1 = 0x62 ∨ Impl.strByteAt s 1 = 0x42
+              · have hbb : (Impl.strByteAt s 1 == 0x62 || Impl.strByteAt s 1 == 0x42) = true := by
+                  rcases hb with h | h <;> simp [h]
+                simp only [hbb, ↓reduceIte, Option.map_map]
+                constructor
+                · intro h
+                  rcases Option.map_eq_some_iff.mp h with ⟨k, hk, rfl⟩
+                  rcases (scanDigits_eq_some_iff s 2 2 (s.utf8ByteSize - 2) 0 true k).mp hk with
+                    ⟨ds, hseq, rfl⟩
+                  simp only [ScanSeq, ↓reduceIte] at hseq
+                  simpa [Nat.zero_mul, Nat.zero_add] using ValidIntLitBytes.bin hb hseq
+                · intro hv
+                  cases hv with
+                  | decUnsigned hmag => exact absurd hmag (hnoDec _)
+                  | hex h _ => exact absurd h hx
+                  | oct h _ => exact absurd h ho
+                  | @bin _ _ ds _ hseq =>
+                    have hk := (scanDigits_eq_some_iff s 2 2 (s.utf8ByteSize - 2) 0 true
+                      (evalDigits 2 ds)).mpr ⟨ds, by simpa [ScanSeq] using hseq, by simp⟩
+                    simp [hk]
+              · have hbb : (Impl.strByteAt s 1 == 0x62 || Impl.strByteAt s 1 == 0x42) = false := by
+                  simp only [Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+                  exact ⟨fun h => hb (Or.inl h), fun h => hb (Or.inr h)⟩
+                simp only [hbb, Bool.false_eq_true, ↓reduceIte, Option.map_none, reduceCtorEq,
+                  false_iff]
+                intro hv
+                cases hv with
+                | decUnsigned hmag => exact hnoDec _ hmag
+                | hex h _ => exact hx h
+                | oct h _ => exact ho h
+                | bin h _ => exact hb h
+        · have hzb : (Impl.strByteAt s 0 == 0x30 && decide (2 ≤ s.utf8ByteSize)) = false := by
+            by_cases hc : Impl.strByteAt s 0 = 0x30
+            · have : ¬(2 ≤ s.utf8ByteSize) := fun h => hz ⟨hc, h⟩
+              simp [hc, this]
+            · simp [beq_false_of_ne hc]
+          simp only [hzb, Bool.false_eq_true, ↓reduceIte, Option.map_map]
+          have hlen_slice : ∀ i r, (sliceBytes s i r).length = r := by
+            intro i r; induction r generalizing i with
+            | zero => rfl
+            | succ r ih => simp [sliceBytes, ih]
+          constructor
+          · intro h
+            rcases Option.map_eq_some_iff.mp h with ⟨k, hk, rfl⟩
+            rcases (parseDecFrom_eq_some_iff s 0 s.utf8ByteSize k).mp hk with ⟨ds, hmag, rfl⟩
+            simpa only [Nat.sub_zero, Function.comp_def, Bool.false_eq_true, ↓reduceIte] using
+              ValidIntLitBytes.decUnsigned hmag
+          · intro hv
+            generalize hxs : sliceBytes s 0 s.utf8ByteSize = xs at hv
+            cases hv with
+            | @decUnsigned _ ds hmag =>
+              subst hxs
+              have hk := (parseDecFrom_eq_some_iff s 0 s.utf8ByteSize (evalDigits 10 ds)).mpr
+                ⟨ds, by simpa only [Nat.sub_zero] using hmag, rfl⟩
+              simp [hk]
+            | decPlus _ =>
+              rw [hsplit1] at hxs
+              exact absurd (List.cons.inj hxs).1 hp
+            | decMinus _ =>
+              rw [hsplit1] at hxs
+              exact absurd (List.cons.inj hxs).1 hm
+            | hex _ _ =>
+              have hlen := congrArg List.length hxs
+              rw [hlen_slice] at hlen
+              rw [hsplit1] at hxs
+              exact absurd ⟨(List.cons.inj hxs).1, by simp at hlen; omega⟩ hz
+            | oct _ _ =>
+              have hlen := congrArg List.length hxs
+              rw [hlen_slice] at hlen
+              rw [hsplit1] at hxs
+              exact absurd ⟨(List.cons.inj hxs).1, by simp at hlen; omega⟩ hz
+            | bin _ _ =>
+              have hlen := congrArg List.length hxs
+              rw [hlen_slice] at hlen
+              rw [hsplit1] at hxs
+              exact absurd ⟨(List.cons.inj hxs).1, by simp at hlen; omega⟩ hz
+
+theorem parseInt64_eq_some_iff (s : String) (x : Int64) :
+    parseInt64 s = some x ↔ ValidIntLit s x.toInt :=
+  (parseInt64_iff_parseInt s x).trans (parseInt_eq_some_iff s x.toInt)
+
+theorem validIntLit_det {s : String} {n₁ n₂ : Int}
+    (h1 : ValidIntLit s n₁) (h2 : ValidIntLit s n₂) : n₁ = n₂ := by
+  have e1 := (parseInt_eq_some_iff s n₁).mpr h1
+  exact Option.some.inj (e1.symm.trans ((parseInt_eq_some_iff s n₂).mpr h2))
 
 theorem parseInt_rejects_non_ascii (s : String) (i : Nat) (h : i < s.utf8ByteSize)
     (hb : 0x80 ≤ s.getUTF8Byte ⟨i⟩ h) : parseInt s = none := by
-  have hbs : 0x80 ≤ Impl.strByteAt s i := by rwa [strByteAt_eq_getUTF8Byte s i h]
-  have hne0 : s.utf8ByteSize ≠ 0 := by omega
-  change Impl.parseInt s = none
-  unfold Impl.parseInt
-  simp only [beq_iff_eq, hne0, ↓reduceIte]
-  by_cases hi0 : i = 0
-  · subst hi0
-    have hn : 128 ≤ (Impl.strByteAt s 0).toNat := hbs
-    have h1 : Impl.strByteAt s 0 ≠ 0x2b := fun e => by
-      have := congrArg UInt8.toNat e; change (Impl.strByteAt s 0).toNat = 43 at this; omega
-    have h2 : Impl.strByteAt s 0 ≠ 0x2d := fun e => by
-      have := congrArg UInt8.toNat e; change (Impl.strByteAt s 0).toNat = 45 at this; omega
-    have h3 : Impl.strByteAt s 0 ≠ 0x30 := fun e => by
-      have := congrArg UInt8.toNat e; change (Impl.strByteAt s 0).toNat = 48 at this; omega
-    have h3b : (Impl.strByteAt s 0 == 0x30) = false := beq_false_of_ne h3
-    simp only [h1, h2, h3b, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
-    rw [parseDecFrom_rejects_non_ascii s 0 s.utf8ByteSize 0 (Nat.le_refl 0) h hbs]
-    rfl
-  · by_cases hc_plus : Impl.strByteAt s 0 = 0x2b
-    · simp only [hc_plus, ↓reduceIte]
-      rw [parseDecFrom_rejects_non_ascii s 1 s.utf8ByteSize i (by omega) h hbs]
-      rfl
-    · by_cases hc_minus : Impl.strByteAt s 0 = 0x2d
-      · simp only [hc_minus, show (0x2d : UInt8) ≠ 0x2b by decide, ↓reduceIte]
-        rw [parseDecFrom_rejects_non_ascii s 1 s.utf8ByteSize i (by omega) h hbs]
-        rfl
-      · by_cases hc_zero : Impl.strByteAt s 0 = 0x30
-        · have hge2 : 2 ≤ s.utf8ByteSize := by omega
-          simp only [hc_zero, show (0x30 : UInt8) ≠ 0x2b by decide,
-            show (0x30 : UInt8) ≠ 0x2d by decide, hge2, beq_self_eq_true, decide_true,
-            Bool.and_true, ↓reduceIte]
-          by_cases hi1 : i = 1
-          · subst hi1
-            have hn : 128 ≤ (Impl.strByteAt s 1).toNat := hbs
-            have hx1 : Impl.strByteAt s 1 ≠ 0x78 := fun e => by
-              have := congrArg UInt8.toNat e; change (Impl.strByteAt s 1).toNat = 120 at this; omega
-            have hx2 : Impl.strByteAt s 1 ≠ 0x58 := fun e => by
-              have := congrArg UInt8.toNat e; change (Impl.strByteAt s 1).toNat = 88 at this; omega
-            have ho1 : Impl.strByteAt s 1 ≠ 0x6f := fun e => by
-              have := congrArg UInt8.toNat e; change (Impl.strByteAt s 1).toNat = 111 at this; omega
-            have ho2 : Impl.strByteAt s 1 ≠ 0x4f := fun e => by
-              have := congrArg UInt8.toNat e; change (Impl.strByteAt s 1).toNat = 79 at this; omega
-            have hb1 : Impl.strByteAt s 1 ≠ 0x62 := fun e => by
-              have := congrArg UInt8.toNat e; change (Impl.strByteAt s 1).toNat = 98 at this; omega
-            have hb2 : Impl.strByteAt s 1 ≠ 0x42 := fun e => by
-              have := congrArg UInt8.toNat e; change (Impl.strByteAt s 1).toNat = 66 at this; omega
-            simp [hx1, hx2, ho1, ho2, hb1, hb2]
-          · split
-            · rw [parsePrefixed_rejects_non_ascii s 16 s.utf8ByteSize i (by omega) h hbs]; rfl
-            · split
-              · rw [parsePrefixed_rejects_non_ascii s 8 s.utf8ByteSize i (by omega) h hbs]; rfl
-              · split
-                · rw [parsePrefixed_rejects_non_ascii s 2 s.utf8ByteSize i (by omega) h hbs]; rfl
-                · rfl
-        · have h3b : (Impl.strByteAt s 0 == 0x30) = false := beq_false_of_ne hc_zero
-          simp only [hc_plus, hc_minus, h3b, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
-          rw [parseDecFrom_rejects_non_ascii s 0 s.utf8ByteSize i (Nat.zero_le i) h hbs]
-          rfl
+  cases hp : parseInt s with
+  | none => rfl
+  | some n =>
+    have ⟨_, hhi⟩ := validIntLit_byte_bounds ((parseInt_eq_some_iff s n).mp hp) i h
+    have : 0x80 ≤ (s.getUTF8Byte ⟨i⟩ h).toNat := hb
+    have : (s.getUTF8Byte ⟨i⟩ h).toNat ≤ 0x78 := hhi
+    omega
+
+theorem parseInt_rejects_whitespace (s : String) (i : Nat) (h : i < s.utf8ByteSize)
+    (hb : isAsciiWhitespace (s.getUTF8Byte ⟨i⟩ h) = true) : parseInt s = none := by
+  cases hp : parseInt s with
+  | none => rfl
+  | some n =>
+    have ⟨hlo, _⟩ := validIntLit_byte_bounds ((parseInt_eq_some_iff s n).mp hp) i h
+    unfold isAsciiWhitespace at hb
+    simp only [Bool.or_eq_true, beq_iff_eq] at hb
+    rcases hb with (((((heq | heq) | heq) | heq) | heq) | heq) <;>
+      · rw [heq] at hlo; exact absurd hlo (by decide)
 
 theorem vec_parseInt_zero : parseInt "0" = some 0 := by decide +kernel
 theorem vec_parseInt_plus_zero : parseInt "+0" = some 0 := by decide +kernel

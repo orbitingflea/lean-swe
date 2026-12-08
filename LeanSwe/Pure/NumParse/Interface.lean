@@ -18,8 +18,8 @@ def parseInt (s : String) : Option Int :=
 Parse an ASCII integer literal into a signed 64-bit `Int64`, returning `none` if malformed or out
 of range.
 
-Delegates to `parseInt` to parse the exact `Int` before checking the inclusive range
-`[-2^63, 2^63 - 1]` (`[-9223372036854775808, 9223372036854775807]`).
+Accepts the same grammar as `parseInt` and enforces the inclusive range `[-2^63, 2^63 - 1]`
+(`[-9223372036854775808, 9223372036854775807]`) during scanning so overflowing literals fail early.
 -/
 def parseInt64 (s : String) : Option Int64 :=
   Impl.parseInt64 s
