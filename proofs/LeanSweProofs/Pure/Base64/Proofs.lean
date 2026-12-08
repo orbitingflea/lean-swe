@@ -137,196 +137,136 @@ private theorem string_ext_strByteAt {s1 s2 : String}
         String.getUTF8Byte_eq_getElem, String.getUTF8Byte_eq_getElem] at h
     exact h
 
-private theorem char_ofNat_val_lt (n : Nat) (hn : n < 0x80) :
-    (Char.ofNat n).val.toNat = n := by
-  have hv : n.isValidChar := by
-    unfold Nat.isValidChar
-    exact Or.inl (by omega)
-  simp [Char.ofNat, Char.ofNatAux, hv]
+def standardAlphabet : String :=
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-private theorem char_ofNat_toUInt8 (n : Nat) (hn : n < 0x80) :
-    (Char.ofNat n).val.toUInt8.toNat = n := by
-  rw [UInt32.toNat_toUInt8, char_ofNat_val_lt n hn]
-  omega
+def urlSafeAlphabet : String :=
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+def alphabet : Variant → String
+  | .standard => standardAlphabet
+  | .urlSafe => urlSafeAlphabet
+
+theorem alphabet_utf8ByteSize (v : Variant) : (alphabet v).utf8ByteSize = 64 := by
+  cases v <;> rfl
+
+def specByte (v : Variant) (i : Fin 64) : UInt8 :=
+  (alphabet v).getUTF8Byte ⟨i.val⟩
+    (show i.val < (alphabet v).utf8ByteSize by rw [alphabet_utf8ByteSize]; exact i.isLt)
+
+def specChar (v : Variant) (i : Fin 64) : Char :=
+  Char.ofNat (specByte v i).toNat
+
+private def findByte (b : UInt8) (idx : Nat) : List UInt8 → Option UInt8
+  | [] => none
+  | x :: xs => if x == b then some (UInt8.ofNat idx) else findByte b (idx + 1) xs
+
+def specDecodeByte (v : Variant) (b : UInt8) : Option UInt8 :=
+  findByte b 0 (alphabet v).toByteArray.data.toList
+
+private theorem findByte_some (b x : UInt8) (idx : Nat) (xs : List UInt8)
+    (hlen : idx + xs.length ≤ 256) (h : findByte b idx xs = some x) :
+    ∃ (k : Nat) (hk : k < xs.length), x.toNat = idx + k ∧ xs[k] = b := by
+  induction xs generalizing idx with
+  | nil => simp [findByte] at h
+  | cons y ys ih =>
+    unfold findByte at h
+    by_cases hy : (y == b) = true
+    · simp only [hy, ↓reduceIte, Option.some.injEq] at h; subst h
+      refine ⟨0, Nat.zero_lt_succ _, ?_, beq_iff_eq.mp hy⟩
+      simp only [Nat.add_zero]
+      exact Nat.mod_eq_of_lt (by simp at hlen; omega)
+    · simp only [hy, Bool.false_eq_true, ↓reduceIte] at h
+      obtain ⟨k, hk, hxk, hget⟩ := ih (idx + 1) (by simp at hlen; omega) h
+      exact ⟨k + 1, Nat.succ_lt_succ hk, by omega, hget⟩
+
+theorem specDecodeByte_some (v : Variant) (b x : UInt8)
+    (h : specDecodeByte v b = some x) :
+    ∃ hlt : x.toNat < 64, specByte v ⟨x.toNat, hlt⟩ = b := by
+  have hlen : (alphabet v).toByteArray.data.toList.length = 64 := by
+    change (alphabet v).toByteArray.size = 64
+    rw [String.size_toByteArray, alphabet_utf8ByteSize]
+  obtain ⟨k, hk, hxk, hget⟩ := findByte_some b x 0 _ (by omega) h
+  have hlt : x.toNat < 64 := by omega
+  refine ⟨hlt, ?_⟩
+  unfold specByte; rw [String.getUTF8Byte_eq_getElem]
+  have hkx : x.toNat = k := by omega
+  subst hkx; exact hget
+
+private theorem spec64_ok (v : Variant) (i : Fin 64) :
+    specByte v i < 0x80 ∧ specByte v i ≠ 0x3d ∧
+    (specChar v i).val < 0x80 ∧ (specChar v i).val.toUInt8 = specByte v i ∧
+    Impl.encodeChar v (UInt8.ofNat i.val) = specChar v i ∧
+    specDecodeByte v (specByte v i) = some (UInt8.ofNat i.val) := by
+  cases v <;> (revert i; decide +kernel)
+
+theorem specByte_lt_0x80 (v : Variant) (i : Fin 64) : specByte v i < 0x80 :=
+  (spec64_ok v i).1
+
+theorem specByte_ne_pad (v : Variant) (i : Fin 64) : specByte v i ≠ 0x3d :=
+  (spec64_ok v i).2.1
+
+theorem specChar_val_toUInt8 (v : Variant) (i : Fin 64) :
+    (specChar v i).val.toUInt8 = specByte v i :=
+  (spec64_ok v i).2.2.2.1
+
+theorem encodeChar_eq_specChar (v : Variant) (x : UInt8) (hx : x < 64) :
+    Impl.encodeChar v x = specChar v ⟨x.toNat, hx⟩ := by
+  simpa [UInt8.ofNat_toNat] using (spec64_ok v ⟨x.toNat, hx⟩).2.2.2.2.1
+
+theorem specDecodeByte_specByte (v : Variant) (i : Fin 64) :
+    specDecodeByte v (specByte v i) = some (UInt8.ofNat i.val) :=
+  (spec64_ok v i).2.2.2.2.2
+
+theorem decodeByte_eq_specDecodeByte (v : Variant) (b : UInt8) :
+    Impl.decodeByte v b = specDecodeByte v b := by
+  have h : ∀ i : Fin 256,
+      Impl.decodeByte v (UInt8.ofNat i.val) = specDecodeByte v (UInt8.ofNat i.val) := by
+    cases v <;> decide +kernel
+  simpa [UInt8.ofNat_toNat] using h ⟨b.toNat, b.toBitVec.isLt⟩
+
+private theorem encodeChar_clamp (v : Variant) (x : UInt8) (hx : ¬x < 64) :
+    Impl.encodeChar v x = specChar v ⟨63, by decide⟩ := by
+  have hx' : ¬x.toNat < 64 := hx
+  have h1 : ¬x < 26 := by change ¬x.toNat < 26; omega
+  have h2 : ¬x < 52 := by change ¬x.toNat < 52; omega
+  have h3 : ¬x < 62 := by change ¬x.toNat < 62; omega
+  have h4 : (x == 62) = false := by
+    simp only [beq_eq_false_iff_ne, ne_eq]; rintro rfl; exact hx (by decide)
+  unfold Impl.encodeChar
+  simp only [h1, h2, h3, h4, ↓reduceIte, Bool.false_eq_true]
+  cases v <;> decide +kernel
 
 private theorem encodeChar_ascii (v : Variant) (x : UInt8) :
     (Impl.encodeChar v x).val < 0x80 := by
-  change (Impl.encodeChar v x).val.toNat < 0x80
-  unfold Impl.encodeChar
-  by_cases h1 : x < 26
-  · have : x.toNat < 26 := h1
-    simp only [h1, ↓reduceIte]; rw [char_ofNat_val_lt _ (by omega)]; omega
-  · by_cases h2 : x < 52
-    · have : x.toNat < 52 := h2
-      simp only [h1, h2, ↓reduceIte]; rw [char_ofNat_val_lt _ (by omega)]; omega
-    · by_cases h3 : x < 62
-      · have : ¬(x.toNat < 52) := h2; have : x.toNat < 62 := h3
-        simp only [h1, h2, h3, ↓reduceIte]; rw [char_ofNat_val_lt _ (by omega)]; omega
-      · by_cases h4 : x == 62
-        · simp only [h1, h2, h3, h4, ↓reduceIte]; cases v <;> decide
-        · simp only [h1, h2, h3, h4, ↓reduceIte, Bool.false_eq_true]; cases v <;> decide
+  by_cases hx : x < 64
+  · rw [encodeChar_eq_specChar v x hx]; exact (spec64_ok v _).2.2.1
+  · rw [encodeChar_clamp v x hx]; exact (spec64_ok v _).2.2.1
 
 private theorem encodeChar_byte_lt_0x80 (v : Variant) (x : UInt8) :
     (Impl.encodeChar v x).val.toUInt8 < 0x80 := by
-  change (Impl.encodeChar v x).val.toUInt8.toNat < 0x80
-  have h : (Impl.encodeChar v x).val.toNat < 0x80 := encodeChar_ascii v x
-  rw [UInt32.toNat_toUInt8]
-  omega
+  by_cases hx : x < 64
+  · rw [encodeChar_eq_specChar v x hx, specChar_val_toUInt8]; exact specByte_lt_0x80 v _
+  · rw [encodeChar_clamp v x hx, specChar_val_toUInt8]; exact specByte_lt_0x80 v _
 
 private theorem encodeChar_ne_pad (v : Variant) (x : UInt8) :
     (Impl.encodeChar v x).val.toUInt8 ≠ 0x3d := by
-  intro heq
-  have hn : (Impl.encodeChar v x).val.toUInt8.toNat = 0x3d := congrArg UInt8.toNat heq
-  unfold Impl.encodeChar at hn
-  by_cases h1 : x < 26
-  · have : x.toNat < 26 := h1
-    simp only [h1, ↓reduceIte] at hn; rw [char_ofNat_toUInt8 _ (by omega)] at hn; omega
-  · by_cases h2 : x < 52
-    · have : ¬(x.toNat < 26) := h1; have : x.toNat < 52 := h2
-      simp only [h1, h2, ↓reduceIte] at hn; rw [char_ofNat_toUInt8 _ (by omega)] at hn; omega
-    · by_cases h3 : x < 62
-      · have : ¬(x.toNat < 52) := h2; have : x.toNat < 62 := h3
-        simp only [h1, h2, h3, ↓reduceIte] at hn; rw [char_ofNat_toUInt8 _ (by omega)] at hn; omega
-      · by_cases h4 : x == 62
-        · simp only [h1, h2, h3, h4, ↓reduceIte] at hn; cases v <;> simp at hn
-        · simp only [h1, h2, h3, h4, ↓reduceIte, Bool.false_eq_true] at hn; cases v <;> simp at hn
+  by_cases hx : x < 64
+  · rw [encodeChar_eq_specChar v x hx, specChar_val_toUInt8]; exact specByte_ne_pad v _
+  · rw [encodeChar_clamp v x hx, specChar_val_toUInt8]; exact specByte_ne_pad v _
 
 private theorem decodeByte_encodeChar (v : Variant) (x : UInt8) (hx : x < 64) :
     Impl.decodeByte v (Impl.encodeChar v x).val.toUInt8 = some x := by
-  have hxn : x.toNat < 64 := hx
-  unfold Impl.encodeChar
-  by_cases h1 : x < 26
-  · have : x.toNat < 26 := h1
-    simp only [h1, ↓reduceIte]
-    unfold Impl.decodeByte
-    have hb : (Char.ofNat (x.toNat + 65)).val.toUInt8.toNat = x.toNat + 65 :=
-      char_ofNat_toUInt8 _ (by omega)
-    have hc1 : (0x41 <= (Char.ofNat (x.toNat + 65)).val.toUInt8 &&
-        (Char.ofNat (x.toNat + 65)).val.toUInt8 <= 0x5a) = true := by
-      simp only [Bool.and_eq_true, decide_eq_true_eq, UInt8.le_iff_toNat_le, hb]
-      change 65 ≤ x.toNat + 65 ∧ x.toNat + 65 ≤ 90; omega
-    simp only [hc1, ↓reduceIte]
-    congr 1
-    apply UInt8.toNat_inj.mp
-    rw [UInt8.toNat_sub_of_le _ _ (by rw [UInt8.le_iff_toNat_le, hb]; change 65 ≤ _; omega), hb]
-    change x.toNat + 65 - 65 = x.toNat; omega
-  · by_cases h2 : x < 52
-    · have : ¬(x.toNat < 26) := h1; have : x.toNat < 52 := h2
-      simp only [h1, h2, ↓reduceIte]
-      unfold Impl.decodeByte
-      have hb : (Char.ofNat (x.toNat + 71)).val.toUInt8.toNat = x.toNat + 71 :=
-        char_ofNat_toUInt8 _ (by omega)
-      have hc1 : (0x41 <= (Char.ofNat (x.toNat + 71)).val.toUInt8 &&
-          (Char.ofNat (x.toNat + 71)).val.toUInt8 <= 0x5a) = false := by
-        simp only [Bool.and_eq_false_imp, decide_eq_true_eq, decide_eq_false_iff_not,
-          UInt8.le_iff_toNat_le, hb]
-        intro _; change ¬(x.toNat + 71 ≤ 90); omega
-      have hc2 : (0x61 <= (Char.ofNat (x.toNat + 71)).val.toUInt8 &&
-          (Char.ofNat (x.toNat + 71)).val.toUInt8 <= 0x7a) = true := by
-        simp only [Bool.and_eq_true, decide_eq_true_eq, UInt8.le_iff_toNat_le, hb]
-        change 97 ≤ x.toNat + 71 ∧ x.toNat + 71 ≤ 122; omega
-      simp only [hc1, hc2, Bool.false_eq_true, ↓reduceIte]
-      congr 1
-      apply UInt8.toNat_inj.mp
-      rw [UInt8.toNat_sub_of_le _ _ (by rw [UInt8.le_iff_toNat_le, hb]; change 71 ≤ _; omega), hb]
-      change x.toNat + 71 - 71 = x.toNat; omega
-    · by_cases h3 : x < 62
-      · have : ¬(x.toNat < 52) := h2; have : x.toNat < 62 := h3
-        simp only [h1, h2, h3, ↓reduceIte]
-        unfold Impl.decodeByte
-        have hb : (Char.ofNat (x.toNat - 4)).val.toUInt8.toNat = x.toNat - 4 :=
-          char_ofNat_toUInt8 _ (by omega)
-        have hc1 : (0x41 <= (Char.ofNat (x.toNat - 4)).val.toUInt8 &&
-            (Char.ofNat (x.toNat - 4)).val.toUInt8 <= 0x5a) = false := by
-          simp only [Bool.and_eq_false_imp, decide_eq_true_eq, decide_eq_false_iff_not,
-            UInt8.le_iff_toNat_le, hb]
-          intro hge; change 65 ≤ x.toNat - 4 at hge; omega
-        have hc2 : (0x61 <= (Char.ofNat (x.toNat - 4)).val.toUInt8 &&
-            (Char.ofNat (x.toNat - 4)).val.toUInt8 <= 0x7a) = false := by
-          simp only [Bool.and_eq_false_imp, decide_eq_true_eq, decide_eq_false_iff_not,
-            UInt8.le_iff_toNat_le, hb]
-          intro hge; change 97 ≤ x.toNat - 4 at hge; omega
-        have hc3 : (0x30 <= (Char.ofNat (x.toNat - 4)).val.toUInt8 &&
-            (Char.ofNat (x.toNat - 4)).val.toUInt8 <= 0x39) = true := by
-          simp only [Bool.and_eq_true, decide_eq_true_eq, UInt8.le_iff_toNat_le, hb]
-          change 48 ≤ x.toNat - 4 ∧ x.toNat - 4 ≤ 57; omega
-        simp only [hc1, hc2, hc3, Bool.false_eq_true, ↓reduceIte]
-        congr 1
-        apply UInt8.toNat_inj.mp
-        rw [UInt8.toNat_add, hb]
-        change (x.toNat - 4 + 4) % 256 = x.toNat; omega
-      · have : ¬(x.toNat < 62) := h3
-        by_cases h4 : x = 62
-        · subst h4; cases v <;> decide
-        · have h5 : x = 63 := by
-            apply UInt8.toNat_inj.mp
-            have : x.toNat ≠ 62 := fun hc => h4 (UInt8.toNat_inj.mp hc)
-            change x.toNat = 63; omega
-          subst h5; cases v <;> decide
+  rw [decodeByte_eq_specDecodeByte, encodeChar_eq_specChar v x hx, specChar_val_toUInt8,
+      specDecodeByte_specByte]
+  simp [UInt8.ofNat_toNat]
 
 private theorem decodeByte_some (v : Variant) (b x : UInt8)
     (h : Impl.decodeByte v b = some x) :
     x < 64 ∧ (Impl.encodeChar v x).val.toUInt8 = b := by
-  unfold Impl.decodeByte at h
-  by_cases hc1 : (0x41 <= b && b <= 0x5a) = true
-  · simp only [hc1, ↓reduceIte] at h
-    injection h with hx; subst hx
-    simp only [Bool.and_eq_true, decide_eq_true_eq, UInt8.le_iff_toNat_le] at hc1
-    have hb1 : 65 ≤ b.toNat := hc1.1
-    have hb2 : b.toNat ≤ 90 := hc1.2
-    have hsub : (b - 0x41).toNat = b.toNat - 65 :=
-      UInt8.toNat_sub_of_le b 0x41 (by rw [UInt8.le_iff_toNat_le]; exact hb1)
-    refine ⟨by change (b - 0x41).toNat < 64; omega, ?_⟩
-    unfold Impl.encodeChar
-    have hlt : b - 0x41 < 26 := by change (b - 0x41).toNat < 26; omega
-    simp only [hlt, ↓reduceIte]
-    apply UInt8.toNat_inj.mp
-    rw [char_ofNat_toUInt8 _ (by omega), hsub]; omega
-  · simp only [hc1] at h
-    by_cases hc2 : (0x61 <= b && b <= 0x7a) = true
-    · simp only [hc2, ↓reduceIte] at h
-      injection h with hx; subst hx
-      simp only [Bool.and_eq_true, decide_eq_true_eq, UInt8.le_iff_toNat_le] at hc2
-      have hb1 : 97 ≤ b.toNat := hc2.1
-      have hb2 : b.toNat ≤ 122 := hc2.2
-      have hsub : (b - 0x47).toNat = b.toNat - 71 :=
-        UInt8.toNat_sub_of_le b 0x47 (by rw [UInt8.le_iff_toNat_le]; change 71 ≤ b.toNat; omega)
-      refine ⟨by change (b - 0x47).toNat < 64; omega, ?_⟩
-      unfold Impl.encodeChar
-      have hlt1 : ¬(b - 0x47 < 26) := by change ¬((b - 0x47).toNat < 26); omega
-      have hlt2 : b - 0x47 < 52 := by change (b - 0x47).toNat < 52; omega
-      simp only [hlt1, hlt2, ↓reduceIte]
-      apply UInt8.toNat_inj.mp
-      rw [char_ofNat_toUInt8 _ (by omega), hsub]; omega
-    · simp only [hc2] at h
-      by_cases hc3 : (0x30 <= b && b <= 0x39) = true
-      · simp only [hc3, ↓reduceIte] at h
-        injection h with hx; subst hx
-        simp only [Bool.and_eq_true, decide_eq_true_eq, UInt8.le_iff_toNat_le] at hc3
-        have hb1 : 48 ≤ b.toNat := hc3.1
-        have hb2 : b.toNat ≤ 57 := hc3.2
-        have hadd : (b + 0x04).toNat = b.toNat + 4 := by
-          rw [UInt8.toNat_add]; change (b.toNat + 4) % 256 = b.toNat + 4; omega
-        refine ⟨by change (b + 0x04).toNat < 64; omega, ?_⟩
-        unfold Impl.encodeChar
-        have hlt1 : ¬(b + 0x04 < 26) := by change ¬((b + 0x04).toNat < 26); omega
-        have hlt2 : ¬(b + 0x04 < 52) := by change ¬((b + 0x04).toNat < 52); omega
-        have hlt3 : b + 0x04 < 62 := by change (b + 0x04).toNat < 62; omega
-        simp only [hlt1, hlt2, hlt3, ↓reduceIte]
-        apply UInt8.toNat_inj.mp
-        rw [char_ofNat_toUInt8 _ (by omega), hadd]; omega
-      · simp only [hc3] at h
-        cases v
-        · by_cases hb1 : b = 0x2b
-          · subst hb1; simp at h; subst h; decide
-          · by_cases hb2 : b = 0x2f
-            · subst hb2; simp at h; subst h; decide
-            · simp [hb1, hb2] at h
-        · by_cases hb1 : b = 0x2d
-          · subst hb1; simp at h; subst h; decide
-          · by_cases hb2 : b = 0x5f
-            · subst hb2; simp at h; subst h; decide
-            · simp [hb1, hb2] at h
+  rw [decodeByte_eq_specDecodeByte] at h
+  obtain ⟨hlt, hsb⟩ := specDecodeByte_some v b x h
+  exact ⟨hlt, by rw [encodeChar_eq_specChar v x hlt, specChar_val_toUInt8, hsb]⟩
 
 private theorem u8_shl_bit (x k : UInt8) (hk : k.toNat < 8) (i : Nat) :
     (x <<< k).toBitVec.getLsbD i =
@@ -1564,6 +1504,304 @@ theorem decodeWith_urlSafe_rejects_pad (s : String) (i : Nat)
     subst heq
     exact absurd hb (encodeWith_urlSafe_no_pad data i h)
 
+private def sextet (v : Variant) (n : Nat) : Char :=
+  specChar v ⟨n % 64, Nat.mod_lt n (by decide)⟩
+
+def specEncodeBytes (v : Variant) : List UInt8 → List Char
+  | [] => []
+  | [b0] =>
+    let w := b0.toNat
+    let c0 := sextet v (w / 4)
+    let c1 := sextet v ((w % 4) * 16)
+    match v with
+    | .standard => [c0, c1, '=', '=']
+    | .urlSafe => [c0, c1]
+  | [b0, b1] =>
+    let w := b0.toNat * 256 + b1.toNat
+    let c0 := sextet v (w / 1024)
+    let c1 := sextet v (w / 16)
+    let c2 := sextet v ((w % 16) * 4)
+    match v with
+    | .standard => [c0, c1, c2, '=']
+    | .urlSafe => [c0, c1, c2]
+  | b0 :: b1 :: b2 :: rest =>
+    let w := b0.toNat * 65536 + b1.toNat * 256 + b2.toNat
+    sextet v (w / 262144) :: sextet v (w / 4096) :: sextet v (w / 64) :: sextet v w ::
+      specEncodeBytes v rest
+
+def specEncode (v : Variant) (data : ByteArray) : String :=
+  String.ofList (specEncodeBytes v data.data.toList)
+
+private theorem u8_ofNat_toNat (n : Nat) : (UInt8.ofNat n).toNat = n % 256 := rfl
+
+private theorem u8_mod2 (b : UInt8) : (b &&& 0x03).toNat = b.toNat % 4 := by
+  rw [UInt8.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod b.toNat 2
+
+private theorem u8_mod4 (b : UInt8) : (b &&& 0x0f).toNat = b.toNat % 16 := by
+  rw [UInt8.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod b.toNat 4
+
+private theorem u8_mod6 (b : UInt8) : (b &&& 0x3f).toNat = b.toNat % 64 := by
+  rw [UInt8.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod b.toNat 6
+
+private theorem or_shift4 (a b : Nat) (ha : a < 4) (hb : b < 16) :
+    (a * 16) ||| b = a * 16 + b :=
+  (show ∀ (x : Fin 4) (y : Fin 16), (x.val * 16) ||| y.val = x.val * 16 + y.val by decide +kernel)
+    ⟨a, ha⟩ ⟨b, hb⟩
+
+private theorem or_shift2 (a b : Nat) (ha : a < 16) (hb : b < 4) :
+    (a * 4) ||| b = a * 4 + b :=
+  (show ∀ (x : Fin 16) (y : Fin 4), (x.val * 4) ||| y.val = x.val * 4 + y.val by decide +kernel)
+    ⟨a, ha⟩ ⟨b, hb⟩
+
+private theorem u8_s0 (b0 : UInt8) : (b0 >>> 2).toNat = b0.toNat / 4 := by
+  simp [UInt8.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+
+private theorem u8_s1 (b0 b1 : UInt8) :
+    (((b0 &&& 0x03) <<< 4) ||| (b1 >>> 4)).toNat = (b0.toNat % 4) * 16 + b1.toNat / 16 := by
+  have h1 : b1.toNat < 256 := b1.toBitVec.isLt
+  have hl : ((b0 &&& 0x03) <<< 4).toNat = (b0.toNat % 4) * 16 := by
+    rw [UInt8.toNat_shiftLeft, u8_mod2, Nat.shiftLeft_eq]
+    change (b0.toNat % 4) * 16 % 256 = _; omega
+  have hr : (b1 >>> 4).toNat = b1.toNat / 16 := by
+    simp [UInt8.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+  rw [UInt8.toNat_or, hl, hr, or_shift4 _ _ (by omega) (by omega)]
+
+private theorem u8_s2 (b1 b2 : UInt8) :
+    (((b1 &&& 0x0f) <<< 2) ||| (b2 >>> 6)).toNat = (b1.toNat % 16) * 4 + b2.toNat / 64 := by
+  have h2 : b2.toNat < 256 := b2.toBitVec.isLt
+  have hl : ((b1 &&& 0x0f) <<< 2).toNat = (b1.toNat % 16) * 4 := by
+    rw [UInt8.toNat_shiftLeft, u8_mod4, Nat.shiftLeft_eq]
+    change (b1.toNat % 16) * 4 % 256 = _; omega
+  have hr : (b2 >>> 6).toNat = b2.toNat / 64 := by
+    simp [UInt8.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+  rw [UInt8.toNat_or, hl, hr, or_shift2 _ _ (by omega) (by omega)]
+
+private theorem encodeChar_eq_sextet (v : Variant) (x : UInt8) (n : Nat)
+    (hx : x < 64) (heq : x.toNat = n % 64) : Impl.encodeChar v x = sextet v n := by
+  rw [encodeChar_eq_specChar v x hx]; exact congrArg (specChar v) (Fin.ext heq)
+
+private theorem encodeBlock_chars (v : Variant) (b0 b1 b2 : UInt8) :
+    let w := b0.toNat * 65536 + b1.toNat * 256 + b2.toNat
+    Impl.encodeChar v (b0 >>> 2) = sextet v (w / 262144) ∧
+    Impl.encodeChar v (((b0 &&& 0x03) <<< 4) ||| (b1 >>> 4)) = sextet v (w / 4096) ∧
+    Impl.encodeChar v (((b1 &&& 0x0f) <<< 2) ||| (b2 >>> 6)) = sextet v (w / 64) ∧
+    Impl.encodeChar v (b2 &&& 0x3f) = sextet v w := by
+  have h0 : b0.toNat < 256 := b0.toBitVec.isLt
+  have h1 : b1.toNat < 256 := b1.toBitVec.isLt
+  have h2 : b2.toNat < 256 := b2.toBitVec.isLt
+  refine ⟨encodeChar_eq_sextet v _ _ (sextet0_lt b0) (by rw [u8_s0]; omega),
+          encodeChar_eq_sextet v _ _ (sextet1_lt b0 b1) (by rw [u8_s1]; omega),
+          encodeChar_eq_sextet v _ _ (sextet2_lt b1 b2) (by rw [u8_s2]; omega),
+          encodeChar_eq_sextet v _ _ (sextet3_lt b2) (by rw [u8_mod6]; omega)⟩
+
+private theorem encodeTail1_chars (v : Variant) (b0 : UInt8) :
+    Impl.encodeChar v (b0 >>> 2) = sextet v (b0.toNat / 4) ∧
+    Impl.encodeChar v ((b0 &&& 0x03) <<< 4) = sextet v ((b0.toNat % 4) * 16) := by
+  have h0 : b0.toNat < 256 := b0.toBitVec.isLt
+  refine ⟨encodeChar_eq_sextet v _ _ (sextet0_lt b0) (by rw [u8_s0]; omega),
+          encodeChar_eq_sextet v _ _ (tail2_sextet1_lt b0) ?_⟩
+  rw [UInt8.toNat_shiftLeft, u8_mod2, Nat.shiftLeft_eq]
+  change (b0.toNat % 4) * 16 % 256 = _; omega
+
+private theorem encodeTail2_chars (v : Variant) (b0 b1 : UInt8) :
+    let w := b0.toNat * 256 + b1.toNat
+    Impl.encodeChar v (b0 >>> 2) = sextet v (w / 1024) ∧
+    Impl.encodeChar v (((b0 &&& 0x03) <<< 4) ||| (b1 >>> 4)) = sextet v (w / 16) ∧
+    Impl.encodeChar v ((b1 &&& 0x0f) <<< 2) = sextet v ((w % 16) * 4) := by
+  have h0 : b0.toNat < 256 := b0.toBitVec.isLt
+  have h1 : b1.toNat < 256 := b1.toBitVec.isLt
+  refine ⟨encodeChar_eq_sextet v _ _ (sextet0_lt b0) (by rw [u8_s0]; omega),
+          encodeChar_eq_sextet v _ _ (sextet1_lt b0 b1) (by rw [u8_s1]; omega),
+          encodeChar_eq_sextet v _ _ (tail3_sextet2_lt b1) ?_⟩
+  rw [UInt8.toNat_shiftLeft, u8_mod4, Nat.shiftLeft_eq]
+  change (b1.toNat % 16) * 4 % 256 = _; omega
+
+private theorem byteArray_toList_length (data : ByteArray) :
+    data.data.toList.length = data.size := by
+  cases data; rfl
+
+private theorem byteAt_eq_list_getElem (data : ByteArray) (i : Nat) (h : i < data.size) :
+    Impl.byteAt data i = data.data.toList[i]'(byteArray_toList_length data ▸ h) := by
+  rw [byteAt_eq_getElem data i h]; rfl
+
+private theorem string_push_append_ofList (acc : String) (c : Char) (cs : List Char) :
+    acc.push c ++ String.ofList cs = acc ++ String.ofList (c :: cs) := by
+  apply String.toList_inj.mp; simp
+
+private theorem drop_take_three_succ (l : List UInt8) (i r : Nat) (h : i + 3 * (r + 1) ≤ l.length) :
+    (l.drop i).take (3 * (r + 1)) =
+      l[i] :: l[i + 1] :: l[i + 2] :: (l.drop (i + 3)).take (3 * r) := by
+  rw [List.drop_eq_getElem_cons (by omega),
+      List.drop_eq_getElem_cons (by omega),
+      List.drop_eq_getElem_cons (by omega),
+      show 3 * (r + 1) = 3 * r + 3 by omega]
+  rfl
+
+private theorem encodeLoop_eq_specEncodeBytes (v : Variant) (data : ByteArray) (i rem : Nat)
+    (acc : String) (h : i + 3 * rem ≤ data.size) :
+    Impl.encodeLoop v data i rem acc =
+      acc ++ String.ofList (specEncodeBytes v ((data.data.toList.drop i).take (3 * rem))) := by
+  induction rem generalizing i acc with
+  | zero => simp [Impl.encodeLoop, specEncodeBytes]
+  | succ r ih =>
+    unfold Impl.encodeLoop
+    have hlen := byteArray_toList_length data
+    rw [drop_take_three_succ data.data.toList i r (by omega),
+        byteAt_eq_list_getElem data i (by omega),
+        byteAt_eq_list_getElem data (i + 1) (by omega),
+        byteAt_eq_list_getElem data (i + 2) (by omega),
+        ih (i + 3) _ (by omega)]
+    have hc := encodeBlock_chars v
+      (data.data.toList[i]'(by omega))
+      (data.data.toList[i + 1]'(by omega))
+      (data.data.toList[i + 2]'(by omega))
+    dsimp only at hc
+    simp only [specEncodeBytes, string_push_append_ofList, hc.1, hc.2.1, hc.2.2.1, hc.2.2.2]
+
+private theorem specEncodeBytes_append_block (v : Variant) (xs ys : List UInt8)
+    (h : xs.length % 3 = 0) :
+    specEncodeBytes v (xs ++ ys) = specEncodeBytes v xs ++ specEncodeBytes v ys := by
+  match xs with
+  | [] => rfl
+  | [_] => simp at h
+  | [_, _] => simp at h
+  | _ :: _ :: _ :: rest =>
+    simp only [List.cons_append, specEncodeBytes]
+    rw [specEncodeBytes_append_block v rest ys (by simp at h; omega)]
+
+theorem encodeWith_eq_specEncode (v : Variant) (data : ByteArray) :
+    encodeWith v data = specEncode v data := by
+  change Impl.encodeWith v data = String.ofList (specEncodeBytes v data.data.toList)
+  unfold Impl.encodeWith
+  dsimp only
+  have hlen := byteArray_toList_length data
+  let blocks := data.size / 3
+  let base := 3 * blocks
+  have htake_mod : (data.data.toList.take base).length % 3 = 0 := by rw [List.length_take]; omega
+  conv => rhs; rw [← List.take_append_drop base data.data.toList]
+  rw [specEncodeBytes_append_block v _ _ htake_mod, String.ofList_append]
+  have hloop := encodeLoop_eq_specEncodeBytes v data 0 blocks "" (by omega)
+  simp only [List.drop_zero, String.empty_append] at hloop
+  rw [show Impl.encodeLoop v data 0 (data.size / 3) "" =
+      String.ofList (specEncodeBytes v (data.data.toList.take base)) from hloop]
+  have hmod : data.size % 3 = 0 ∨ data.size % 3 = 1 ∨ data.size % 3 = 2 := by omega
+  rcases hmod with hm | hm | hm <;> simp only [hm]
+  · rw [List.drop_eq_nil_of_le (by omega)]; simp [specEncodeBytes]
+  · have hdrop : data.data.toList.drop base = [data.data.toList[base]'(by omega)] := by
+      rw [List.drop_eq_getElem_cons (by omega), List.drop_eq_nil_of_le (by omega)]
+    rw [hdrop, byteAt_eq_list_getElem data base (by omega)]
+    have hc := encodeTail1_chars v (data.data.toList[base]'(by omega))
+    rw [hc.1, hc.2]
+    cases v <;> (apply String.toList_inj.mp; simp [specEncodeBytes])
+  · have hdrop : data.data.toList.drop base =
+        [data.data.toList[base]'(by omega), data.data.toList[base + 1]'(by omega)] := by
+      rw [List.drop_eq_getElem_cons (by omega), List.drop_eq_getElem_cons (by omega),
+          List.drop_eq_nil_of_le (by omega)]
+    rw [hdrop, byteAt_eq_list_getElem data base (by omega),
+        byteAt_eq_list_getElem data (base + 1) (by omega)]
+    have hc := encodeTail2_chars v
+      (data.data.toList[base]'(by omega)) (data.data.toList[base + 1]'(by omega))
+    dsimp only at hc
+    rw [hc.1, hc.2.1, hc.2.2]
+    cases v <;> (apply String.toList_inj.mp; simp [specEncodeBytes])
+
+inductive ValidBase64Chars (v : Variant) : List Char → Prop where
+  | empty : ValidBase64Chars v []
+  | block (i0 i1 i2 i3 : Fin 64) {rest : List Char}
+      (hrest : ValidBase64Chars v rest) :
+      ValidBase64Chars v
+        (specChar v i0 :: specChar v i1 :: specChar v i2 :: specChar v i3 :: rest)
+  | tail1 (i0 i1 : Fin 64) (hpad : i1.val % 16 = 0) :
+      ValidBase64Chars v
+        (match v with
+         | .standard => [specChar v i0, specChar v i1, '=', '=']
+         | .urlSafe => [specChar v i0, specChar v i1])
+  | tail2 (i0 i1 i2 : Fin 64) (hpad : i2.val % 4 = 0) :
+      ValidBase64Chars v
+        (match v with
+         | .standard => [specChar v i0, specChar v i1, specChar v i2, '=']
+         | .urlSafe => [specChar v i0, specChar v i1, specChar v i2])
+
+def IsValidBase64 (v : Variant) (s : String) : Prop :=
+  ValidBase64Chars v s.toList
+
+private theorem sextet_eq_specChar (v : Variant) (n : Nat) (i : Fin 64) (h : n % 64 = i.val) :
+    sextet v n = specChar v i :=
+  congrArg (specChar v) (Fin.ext h)
+
+private theorem specEncodeBytes_valid (v : Variant) (bs : List UInt8) :
+    ValidBase64Chars v (specEncodeBytes v bs) := by
+  match bs with
+  | [] => exact .empty
+  | [b0] => exact .tail1 _ _ (show ((b0.toNat % 4) * 16 % 64) % 16 = 0 by omega)
+  | [b0, b1] =>
+    exact .tail2 _ _ _ (show (((b0.toNat * 256 + b1.toNat) % 16) * 4 % 64) % 4 = 0 by omega)
+  | _ :: _ :: _ :: rest => exact .block _ _ _ _ (specEncodeBytes_valid v rest)
+
+private theorem exists_specEncodeBytes_of_valid (v : Variant) (cs : List Char)
+    (h : ValidBase64Chars v cs) : ∃ bs : List UInt8, specEncodeBytes v bs = cs := by
+  induction h with
+  | empty => exact ⟨[], rfl⟩
+  | block i0 i1 i2 i3 _ ih =>
+    obtain ⟨rest, rfl⟩ := ih
+    let w := i0.val * 262144 + i1.val * 4096 + i2.val * 64 + i3.val
+    refine ⟨[UInt8.ofNat (w / 65536), UInt8.ofNat (w / 256), UInt8.ofNat w] ++ rest, ?_⟩
+    have hi0 := i0.isLt; have hi1 := i1.isLt; have hi2 := i2.isLt; have hi3 := i3.isLt
+    simp only [List.cons_append, List.nil_append, specEncodeBytes]
+    rw [sextet_eq_specChar _ _ i0 (by simp only [u8_ofNat_toNat, w]; omega),
+        sextet_eq_specChar _ _ i1 (by simp only [u8_ofNat_toNat, w]; omega),
+        sextet_eq_specChar _ _ i2 (by simp only [u8_ofNat_toNat, w]; omega),
+        sextet_eq_specChar _ _ i3 (by simp only [u8_ofNat_toNat, w]; omega)]
+  | tail1 i0 i1 hpad =>
+    refine ⟨[UInt8.ofNat (i0.val * 4 + i1.val / 16)], ?_⟩
+    have hi0 := i0.isLt; have hi1 := i1.isLt
+    cases v <;> simp only [specEncodeBytes] <;>
+      rw [sextet_eq_specChar _ _ i0 (by simp only [u8_ofNat_toNat]; omega),
+          sextet_eq_specChar _ _ i1 (by simp only [u8_ofNat_toNat]; omega)]
+  | tail2 i0 i1 i2 hpad =>
+    let w := i0.val * 1024 + i1.val * 16 + i2.val / 4
+    refine ⟨[UInt8.ofNat (w / 256), UInt8.ofNat w], ?_⟩
+    have hi0 := i0.isLt; have hi1 := i1.isLt; have hi2 := i2.isLt
+    cases v <;> simp only [specEncodeBytes] <;>
+      rw [sextet_eq_specChar _ _ i0 (by simp only [u8_ofNat_toNat, w]; omega),
+          sextet_eq_specChar _ _ i1 (by simp only [u8_ofNat_toNat, w]; omega),
+          sextet_eq_specChar _ _ i2 (by simp only [u8_ofNat_toNat, w]; omega)]
+
+theorem specEncode_valid (v : Variant) (data : ByteArray) :
+    IsValidBase64 v (specEncode v data) := by
+  unfold IsValidBase64 specEncode
+  rw [String.toList_ofList]
+  exact specEncodeBytes_valid v data.data.toList
+
+theorem encodeWith_valid (v : Variant) (data : ByteArray) :
+    IsValidBase64 v (encodeWith v data) := by
+  rw [encodeWith_eq_specEncode]; exact specEncode_valid v data
+
+theorem valid_iff_exists_specEncode (v : Variant) (s : String) :
+    IsValidBase64 v s ↔ ∃ data : ByteArray, specEncode v data = s := by
+  constructor
+  · intro h
+    obtain ⟨bs, hbs⟩ := exists_specEncodeBytes_of_valid v s.toList h
+    refine ⟨ByteArray.mk ⟨bs⟩, ?_⟩
+    unfold specEncode
+    change String.ofList (specEncodeBytes v bs) = s
+    rw [hbs, String.ofList_toList]
+  · rintro ⟨data, rfl⟩
+    exact specEncode_valid v data
+
+theorem decodeWith_iff_specEncode (v : Variant) (s : String) (data : ByteArray) :
+    decodeWith v s = some data ↔ specEncode v data = s := by
+  rw [decodeWith_iff_encodeWith, encodeWith_eq_specEncode]
+
+theorem decodeWith_isSome_iff_valid (v : Variant) (s : String) :
+    (decodeWith v s).isSome = true ↔ IsValidBase64 v s := by
+  rw [Option.isSome_iff_exists, valid_iff_exists_specEncode]
+  exact exists_congr fun data => decodeWith_iff_specEncode v s data
+
+theorem decodeWith_eq_none_iff_not_valid (v : Variant) (s : String) :
+    decodeWith v s = none ↔ ¬IsValidBase64 v s := by
+  rw [← Option.not_isSome_iff_eq_none, ← decodeWith_isSome_iff_valid]
+
 theorem rfc4648_encode_empty : encode (ByteArray.mk #[]) = "" := by decide +kernel
 theorem rfc4648_encode_f : encode (ByteArray.mk #[0x66]) = "Zg==" := by decide +kernel
 theorem rfc4648_encode_fo : encode (ByteArray.mk #[0x66, 0x6f]) = "Zm8=" := by decide +kernel
@@ -1669,5 +1907,90 @@ theorem reject_bad_len_urlSafe :
 theorem reject_invalid_char_urlSafe :
     decodeUrl "!!" = none ∧ decodeUrl "!!!" = none ∧
     decodeUrl "!!!!" = none := by decide +kernel
+
+private def fullAlphabetBytes : ByteArray := ByteArray.mk #[
+  0x00, 0x10, 0x83, 0x10, 0x51, 0x87, 0x20, 0x92, 0x8b, 0x30, 0xd3, 0x8f,
+  0x41, 0x14, 0x93, 0x51, 0x55, 0x97, 0x61, 0x96, 0x9b, 0x71, 0xd7, 0x9f,
+  0x82, 0x18, 0xa3, 0x92, 0x59, 0xa7, 0xa2, 0x9a, 0xab, 0xb2, 0xdb, 0xaf,
+  0xc3, 0x1c, 0xb3, 0xd3, 0x5d, 0xb7, 0xe3, 0x9e, 0xbb, 0xf3, 0xdf, 0xbf]
+
+theorem full_alphabet_roundtrip :
+    encode fullAlphabetBytes = standardAlphabet ∧
+    decode standardAlphabet = some fullAlphabetBytes ∧
+    encodeUrl fullAlphabetBytes = urlSafeAlphabet ∧
+    decodeUrl urlSafeAlphabet = some fullAlphabetBytes := by decide +kernel
+
+theorem extreme_bytes_roundtrip :
+    encode (ByteArray.mk #[0x00]) = "AA==" ∧
+    decode "AA==" = some (ByteArray.mk #[0x00]) ∧
+    encode (ByteArray.mk #[0x00, 0x00]) = "AAA=" ∧
+    decode "AAA=" = some (ByteArray.mk #[0x00, 0x00]) ∧
+    encode (ByteArray.mk #[0x00, 0x00, 0x00]) = "AAAA" ∧
+    decode "AAAA" = some (ByteArray.mk #[0x00, 0x00, 0x00]) ∧
+    encode (ByteArray.mk #[0xff]) = "/w==" ∧
+    decode "/w==" = some (ByteArray.mk #[0xff]) ∧
+    encode (ByteArray.mk #[0xff, 0xff]) = "//8=" ∧
+    decode "//8=" = some (ByteArray.mk #[0xff, 0xff]) ∧
+    encode (ByteArray.mk #[0xff, 0xff, 0xff]) = "////" ∧
+    decode "////" = some (ByteArray.mk #[0xff, 0xff, 0xff]) ∧
+    encodeUrl (ByteArray.mk #[0x00]) = "AA" ∧
+    decodeUrl "AA" = some (ByteArray.mk #[0x00]) ∧
+    encodeUrl (ByteArray.mk #[0x00, 0x00]) = "AAA" ∧
+    decodeUrl "AAA" = some (ByteArray.mk #[0x00, 0x00]) ∧
+    encodeUrl (ByteArray.mk #[0x00, 0x00, 0x00]) = "AAAA" ∧
+    decodeUrl "AAAA" = some (ByteArray.mk #[0x00, 0x00, 0x00]) ∧
+    encodeUrl (ByteArray.mk #[0xff]) = "_w" ∧
+    decodeUrl "_w" = some (ByteArray.mk #[0xff]) ∧
+    encodeUrl (ByteArray.mk #[0xff, 0xff]) = "__8" ∧
+    decodeUrl "__8" = some (ByteArray.mk #[0xff, 0xff]) ∧
+    encodeUrl (ByteArray.mk #[0xff, 0xff, 0xff]) = "____" ∧
+    decodeUrl "____" = some (ByteArray.mk #[0xff, 0xff, 0xff]) := by decide +kernel
+
+theorem multiblock_zero_tails_roundtrip :
+    encode (ByteArray.mk #[0x00, 0x00, 0x00, 0x00]) = "AAAAAA==" ∧
+    decode "AAAAAA==" = some (ByteArray.mk #[0x00, 0x00, 0x00, 0x00]) ∧
+    encode (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00]) = "AAAAAAA=" ∧
+    decode "AAAAAAA=" = some (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00]) ∧
+    encode (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) = "AAAAAAAA" ∧
+    decode "AAAAAAAA" = some (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]) ∧
+    encodeUrl (ByteArray.mk #[0x00, 0x00, 0x00, 0x00]) = "AAAAAA" ∧
+    decodeUrl "AAAAAA" = some (ByteArray.mk #[0x00, 0x00, 0x00, 0x00]) ∧
+    encodeUrl (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00]) = "AAAAAAA" ∧
+    decodeUrl "AAAAAAA" = some (ByteArray.mk #[0x00, 0x00, 0x00, 0x00, 0x00]) := by decide +kernel
+
+theorem reject_all_noncanonical_pad_residues :
+    (["AR==", "AS==", "AT==", "AU==", "AV==", "AW==", "AX==", "AY==",
+      "AZ==", "Aa==", "Ab==", "Ac==", "Ad==", "Ae==", "Af==",
+      "AAF=", "AAG=", "AAH="].all fun s => (decode s).isNone) = true ∧
+    (["AR", "AS", "AT", "AU", "AV", "AW", "AX", "AY",
+      "AZ", "Aa", "Ab", "Ac", "Ad", "Ae", "Af",
+      "AAF", "AAG", "AAH"].all fun s => (decodeUrl s).isNone) = true := by decide +kernel
+
+theorem reject_extra_and_misplaced_pad :
+    (["AAA=AAAA", "AA====", "AAA===", "==", "=", "AAA==", "A=AA", "AAAA===="].all
+      fun s => (decode s).isNone && (decodeUrl s).isNone) = true := by decide +kernel
+
+theorem reject_control_and_nul :
+    (["\x00AAA", "A\x00AA", "AA\x00A", "AAA\x00", "AA\x00=", "A\x00==",
+      "\x01AAA", "\x0bAAA", "\x0cAAA", "\x1fAAA", "\x7fAAA"].all
+      fun s => (decode s).isNone && (decodeUrl s).isNone) = true ∧
+    (["\x00A", "A\x00", "AA\x00", "\x7fA"].all
+      fun s => (decodeUrl s).isNone) = true := by decide +kernel
+
+theorem reject_ascii_neighbors :
+    (['*', ',', '.', ':', '<', '>', '@', '[', '^', '`', '{'].all fun c =>
+      let s := String.ofList ['A', 'A', 'A', c]
+      (decode s).isNone && (decodeUrl s).isNone) = true := by decide +kernel
+
+theorem reject_invalid_char_all_standard_positions :
+    (["!AAA", "A!AA", "AA!A", "AAA!", "!A==", "A!==", "!AA=", "A!A=", "AA!="].all
+      fun s => (decode s).isNone) = true := by decide +kernel
+
+theorem reject_valid_modulus_utf8 :
+    (["\u00e9\u00e9", "\u00e9AA", "AA\u00e9", "A\u20ac", "\u20acA",
+      String.ofList [Char.ofNat 0x1f600]].all
+      fun s => (decode s).isNone && (decodeUrl s).isNone) = true ∧
+    (["\u00f1", "\u20ac", "A\u00e9"].all
+      fun s => (decodeUrl s).isNone) = true := by decide +kernel
 
 end LeanSweProofs.Pure.Base64
