@@ -131,6 +131,90 @@ static int cmd_echo(void) {
   }
 }
 
+static int cmd_dup_stdin(const char *chunk_s) {
+  uint64_t chunk = 0;
+  if (!parse_u64(chunk_s, &chunk) || chunk == 0 || chunk > PROBE_BUF_SIZE) return 2;
+  int fd2 = dup(STDIN_FILENO);
+  if (fd2 < 0) return 3;
+  uint8_t buf[PROBE_BUF_SIZE];
+  int turn = 0;
+  for (;;) {
+    int fd = turn == 0 ? STDIN_FILENO : fd2;
+    ssize_t got = read(fd, buf, (size_t)chunk);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      (void)close(fd2);
+      return 3;
+    }
+    if (got == 0) break;
+    if (write_all(STDOUT_FILENO, buf, (size_t)got) != 0) {
+      (void)close(fd2);
+      return 3;
+    }
+    turn ^= 1;
+  }
+  int other = turn == 0 ? fd2 : STDIN_FILENO;
+  for (;;) {
+    ssize_t tail = read(other, buf, 1u);
+    if (tail < 0) {
+      if (errno == EINTR) continue;
+      (void)close(fd2);
+      return 3;
+    }
+    if (tail != 0) {
+      (void)close(fd2);
+      return 3;
+    }
+    break;
+  }
+  if (close(fd2) != 0 && errno != EINTR) return 3;
+  return 0;
+}
+
+static int cmd_fork_stdin(const char *prefix_s, const char *pause_s) {
+  uint64_t prefix_u64 = 0;
+  uint64_t pause_ms = 0;
+  if (!parse_u64(prefix_s, &prefix_u64) || !parse_u64(pause_s, &pause_ms)) return 2;
+  if (prefix_u64 > SIZE_MAX) return 2;
+  size_t rem = (size_t)prefix_u64;
+  uint8_t buf[PROBE_BUF_SIZE];
+  while (rem > 0) {
+    size_t want = rem < sizeof(buf) ? rem : sizeof(buf);
+    ssize_t got = read(STDIN_FILENO, buf, want);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      return 3;
+    }
+    if (got == 0) break;
+    if (write_all(STDOUT_FILENO, buf, (size_t)got) != 0) return 3;
+    rem -= (size_t)got;
+  }
+  int sp[2];
+  if (pipe_above_2(sp) != 0) return 3;
+  pid_t ch = fork();
+  if (ch < 0) {
+    (void)close(sp[0]);
+    (void)close(sp[1]);
+    return 3;
+  }
+  if (ch == 0) {
+    (void)close(sp[1]);
+    (void)read_sync_byte(sp[0]);
+    (void)close(sp[0]);
+    _exit(cmd_echo());
+  }
+  (void)close(sp[0]);
+  (void)close(STDIN_FILENO);
+  if (pause_ms > 0) sleep_for_ms(pause_ms);
+  (void)close(sp[1]);
+  int st = 0;
+  pid_t wr;
+  do {
+    wr = waitpid(ch, &st, 0);
+  } while (wr < 0 && errno == EINTR);
+  return (wr == ch && WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 3;
+}
+
 static int cmd_pwd(void) {
   size_t cap = 4096u;
   char *buf = malloc(cap);
@@ -730,6 +814,10 @@ int main(int argc, char **argv) {
   if (argc < 2) return 2;
   const char *cmd = argv[1];
   if (strcmp(cmd, "echo") == 0) return cmd_echo();
+  if (strcmp(cmd, "dup_stdin") == 0 && argc == 3) return cmd_dup_stdin(argv[2]);
+  if (strcmp(cmd, "fork_stdin") == 0 && argc == 4) {
+    return cmd_fork_stdin(argv[2], argv[3]);
+  }
   if (strcmp(cmd, "argv0") == 0) {
     return write_all(STDOUT_FILENO, argv[0], strlen(argv[0])) == 0 ? 0 : 3;
   }
