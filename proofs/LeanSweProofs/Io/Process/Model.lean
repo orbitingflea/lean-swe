@@ -193,6 +193,14 @@ or a subreaper before reaping. Executable `.error .timedOut` additionally requir
 can fire before the child mutates external state (including before `execve(2)` completes),
 executable `acceptTimedOut` must allow unchanged `w`.
 
+`call.procs.table` inserts `childPid` with `stdin := { unread := spec.stdin, eof := true }` and
+default open empty `stdout` and `stderr`, leaving caller streams unchanged. On `.ok`, the parent
+closes `in_fd` only after writing all of `spec.stdin` or observing read-end close, so pure
+`Stdio.Model.step` reads match `spec.stdin` through EOF. On `.error .timedOut` and
+`.error .outputTooLarge`, the parent closes `in_fd`, `out_fd`, and `err_fd` before sending
+`SIGKILL`, so `acceptTimedOut` and `acceptTooLarge` must allow premature stdin EOF at any written
+prefix via `World.externalStep` and closed `stdout` and `stderr` pipes.
+
 Boundary assumptions:
 1. Caller `pgid` stability (`World.externalStep` and `step`): no concurrent mutation of the
    caller's own process group (`setpgid(2)` or `setsid(2)` in-process, or pre-exec parent
@@ -300,7 +308,9 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                 else
                   let childDeadCwds :=
                     if childDeadCwd then em.fs.deadCwds.insert childPid else em.fs.deadCwds
-                  let childProc : Proc := { cwd := childCwd, env := effEnv, pgid := childPid }
+                  let childProc : Proc :=
+                    { cwd := childCwd, env := effEnv, pgid := childPid,
+                      stdin := { unread := spec.stdin, eof := true } }
                   let call : ExecCall := {
                     fs := w.fs
                     host := { em with fs := { em.fs with deadCwds := childDeadCwds } }
