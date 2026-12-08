@@ -5,6 +5,16 @@ namespace LeanSweProofs.Io.Fs.Model
 
 open LeanSwe.Io.Fs LeanSweProofs.World
 
+inductive OtherKind where
+  | fifo
+  | special
+  deriving BEq, DecidableEq, Inhabited
+
+structure OtherEntry where
+  kind : OtherKind
+  mode : UInt32
+  deriving BEq, DecidableEq, Inhabited
+
 structure HostMeta where
   umask : UInt32 := 0o022
   euid : UInt32 := 1000
@@ -13,8 +23,10 @@ structure HostMeta where
   owners : Std.HashMap AbsPath (UInt32 × UInt32) :=
     ({} : Std.HashMap AbsPath (UInt32 × UInt32)).insert .root (0, 0)
   protectedSymlinks : Bool := true
+  protectedRegular : UInt8 := 2
+  protectedFifos : UInt8 := 2
   mounts : Std.HashSet AbsPath := ({} : Std.HashSet AbsPath).insert .root
-  others : Std.HashMap AbsPath UInt32 := {}
+  others : Std.HashMap AbsPath OtherEntry := {}
   deadCwds : Std.HashSet Pid := {}
   deriving Inhabited
 
@@ -127,7 +139,7 @@ def modeAt? (w : World) (m : HostMeta) (p : AbsPath) : Option UInt32 :=
   match w.fs.nodes.get? p with
   | some (.file _ mode) | some (.dir mode) => some mode
   | some (.symlink _) => none
-  | none => m.others.get? p
+  | none => (m.others.get? p).map (·.mode)
 
 private def hasChild (w : World) (m : HostMeta) (p : AbsPath) : Bool :=
   let inMap {α : Type} (mp : Std.HashMap AbsPath α) :=
@@ -164,6 +176,7 @@ private def rewriteSubtreeSet (src dst : AbsPath) (s : Std.HashSet AbsPath) : St
 
 def HostMeta.isValid (w : World) (m : HostMeta) : Bool :=
   let umaskOk := m.umask <= 0o777
+  let sysctlOk := m.protectedRegular <= 2 && m.protectedFifos <= 2
   let mountsOk := m.mounts.contains .root &&
     m.mounts.fold (init := true) fun acc mp => acc && mp.isValid && existsAt w m mp
   let ownersOk :=
@@ -174,12 +187,12 @@ def HostMeta.isValid (w : World) (m : HostMeta) : Bool :=
     m.deadCwds.fold (init := true) (fun acc pid => acc && w.procs.table.contains pid) &&
     w.procs.table.fold (init := true) fun acc pid p =>
       acc && (m.deadCwds.contains pid || (w.fs.nodes.get? p.cwd matches some (.dir _)))
-  let othersOk := m.others.fold (init := true) fun acc p mode =>
-    acc && p.isValid && mode <= modeBitsMask && !w.fs.nodes.contains p &&
+  let othersOk := m.others.fold (init := true) fun acc p oe =>
+    acc && p.isValid && oe.mode <= modeBitsMask && !w.fs.nodes.contains p &&
       match p.parent? with
       | some par => (w.fs.nodes.get? par matches some (.dir _))
       | none => false
-  umaskOk && mountsOk && ownersOk && cwdOk && othersOk
+  umaskOk && sysctlOk && mountsOk && ownersOk && cwdOk && othersOk
 
 def permDenied (m : HostMeta) (p : AbsPath) (mode bits : UInt32) : Bool :=
   if isPrivileged m then false
@@ -207,6 +220,19 @@ private def stickyDelete (m : HostMeta) (par : AbsPath) (parMode : UInt32) (entr
     else if !isOwned m entry then (pushErr errs .permissionDenied, mayErrs)
     else (errs, mayErrs)
   else (errs, mayErrs)
+
+private def pushStickyDeny (w : World) (m : HostMeta) (entry : AbsPath) (level : UInt8)
+    (errs : List FsError) : List FsError :=
+  match entry.parent? with
+  | none => errs
+  | some par =>
+    match modeAt? w m par with
+    | none => errs
+    | some parMode =>
+      let uid := (ownerOf m entry).1
+      let sticky := (parMode &&& 0o1000) != 0 && uid != m.euid && uid != (ownerOf m par).1
+      let denied := level > 0 && ((parMode &&& 0o002) != 0 || (level >= 2 && (parMode &&& 0o020) != 0))
+      if sticky && denied then pushErr errs .permissionDenied else errs
 
 private def protectedSymlinkDenied (m : HostMeta) (cur : AbsPath) (curMode : UInt32)
     (link : AbsPath) : Bool :=
@@ -313,7 +339,6 @@ def writeFileModeOk (privileged : Bool) (oldMode newMode : UInt32) : Bool :=
 private def defaultChmodMode (m : HostMeta) (target : AbsPath) (req : UInt32) : UInt32 :=
   if !isPrivileged m && !inGroup m (ownerOf m target).2 then req &&& ~~~0o2000 else req
 
-/-- Check whether observed post-`chmod` mode `actual` is valid for requested `req`. -/
 def chmodModeOk (m : HostMeta) (target : AbsPath) (req actual : UInt32) : Bool :=
   req <= modeBitsMask && actual == defaultChmodMode m target req
 
@@ -372,10 +397,10 @@ private def stepStat (w : World) (m : HostMeta) (raw : ByteArray) (follow : Bool
           if out == .info (.symlink target.size) then some (w, m) else none
       | none =>
         match m.others.get? child with
-        | some mode =>
+        | some oe =>
           if trail then failOnly w m [.notDir] may out
           else finish w m [] may out fun _ =>
-            if out == .info (.other mode) then some (w, m) else none
+            if out == .info (.other oe.mode) then some (w, m) else none
         | none => failOnly w m [.notFound] may out
 
 private def sideChecks (w : World) (m : HostMeta) (par : AbsPath) (parMode : UInt32)
@@ -516,7 +541,8 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
         match w.fs.nodes.get? child with
         | some (.dir _) => failOnly w m (pushDeny w m child 2 [.isDir]) may out
         | some (.file _ oldMode) =>
-          let errs := pushDeny w m child 2 (if trail then [.isDir, .notDir] else [])
+          let errs0 := if trail then [.isDir, .notDir] else []
+          let errs := pushDeny w m child 2 (pushStickyDeny w m child m.protectedRegular errs0)
           finish w m errs may out fun _ => do
             guard (out == .unit)
             let priv := isPrivileged m
@@ -526,11 +552,13 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
             some ({ w with fs := { w.fs with nodes := nodes' } }, m)
         | some (.symlink _) => failOnly w m [.symlinkLoop] may out
         | none =>
-          if m.others.contains child then
-            let errs := pushDeny w m child 2
-              (.invalidInput :: if trail then [.isDir, .notDir] else [])
+          match m.others.get? child with
+          | some oe =>
+            let lvl := match oe.kind with | .fifo => m.protectedFifos | .special => 1
+            let errs0 := .invalidInput :: if trail then [.isDir, .notDir] else []
+            let errs := pushDeny w m child 2 (pushStickyDeny w m child lvl errs0)
             failOnly w m errs may out
-          else failOnly w m [.notFound] may out
+          | none => failOnly w m [.notFound] may out
   | .mkdir raw =>
     match parseCanonical? raw |>.bind splitParentBase? with
     | none => failOnly w m [.invalidInput] [] out
@@ -668,10 +696,11 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
             ({ w with fs := { w.fs with nodes := w.fs.nodes.insert child (.dir actual) } }, m)
         | some (.symlink _) => failOnly w m [.symlinkLoop] may out
         | none =>
-          if m.others.contains child then
+          match m.others.get? child with
+          | some oe =>
             if trail then failOnly w m (pushErr permErrs .notDir) may out
             else finish w m permErrs may out <| applyMode fun actual =>
-              (w, { m with others := m.others.insert child actual })
-          else failOnly w m [.notFound] may out
+              (w, { m with others := m.others.insert child { oe with mode := actual } })
+          | none => failOnly w m [.notFound] may out
 
 end LeanSweProofs.Io.Fs.Model

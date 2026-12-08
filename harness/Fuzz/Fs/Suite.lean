@@ -248,6 +248,8 @@ private def initEnv (sandbox : ByteArray) (umask : UInt32)
   let (euid, egid, grpArr) := creds
   let groups := grpArr.foldl (init := ({} : Std.HashSet UInt32)) (·.insert ·)
   let protectedSymlinks := (← readSysctl "protected_symlinks" 1) == 1
+  let protectedRegular ← readSysctl "protected_regular" 2
+  let protectedFifos ← readSysctl "protected_fifos" 2
   let mut nodes : Std.HashMap AbsPath Node := {}
   let mut owners : Std.HashMap AbsPath (UInt32 × UInt32) := {}
   let mut curSegs : List ByteArray := []
@@ -265,7 +267,7 @@ private def initEnv (sandbox : ByteArray) (umask : UInt32)
   assertTrue "init chdir" ok
   let w : World := { fs := { nodes }, procs := ProcsState.single 0 { cwd := sbPath } }
   let m : HostMeta := {
-    umask, euid, egid, groups, owners, protectedSymlinks
+    umask, euid, egid, groups, owners, protectedSymlinks, protectedRegular, protectedFifos
   }
   checkValid "init" (w, m)
   pure (w, m)
@@ -279,7 +281,7 @@ private def setupFifo (tag : String) (env : Env) (path : ByteArray) (mode : UInt
   assertTrue s!"{tag}: mkfifo syscall" ok
   let some (actual, uid, gid) ← rawLstatMeta path | throw (IO.userError s!"{tag}: lstat fifo")
   let m' := { env.2 with
-    others := env.2.others.insert fp actual
+    others := env.2.others.insert fp ⟨.fifo, actual⟩
     owners := env.2.owners.insert fp (uid, gid) }
   checkValid tag (env.1, m')
   pure (env.1, m')
@@ -469,7 +471,7 @@ private def checkModelRules : IO Unit := do
     (ap ["x", "f"], .file (b "s") 0o000), (ap ["x", "d"], .dir 0o000)
   ] [] []
   let mr := { mr0 with
-    others := mr0.others.insert (ap ["x", "o"]) 0o000
+    others := mr0.others.insert (ap ["x", "o"]) ⟨.fifo, 0o000⟩
     owners := mr0.owners.insert (ap ["x", "o"]) (1000, 1000) }
   checkValid "model.readlink" (wr0, mr)
   assertTrue "model.rl.noread" (step wr0 mr (.readLink (b "/x/sl")) (.bytes (b "f"))).isSome
@@ -521,7 +523,7 @@ private def checkModelRules : IO Unit := do
     (ap ["c", "lod0"], .symlink (b "od0/"))
   ] [(ap ["c", "ofg"], (1000, 2000)), (ap ["c", "ff"], (0, 0)), (ap ["c", "fd"], (0, 0))] []
   let mc := { mc0 with
-    others := mc0.others.insert (ap ["c", "fo"]) 0o644
+    others := mc0.others.insert (ap ["c", "fo"]) ⟨.fifo, 0o644⟩
     owners := mc0.owners.insert (ap ["c", "fo"]) (0, 0) }
   let mcp := { mc with euid := 0 }
   checkValid "model.chmod" (wc, mc)
@@ -717,7 +719,7 @@ private def checkModelRules : IO Unit := do
     (ap ["st", "lfo"], .symlink (b "fo/"))
   ] [(ap ["st"], (0, 0))] []
   let mme := { mme0 with
-    others := (mme0.others.insert (ap ["ro", "o0"]) 0o000).insert (ap ["st", "fo"]) 0o666
+    others := (mme0.others.insert (ap ["ro", "o0"]) ⟨.fifo, 0o000⟩).insert (ap ["st", "fo"]) ⟨.fifo, 0o666⟩
     owners := (mme0.owners.insert (ap ["ro", "o0"]) (1000, 1000)).insert (ap ["st", "fo"]) (2000, 2000) }
   checkValid "model.multi_err" (wme, mme)
   assertTrue "model.mkdir.multi"
@@ -765,7 +767,7 @@ private def checkModelRules : IO Unit := do
       (step wme mme (.writeFile (b "/ro/lo") (b "a")) (.err .notDir)).isSome &&
       (step wme mme (.writeFile (b "/ro/lo") (b "a")) (.err .permissionDenied)).isSome &&
       (step wme mme (.writeFile (b "/st/lfo") (b "a")) (.err .invalidInput)).isSome &&
-      (step wme mme (.writeFile (b "/st/lfo") (b "a")) (.err .permissionDenied)).isNone &&
+      (step wme mme (.writeFile (b "/st/lfo") (b "a")) (.err .permissionDenied)).isSome &&
       (step wme mme (.writeFile (b "/ro/lo") (b "a")) .unit).isNone)
   assertTrue "model.write.mid_trail"
     ((step wme mme (.writeFile (b "/ro/lmm") (b "a")) (.err .notFound)).isSome &&
@@ -903,31 +905,98 @@ private def checkModelRules : IO Unit := do
       chmodModeOf mcp (b "/c/ofg") (ap ["c", "ofg"]) == some 0o2755)
   let (wp, mp0) := mkBase [
     (ap ["stw"], .dir 0o1777),
+    (ap ["stg"], .dir 0o1775),
+    (ap ["stn"], .dir 0o1755),
+    (ap ["nsw"], .dir 0o0777),
+    (ap ["sto"], .dir 0o1777),
     (ap ["stw", "f"], .file (b "") 0o666),
+    (ap ["stg", "f"], .file (b "") 0o666),
+    (ap ["stn", "f"], .file (b "") 0o666),
+    (ap ["nsw", "f"], .file (b "") 0o666),
+    (ap ["sto", "f"], .file (b "") 0o666),
+    (ap ["stw", "f_par"], .file (b "") 0o666),
     (ap ["stw", "f_own"], .file (b "") 0o666)
-  ] [(ap ["stw"], (0, 0)), (ap ["stw", "f"], (2000, 2000)), (ap ["stw", "f_own"], (1000, 1000))] []
-  let mp := { mp0 with
-    others := mp0.others.insert (ap ["stw", "o"]) 0o666
-    owners := mp0.owners.insert (ap ["stw", "o"]) (2000, 2000) }
-  checkValid "model.sticky_open" (wp, mp)
+  ] [
+    (ap ["stw"], (0, 0)), (ap ["stg"], (0, 0)), (ap ["stn"], (0, 0)),
+    (ap ["nsw"], (0, 0)), (ap ["sto"], (1000, 1000)),
+    (ap ["stw", "f"], (2000, 2000)), (ap ["stg", "f"], (2000, 2000)),
+    (ap ["stn", "f"], (2000, 2000)), (ap ["nsw", "f"], (2000, 2000)),
+    (ap ["sto", "f"], (2000, 2000)),
+    (ap ["stw", "f_par"], (0, 0)), (ap ["stw", "f_own"], (1000, 1000))
+  ] []
+  let otherSpecs : List (AbsPath × OtherEntry × (UInt32 × UInt32)) := [
+    (ap ["stw", "o"], ⟨.fifo, 0o666⟩, (2000, 2000)),
+    (ap ["stw", "s"], ⟨.special, 0o666⟩, (2000, 2000)),
+    (ap ["stg", "o"], ⟨.fifo, 0o666⟩, (2000, 2000)),
+    (ap ["stg", "s"], ⟨.special, 0o666⟩, (2000, 2000)),
+    (ap ["stn", "o"], ⟨.fifo, 0o666⟩, (2000, 2000)),
+    (ap ["stn", "s"], ⟨.special, 0o666⟩, (2000, 2000)),
+    (ap ["nsw", "o"], ⟨.fifo, 0o666⟩, (2000, 2000)),
+    (ap ["nsw", "s"], ⟨.special, 0o666⟩, (2000, 2000)),
+    (ap ["sto", "o"], ⟨.fifo, 0o666⟩, (2000, 2000)),
+    (ap ["sto", "s"], ⟨.special, 0o666⟩, (2000, 2000)),
+    (ap ["stw", "o_par"], ⟨.fifo, 0o666⟩, (0, 0)),
+    (ap ["stw", "s_par"], ⟨.special, 0o666⟩, (0, 0)),
+    (ap ["stw", "o_own"], ⟨.fifo, 0o666⟩, (1000, 1000)),
+    (ap ["stw", "s_own"], ⟨.special, 0o666⟩, (1000, 1000))
+  ]
+  let mp := otherSpecs.foldl (init := mp0) fun acc (p, oe, own) =>
+    { acc with others := acc.others.insert p oe, owners := acc.owners.insert p own }
+  checkValid "model.prot_sticky" (wp, mp)
+  let checkReg (m : HostMeta) (raw : String) (wantDeny : Bool) : Bool :=
+    (step wp m (.writeFile (b raw) (b "x")) (.err .permissionDenied)).isSome == wantDeny &&
+      (step wp m (.writeFile (b raw) (b "x")) .unit).isSome == !wantDeny
+  let checkOther (m : HostMeta) (raw : String) (wantDeny : Bool) : Bool :=
+    (step wp m (.writeFile (b raw) (b "x")) (.err .permissionDenied)).isSome == wantDeny &&
+      (step wp m (.writeFile (b raw) (b "x")) (.err .invalidInput)).isSome &&
+      (step wp m (.writeFile (b raw) (b "x")) .unit).isNone
+  let protDirs := [
+    ("stw", true, true, true), ("stg", true, false, true), ("stn", true, false, false),
+    ("nsw", false, true, true), ("sto", true, true, true)
+  ]
+  let mut protRegOk := true
+  let mut protOtherOk := true
+  for lvl in ([0, 1, 2] : List UInt8) do
+    for uid in ([1000, 0] : List UInt32) do
+      let mReg := { mp with protectedRegular := lvl, protectedFifos := 2 - lvl, euid := uid }
+      let mFifo := { mp with protectedRegular := 2 - lvl, protectedFifos := lvl, euid := uid }
+      let mZero := { mp with protectedRegular := 0, protectedFifos := 0, euid := uid }
+      for (dir, isSt, isW, isG) in protDirs do
+        let lvlDeny := isSt && lvl > 0 && (isW || (lvl >= 2 && isG))
+        protRegOk := protRegOk && checkReg mReg s!"/{dir}/f" lvlDeny
+        protOtherOk := protOtherOk &&
+          checkOther mFifo s!"/{dir}/o" lvlDeny &&
+          checkOther mFifo s!"/{dir}/s" (isSt && isW) &&
+          checkOther mZero s!"/{dir}/s" (isSt && isW)
+      protRegOk := protRegOk &&
+        checkReg mReg "/stw/f_par" false &&
+        checkReg mReg "/stw/f_own" (uid != 1000 && lvl > 0)
+      protOtherOk := protOtherOk &&
+        checkOther mFifo "/stw/o_par" false &&
+        checkOther mFifo "/stw/s_par" false &&
+        checkOther mFifo "/stw/o_own" (uid != 1000 && lvl > 0) &&
+        checkOther mFifo "/stw/s_own" (uid != 1000)
+  assertTrue "model.prot_reg" protRegOk
+  let chmodKeepsKind (m : HostMeta) (raw : String) (p : AbsPath) (k : OtherKind) : Bool :=
+    (step wp m (.chmod (b raw) 0o600) .unit).bind (fun (_, m') => m'.others.get? p) ==
+      some ⟨k, 0o600⟩
   let mpRoot := { mp with euid := 0 }
-  assertTrue "model.sticky_open"
-    ((step wp mp (.writeFile (b "/stw/f") (b "x")) .unit).isSome &&
-      (step wp mp (.writeFile (b "/stw/f") (b "x")) (.err .permissionDenied)).isNone &&
-      (step wp mp (.writeFile (b "/stw/o") (b "x")) (.err .invalidInput)).isSome &&
-      (step wp mp (.writeFile (b "/stw/o") (b "x")) (.err .permissionDenied)).isNone &&
-      (step wp mp (.writeFile (b "/stw/o") (b "x")) .unit).isNone &&
-      ((step wp mpRoot (.chmod (b "/stw/o") 0o600) .unit).bind
-        fun (_, m') => m'.others.get? (ap ["stw", "o"])) == some 0o600)
+  assertTrue "model.prot_other"
+    (protOtherOk &&
+      chmodKeepsKind mpRoot "/stw/o" (ap ["stw", "o"]) .fifo &&
+      chmodKeepsKind mpRoot "/stw/s" (ap ["stw", "s"]) .special &&
+      chmodKeepsKind mp "/stw/o_own" (ap ["stw", "o_own"]) .fifo &&
+      chmodKeepsKind mp "/stw/s_own" (ap ["stw", "s_own"]) .special)
   assertTrue "model.owners.isolation"
     (ownerOf mpRoot (ap ["stw", "f_own"]) == (1000, 1000) &&
-      ((step wp mpRoot (.writeFile (b "/stw/f_own") (b "x")) .unit).bind
-        fun (_, m') => m'.owners.get? (ap ["stw", "f_own"])) == some (1000, 1000) &&
-      (step wp mpRoot (.writeFile (b "/stw/f_own") (b "x")) (.err .permissionDenied)).isNone)
+      (step wp mpRoot (.writeFile (b "/stw/f_own") (b "x")) (.err .permissionDenied)).isSome &&
+      (step wp mpRoot (.writeFile (b "/stw/f_own") (b "x")) .unit).isNone)
   assertTrue "model.owners.valid"
     (!({ mp with owners := mp.owners.erase (ap ["stw", "f"]) }).isValid wp &&
       !({ mp with owners := mp.owners.erase (ap ["stw", "o"]) }).isValid wp &&
-      !({ mp with owners := mp.owners.insert (ap ["ghost"]) (0, 0) }).isValid wp)
+      !({ mp with owners := mp.owners.insert (ap ["ghost"]) (0, 0) }).isValid wp &&
+      !({ mp with protectedRegular := 3 }).isValid wp &&
+      !({ mp with protectedFifos := 3 }).isValid wp)
   let (wcr, mcr) := mkBase [
     (ap ["sg"], .dir 0o2775),
     (ap ["pl"], .dir 0o775)
@@ -1649,7 +1718,7 @@ private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 
       if !existsAt env.1 env.2 fp then
         if (← rawMkfifo p 0o644) then
           if let some (actual, uid, gid) ← rawLstatMeta p then
-            env := (env.1, { env.2 with others := env.2.others.insert fp actual,
+            env := (env.1, { env.2 with others := env.2.others.insert fp ⟨.fifo, actual⟩,
                                         owners := env.2.owners.insert fp (uid, gid) })
             checkValid s!"{tag}.setup_fifo" env
     else if act < 19 then
@@ -1966,7 +2035,7 @@ private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
       mounts := mounts.insert abs
     | .fifo mode =>
       assertTrue s!"ns.mu.meta.mode.{tag} got {md} want {mode}" (md == mode)
-      others := others.insert abs mode
+      others := others.insert abs ⟨.fifo, mode⟩
     | .symlink target =>
       nodes := nodes.insert abs (.symlink target)
   let mut env : Env := (
@@ -2007,20 +2076,33 @@ private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
   env ← execExpect "ns.mu.sticky.ren_dst" env (.rename (rel ["st_ww", "ren_s1"]) (rel ["st_ww", "del_f2"])) (.err .permissionDenied)
   env ← execExpectAny "ns.mu.sticky.rm_mp" env (.rmdir (rel ["st_ww", "mp_u2"])) [.err .busy, .err .permissionDenied]
   env ← execExpect "ns.mu.sticky.ul_f1" env (.unlink (rel ["st_ww", "del_f1"])) .unit
+  env ← execExpect "ns.mu.prot.reg_own_u2" env (.writeFile (rel ["st_own", "f_u2"]) (b "w"))
+    (if env.2.protectedRegular >= 1 then .err .permissionDenied else .unit)
+  env ← execExpect "ns.mu.prot.reg_own_u2.read" env (.readFile (rel ["st_own", "f_u2"]))
+    (.bytes (b (if env.2.protectedRegular >= 1 then "z" else "w")))
   env ← execExpect "ns.mu.sticky.own_ul" env (.unlink (rel ["st_own", "f_u2"])) .unit
   env ← execExpect "ns.mu.sticky.own_rm" env (.rmdir (rel ["st_own", "d_u2"])) .unit
-  env ← execExpect "ns.mu.prot.reg_ww_u2" env (.writeFile (rel ["st_ww", "reg_u2"]) (b "w")) .unit
-  env ← execExpect "ns.mu.prot.reg_gw_u2" env (.writeFile (rel ["st_gw", "reg_u2"]) (b "w")) .unit
+  env ← execExpect "ns.mu.prot.reg_ww_u2" env (.writeFile (rel ["st_ww", "reg_u2"]) (b "w"))
+    (if env.2.protectedRegular >= 1 then .err .permissionDenied else .unit)
+  env ← execExpect "ns.mu.prot.reg_ww_u2.read" env (.readFile (rel ["st_ww", "reg_u2"]))
+    (.bytes (b (if env.2.protectedRegular >= 1 then "r2" else "w")))
+  env ← execExpect "ns.mu.prot.reg_gw_u2" env (.writeFile (rel ["st_gw", "reg_u2"]) (b "w"))
+    (if env.2.protectedRegular >= 2 then .err .permissionDenied else .unit)
+  env ← execExpect "ns.mu.prot.reg_gw_u2.read" env (.readFile (rel ["st_gw", "reg_u2"]))
+    (.bytes (b (if env.2.protectedRegular >= 2 then "g2" else "w")))
   env ← execExpect "ns.mu.prot.reg_ww_u0" env (.writeFile (rel ["st_ww", "reg_u0"]) (b "w")) .unit
   env ← execExpect "ns.mu.prot.reg_ww_u1" env (.writeFile (rel ["st_ww", "reg_u1"]) (b "w")) .unit
-  for (tag, p) in [
-    ("fifo_ww_u2", rel ["st_ww", "fifo_u2"]),
-    ("fifo_gw_u2", rel ["st_gw", "fifo_u2"]),
-    ("fifo_ww_u0", rel ["st_ww", "fifo_u0"])
+  for (tag, p, deny) in [
+    ("fifo_ww_u2", rel ["st_ww", "fifo_u2"], decide (env.2.protectedFifos >= 1)),
+    ("fifo_gw_u2", rel ["st_gw", "fifo_u2"], decide (env.2.protectedFifos >= 2)),
+    ("fifo_ww_u0", rel ["st_ww", "fifo_u0"], false)
   ] do
     let rfd ← rawOpenFifo p false
     env ← try
-      execExpect s!"ns.mu.prot.{tag}" env (.writeFile p (b "w")) (.err .invalidInput)
+      let env' ← execExpect s!"ns.mu.prot.{tag}" env (.writeFile p (b "w"))
+        (if deny then .err .permissionDenied else .err .invalidInput)
+      assertTrue s!"ns.mu.prot.{tag}.eof" ((← rawReadEof rfd) == !deny)
+      pure env'
     finally
       rawCloseFd rfd
   env ← execExpect "ns.mu.prot.sym_lstat" env (.lstat (rel ["st_ww", "sym_u2"])) (.info (.symlink tgtF.size))
