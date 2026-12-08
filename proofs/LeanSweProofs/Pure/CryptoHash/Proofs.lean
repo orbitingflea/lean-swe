@@ -1417,12 +1417,12 @@ theorem fromHex_toHex (d : Digest) : Digest.fromHex d.alg d.toHex = some d := by
   · repeat apply hu64
     rfl
 
-def u64ToBytesBE (x : UInt64) : ByteArray :=
+private def u64ToBytesBE (x : UInt64) : ByteArray :=
   ByteArray.mk #[
-    Impl.u64Byte x 56, Impl.u64Byte x 48, Impl.u64Byte x 40, Impl.u64Byte x 32,
-    Impl.u64Byte x 24, Impl.u64Byte x 16, Impl.u64Byte x 8, Impl.u64Byte x 0]
+    (x >>> 56).toUInt8, (x >>> 48).toUInt8, (x >>> 40).toUInt8, (x >>> 32).toUInt8,
+    (x >>> 24).toUInt8, (x >>> 16).toUInt8, (x >>> 8).toUInt8, (x >>> 0).toUInt8]
 
-def zeroBytes (n : Nat) : ByteArray :=
+private def zeroBytes (n : Nat) : ByteArray :=
   ByteArray.mk (Array.replicate n 0)
 
 def textbookPad256 (prefixLen : Nat) (msg : ByteArray) : ByteArray :=
@@ -1988,11 +1988,11 @@ theorem sha256_prepend_block (block msg : ByteArray) (h : block.size = 64) :
     · rfl
   simp only [htail]
 
-def padKey64 (key : ByteArray) : ByteArray :=
+private def padKey64 (key : ByteArray) : ByteArray :=
   let k0 := if key.size > 64 then (sha256 key).toBytes else key
   ByteArray.mk (Array.ofFn fun i : Fin 64 => Impl.byteAt k0 i.val)
 
-def xorBytes64 (bs : ByteArray) (pad : UInt8) : ByteArray :=
+private def xorBytes64 (bs : ByteArray) (pad : UInt8) : ByteArray :=
   ByteArray.mk (Array.ofFn fun i : Fin 64 => Impl.byteAt bs i.val ^^^ pad)
 
 def textbookHmacSha256 (key msg : ByteArray) : Digest :=
@@ -2198,5 +2198,829 @@ theorem vec_fromHex_invalid :
     (repChar 125 '0' ++ "\uFF10").utf8ByteSize = 128 ∧
     Digest.fromHex .sha512 (repChar 125 '0' ++ "\uFF10") = none := by
   decide +kernel
+
+def IsPrime (p : Nat) : Prop :=
+  2 ≤ p ∧ ∀ d, 2 ≤ d → d < p → ¬(p % d = 0)
+
+private def noDivFrom (p d : Nat) : Nat → Bool
+  | 0 => true
+  | fuel + 1 =>
+    if p < d * d then true
+    else if p % d == 0 then false
+    else noDivFrom p (d + 1) fuel
+
+def isPrimeB (p : Nat) : Bool :=
+  if p < 2 then false else noDivFrom p 2 p
+
+private theorem noDivFrom_sound (p d fuel : Nat) (hd : 2 ≤ d) (hbound : p ≤ d + fuel)
+    (h : noDivFrom p d fuel = true) :
+    ∀ k, d ≤ k → k * k ≤ p → p % k ≠ 0 := by
+  induction fuel generalizing d with
+  | zero =>
+    intro k hdk hkk
+    have h2k : 2 * k ≤ k * k := Nat.mul_le_mul_right k (by omega)
+    omega
+  | succ f ih =>
+    unfold noDivFrom at h
+    by_cases hlt : p < d * d
+    · intro k hdk hkk
+      have hsq : d * d ≤ k * k := Nat.mul_le_mul hdk hdk
+      omega
+    · simp only [hlt, ↓reduceIte] at h
+      by_cases hdvd : p % d = 0
+      · simp [hdvd] at h
+      · have hne : (p % d == 0) = false := beq_false_of_ne hdvd
+        simp only [hne, Bool.false_eq_true, ↓reduceIte] at h
+        intro k hdk hkk
+        by_cases heq : k = d
+        · subst heq; exact hdvd
+        · exact ih (d + 1) (by omega) (by omega) h k (by omega) hkk
+
+private theorem noDivFrom_complete (p d fuel : Nat) (hd : 2 ≤ d)
+    (h : ∀ k, d ≤ k → k < p → p % k ≠ 0) :
+    noDivFrom p d fuel = true := by
+  induction fuel generalizing d with
+  | zero => rfl
+  | succ f ih =>
+    unfold noDivFrom
+    by_cases hlt : p < d * d
+    · simp [hlt]
+    · have h2d : 2 * d ≤ d * d := Nat.mul_le_mul_right d hd
+      have hdp : d < p := by omega
+      have hne : (p % d == 0) = false := beq_false_of_ne (h d (Nat.le_refl d) hdp)
+      simp only [hlt, hne, Bool.false_eq_true, ↓reduceIte]
+      exact ih (d + 1) (by omega) fun k hdk hkp => h k (by omega) hkp
+
+theorem isPrimeB_eq_true_iff (p : Nat) : isPrimeB p = true ↔ IsPrime p := by
+  unfold isPrimeB IsPrime
+  constructor
+  · intro h
+    by_cases hp : p < 2
+    · simp [hp] at h
+    · simp only [hp, ↓reduceIte] at h
+      refine ⟨by omega, fun d hd hdp hdvd => ?_⟩
+      have hsq := noDivFrom_sound p 2 p (by omega) (by omega) h
+      have hmul : d * (p / d) = p := by
+        have := Nat.div_add_mod p d
+        omega
+      have hq2 : 2 ≤ p / d := by
+        cases hq : p / d with
+        | zero => rw [hq, Nat.mul_zero] at hmul; omega
+        | succ m =>
+          cases m with
+          | zero => rw [hq, Nat.mul_one] at hmul; omega
+          | succ _ => omega
+      by_cases hdq : d ≤ p / d
+      · exact hsq d hd (by calc d * d ≤ d * (p / d) := Nat.mul_le_mul_left d hdq
+                               _ = p := hmul) hdvd
+      · have hqmod : p % (p / d) = 0 := by
+          have : p / d ∣ p := ⟨d, by rw [Nat.mul_comm]; exact hmul.symm⟩
+          exact Nat.mod_eq_zero_of_dvd this
+        exact hsq (p / d) hq2 (by calc p / d * (p / d) ≤ d * (p / d) := Nat.mul_le_mul_right (p / d) (by omega)
+                                       _ = p := hmul) hqmod
+  · rintro ⟨hp, hdiv⟩
+    have hnot : ¬(p < 2) := by omega
+    simp only [hnot, ↓reduceIte]
+    exact noDivFrom_complete p 2 p (by omega) hdiv
+
+def fipsPrimes80 : List Nat := (List.range 410).filter isPrimeB
+
+def fipsPrimes64 : List Nat := fipsPrimes80.take 64
+
+def fipsPrimes8 : List Nat := fipsPrimes80.take 8
+
+private theorem primesRange_spec (bound : Nat) :
+    ((List.range bound).filter isPrimeB).Pairwise (· < ·) ∧
+      ∀ p, p ∈ (List.range bound).filter isPrimeB ↔ p < bound ∧ IsPrime p := by
+  refine ⟨List.Pairwise.filter _ List.pairwise_lt_range, fun p => ?_⟩
+  simp [List.mem_filter, List.mem_range, isPrimeB_eq_true_iff]
+
+private theorem filter_range_take_eq {a b n : Nat} (hab : a ≤ b)
+    (hlen : ((List.range a).filter isPrimeB).length = n) :
+    ((List.range b).filter isPrimeB).take n = (List.range a).filter isPrimeB := by
+  have hb : b = a + (b - a) := by omega
+  rw [hb, List.range_add, List.filter_append, List.take_left' hlen]
+
+private theorem fipsPrimes64_eq_range :
+    fipsPrimes64 = (List.range 312).filter isPrimeB :=
+  filter_range_take_eq (by omega) (by decide +kernel)
+
+private theorem fipsPrimes8_eq_range :
+    fipsPrimes8 = (List.range 20).filter isPrimeB :=
+  filter_range_take_eq (by omega) (by decide +kernel)
+
+theorem fipsPrimes80_spec :
+    fipsPrimes80.length = 80 ∧
+    fipsPrimes80.Pairwise (· < ·) ∧
+    ∀ p, p ∈ fipsPrimes80 ↔ p < 410 ∧ IsPrime p :=
+  ⟨by decide +kernel, (primesRange_spec 410).1, (primesRange_spec 410).2⟩
+
+theorem fipsPrimes64_spec :
+    fipsPrimes64.length = 64 ∧
+    fipsPrimes64.Pairwise (· < ·) ∧
+    ∀ p, p ∈ fipsPrimes64 ↔ p < 312 ∧ IsPrime p := by
+  have hlen : fipsPrimes64.length = 64 := by
+    simp [fipsPrimes64, List.length_take, fipsPrimes80_spec.1]
+  rw [fipsPrimes64_eq_range] at hlen ⊢
+  exact ⟨hlen, (primesRange_spec 312).1, (primesRange_spec 312).2⟩
+
+theorem fipsPrimes8_spec :
+    fipsPrimes8.length = 8 ∧
+    fipsPrimes8.Pairwise (· < ·) ∧
+    ∀ p, p ∈ fipsPrimes8 ↔ p < 20 ∧ IsPrime p := by
+  have hlen : fipsPrimes8.length = 8 := by
+    simp [fipsPrimes8, List.length_take, fipsPrimes80_spec.1]
+  rw [fipsPrimes8_eq_range] at hlen ⊢
+  exact ⟨hlen, (primesRange_spec 20).1, (primesRange_spec 20).2⟩
+
+def FracRootBracket (r w p c : Nat) : Prop :=
+  c < 2 ^ w ∧
+    ∃ n, (n * 2 ^ w + c) ^ r < p * 2 ^ (r * w) ∧
+      p * 2 ^ (r * w) < (n * 2 ^ w + c + 1) ^ r
+
+theorem fracRootBracket_intPart {r w p c n : Nat} (hc : c < 2 ^ w)
+    (hlo : (n * 2 ^ w + c) ^ r < p * 2 ^ (r * w))
+    (hhi : p * 2 ^ (r * w) < (n * 2 ^ w + c + 1) ^ r) :
+    n ^ r < p ∧ p < (n + 1) ^ r := by
+  have hscale : ∀ k, (k * 2 ^ w) ^ r = k ^ r * 2 ^ (r * w) := by
+    intro k
+    rw [Nat.mul_pow, ← Nat.pow_mul, Nat.mul_comm w r]
+  have h1 : n ^ r * 2 ^ (r * w) < p * 2 ^ (r * w) := by
+    rw [← hscale n]
+    exact Nat.lt_of_le_of_lt (Nat.pow_le_pow_left (Nat.le_add_right _ _) r) hlo
+  have h2 : p * 2 ^ (r * w) < (n + 1) ^ r * 2 ^ (r * w) := by
+    rw [← hscale (n + 1)]
+    have hstep : n * 2 ^ w + c + 1 ≤ (n + 1) * 2 ^ w := by
+      rw [Nat.add_mul, Nat.one_mul]; omega
+    exact Nat.lt_of_lt_of_le hhi (Nat.pow_le_pow_left hstep r)
+  exact ⟨Nat.lt_of_mul_lt_mul_right h1, Nat.lt_of_mul_lt_mul_right h2⟩
+
+theorem fracRootBracket_unique {r w p c1 c2 : Nat}
+    (h1 : FracRootBracket r w p c1) (h2 : FracRootBracket r w p c2) :
+    c1 = c2 := by
+  rcases h1 with ⟨hc1, n1, hlo1, hhi1⟩
+  rcases h2 with ⟨hc2, n2, hlo2, hhi2⟩
+  have hm : n1 * 2 ^ w + c1 = n2 * 2 ^ w + c2 := by
+    by_cases hlt : n1 * 2 ^ w + c1 < n2 * 2 ^ w + c2
+    · have : (n1 * 2 ^ w + c1 + 1) ^ r ≤ (n2 * 2 ^ w + c2) ^ r :=
+        Nat.pow_le_pow_left (by omega) r
+      omega
+    · by_cases hgt : n2 * 2 ^ w + c2 < n1 * 2 ^ w + c1
+      · have : (n2 * 2 ^ w + c2 + 1) ^ r ≤ (n1 * 2 ^ w + c1) ^ r :=
+          Nat.pow_le_pow_left (by omega) r
+        omega
+      · omega
+  have hmod := congrArg (· % 2 ^ w) hm
+  rw [Nat.add_comm (n1 * 2 ^ w) c1, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hc1,
+    Nat.add_comm (n2 * 2 ^ w) c2, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hc2] at hmod
+  exact hmod
+
+private def bsearchRoot (r target lo hi : Nat) : Nat → Nat
+  | 0 => lo
+  | fuel + 1 =>
+    if lo + 1 ≥ hi then lo
+    else
+      let mid := (lo + hi) / 2
+      if mid ^ r ≤ target then bsearchRoot r target mid hi fuel
+      else bsearchRoot r target lo mid fuel
+
+private def fipsScaledRoot (r w p : Nat) : Nat :=
+  bsearchRoot r (p * 2 ^ (r * w)) 0 (p * 2 ^ w + 1) (w + 16)
+
+private def fipsFracRoot (r w p : Nat) : Nat :=
+  fipsScaledRoot r w p % 2 ^ w
+
+private def checkScaledRoot (r w p : Nat) : Bool :=
+  let s := fipsScaledRoot r w p
+  let target := p * 2 ^ (r * w)
+  decide (s ^ r < target) && decide (target < (s + 1) ^ r)
+
+private theorem fracRootBracket_of_scaled {r w p : Nat}
+    (h : checkScaledRoot r w p = true) :
+    FracRootBracket r w p (fipsFracRoot r w p) := by
+  unfold checkScaledRoot at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  refine ⟨Nat.mod_lt _ (Nat.two_pow_pos w), fipsScaledRoot r w p / 2 ^ w, ?_⟩
+  have hdm : fipsScaledRoot r w p / 2 ^ w * 2 ^ w + fipsFracRoot r w p = fipsScaledRoot r w p := by
+    unfold fipsFracRoot
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod _ _
+  simpa [hdm] using h
+
+structure FipsState (W : Type) where
+  h0 : W
+  h1 : W
+  h2 : W
+  h3 : W
+  h4 : W
+  h5 : W
+  h6 : W
+  h7 : W
+
+def FipsState.toList {W : Type} (s : FipsState W) : List W :=
+  [s.h0, s.h1, s.h2, s.h3, s.h4, s.h5, s.h6, s.h7]
+
+private def stateOfList {W : Type} (d : W) : List W → FipsState W
+  | [h0, h1, h2, h3, h4, h5, h6, h7] =>
+    { h0 := h0, h1 := h1, h2 := h2, h3 := h3, h4 := h4, h5 := h5, h6 := h6, h7 := h7 }
+  | _ =>
+    { h0 := d, h1 := d, h2 := d, h3 := d, h4 := d, h5 := d, h6 := d, h7 := d }
+
+private theorem stateOfList_toList {W : Type} (d : W) (xs : List W) (h : xs.length = 8) :
+    (stateOfList d xs).toList = xs := by
+  match xs, h with
+  | [_, _, _, _, _, _, _, _], _ => rfl
+
+def fipsInit256 : FipsState UInt32 :=
+  stateOfList 0 (fipsPrimes8.map fun p => UInt32.ofNat (fipsFracRoot 2 32 p))
+
+private def fipsK256List : List UInt32 :=
+  fipsPrimes64.map fun p => UInt32.ofNat (fipsFracRoot 3 32 p)
+
+def fipsK256 (i : Nat) : UInt32 :=
+  fipsK256List.getD i 0
+
+def fipsInit512 : FipsState UInt64 :=
+  stateOfList 0 (fipsPrimes8.map fun p => UInt64.ofNat (fipsFracRoot 2 64 p))
+
+private def fipsK512List : List UInt64 :=
+  fipsPrimes80.map fun p => UInt64.ofNat (fipsFracRoot 3 64 p)
+
+def fipsK512 (i : Nat) : UInt64 :=
+  fipsK512List.getD i 0
+
+private theorem checkScaledRoot_init256 :
+    fipsPrimes8.all (checkScaledRoot 2 32) = true := by
+  decide +kernel
+
+private theorem checkScaledRoot_k256 :
+    fipsPrimes64.all (checkScaledRoot 3 32) = true := by
+  decide +kernel
+
+private theorem checkScaledRoot_init512 :
+    fipsPrimes8.all (checkScaledRoot 2 64) = true := by
+  decide +kernel
+
+private theorem checkScaledRoot_k512 :
+    fipsPrimes80.all (checkScaledRoot 3 64) = true := by
+  decide +kernel
+
+private theorem u32_ofNat_toNat_of_lt {x : Nat} (h : x < 2 ^ 32) : (UInt32.ofNat x).toNat = x :=
+  Nat.mod_eq_of_lt h
+
+private theorem u64_ofNat_toNat_of_lt {x : Nat} (h : x < 2 ^ 64) : (UInt64.ofNat x).toNat = x :=
+  Nat.mod_eq_of_lt h
+
+private theorem list_map_bracket_32 (r : Nat) (ps : List Nat) (n i : Nat)
+    (hlen : ps.length = n) (hi : i < n)
+    (hall : ps.all (checkScaledRoot r 32) = true) :
+    FracRootBracket r 32 (ps.getD i 0)
+      ((ps.map fun p => UInt32.ofNat (fipsFracRoot r 32 p)).getD i 0).toNat := by
+  have hil : i < ps.length := by omega
+  simp only [List.getD, List.getElem?_map, List.getElem?_eq_getElem hil, Option.map_some,
+    Option.getD_some]
+  have hbr := fracRootBracket_of_scaled (List.all_eq_true.mp hall ps[i] (List.getElem_mem hil))
+  rw [u32_ofNat_toNat_of_lt hbr.1]
+  exact hbr
+
+private theorem list_map_bracket_64 (r : Nat) (ps : List Nat) (n i : Nat)
+    (hlen : ps.length = n) (hi : i < n)
+    (hall : ps.all (checkScaledRoot r 64) = true) :
+    FracRootBracket r 64 (ps.getD i 0)
+      ((ps.map fun p => UInt64.ofNat (fipsFracRoot r 64 p)).getD i 0).toNat := by
+  have hil : i < ps.length := by omega
+  simp only [List.getD, List.getElem?_map, List.getElem?_eq_getElem hil, Option.map_some,
+    Option.getD_some]
+  have hbr := fracRootBracket_of_scaled (List.all_eq_true.mp hall ps[i] (List.getElem_mem hil))
+  rw [u64_ofNat_toNat_of_lt hbr.1]
+  exact hbr
+
+theorem fipsInit256_root_brackets (i : Nat) (hi : i < 8) :
+    FracRootBracket 2 32 (fipsPrimes8.getD i 0) (fipsInit256.toList.getD i 0).toNat := by
+  have hmap : fipsInit256.toList = fipsPrimes8.map fun p => UInt32.ofNat (fipsFracRoot 2 32 p) :=
+    stateOfList_toList 0 _ (by simp [fipsPrimes8_spec.1])
+  rw [hmap]
+  exact list_map_bracket_32 2 fipsPrimes8 8 i fipsPrimes8_spec.1 hi checkScaledRoot_init256
+
+theorem fipsK256_root_brackets (i : Nat) (hi : i < 64) :
+    FracRootBracket 3 32 (fipsPrimes64.getD i 0) (fipsK256 i).toNat :=
+  list_map_bracket_32 3 fipsPrimes64 64 i fipsPrimes64_spec.1 hi checkScaledRoot_k256
+
+theorem fipsInit512_root_brackets (i : Nat) (hi : i < 8) :
+    FracRootBracket 2 64 (fipsPrimes8.getD i 0) (fipsInit512.toList.getD i 0).toNat := by
+  have hmap : fipsInit512.toList = fipsPrimes8.map fun p => UInt64.ofNat (fipsFracRoot 2 64 p) :=
+    stateOfList_toList 0 _ (by simp [fipsPrimes8_spec.1])
+  rw [hmap]
+  exact list_map_bracket_64 2 fipsPrimes8 8 i fipsPrimes8_spec.1 hi checkScaledRoot_init512
+
+theorem fipsK512_root_brackets (i : Nat) (hi : i < 80) :
+    FracRootBracket 3 64 (fipsPrimes80.getD i 0) (fipsK512 i).toNat :=
+  list_map_bracket_64 3 fipsPrimes80 80 i fipsPrimes80_spec.1 hi checkScaledRoot_k512
+
+theorem fipsK256_default (i : Nat) (hi : 64 ≤ i) : fipsK256 i = 0 := by
+  unfold fipsK256 fipsK256List
+  have hge : fipsPrimes64.length ≤ i := by rw [fipsPrimes64_spec.1]; exact hi
+  simp only [List.getD, List.getElem?_map, List.getElem?_eq_none hge, Option.map_none,
+    Option.getD_none]
+
+theorem fipsK512_default (i : Nat) (hi : 80 ≤ i) : fipsK512 i = 0 := by
+  unfold fipsK512 fipsK512List
+  have hge : fipsPrimes80.length ≤ i := by rw [fipsPrimes80_spec.1]; exact hi
+  simp only [List.getD, List.getElem?_map, List.getElem?_eq_none hge, Option.map_none,
+    Option.getD_none]
+
+def fipsRotr32 (x : UInt32) (n : Nat) : UInt32 :=
+  UInt32.ofBitVec (x.toBitVec.rotateRight n)
+
+def fipsRotr64 (x : UInt64) (n : Nat) : UInt64 :=
+  UInt64.ofBitVec (x.toBitVec.rotateRight n)
+
+def fipsCh32 (x y z : UInt32) : UInt32 :=
+  (x &&& y) ^^^ ((~~~x) &&& z)
+
+def fipsMaj32 (x y z : UInt32) : UInt32 :=
+  (x &&& y) ^^^ (x &&& z) ^^^ (y &&& z)
+
+def fipsBigS0_32 (x : UInt32) : UInt32 :=
+  fipsRotr32 x 2 ^^^ fipsRotr32 x 13 ^^^ fipsRotr32 x 22
+
+def fipsBigS1_32 (x : UInt32) : UInt32 :=
+  fipsRotr32 x 6 ^^^ fipsRotr32 x 11 ^^^ fipsRotr32 x 25
+
+def fipsSmlS0_32 (x : UInt32) : UInt32 :=
+  fipsRotr32 x 7 ^^^ fipsRotr32 x 18 ^^^ (x >>> 3)
+
+def fipsSmlS1_32 (x : UInt32) : UInt32 :=
+  fipsRotr32 x 17 ^^^ fipsRotr32 x 19 ^^^ (x >>> 10)
+
+def fipsCh64 (x y z : UInt64) : UInt64 :=
+  (x &&& y) ^^^ ((~~~x) &&& z)
+
+def fipsMaj64 (x y z : UInt64) : UInt64 :=
+  (x &&& y) ^^^ (x &&& z) ^^^ (y &&& z)
+
+def fipsBigS0_64 (x : UInt64) : UInt64 :=
+  fipsRotr64 x 28 ^^^ fipsRotr64 x 34 ^^^ fipsRotr64 x 39
+
+def fipsBigS1_64 (x : UInt64) : UInt64 :=
+  fipsRotr64 x 14 ^^^ fipsRotr64 x 18 ^^^ fipsRotr64 x 41
+
+def fipsSmlS0_64 (x : UInt64) : UInt64 :=
+  fipsRotr64 x 1 ^^^ fipsRotr64 x 8 ^^^ (x >>> 7)
+
+def fipsSmlS1_64 (x : UInt64) : UInt64 :=
+  fipsRotr64 x 19 ^^^ fipsRotr64 x 61 ^^^ (x >>> 6)
+
+private def fipsByteAt (bs : ByteArray) (i : Nat) : UInt8 :=
+  if h : i < bs.size then bs[i] else 0
+
+private def fipsReadU32BE (bs : ByteArray) (off : Nat) : UInt32 :=
+  ((fipsByteAt bs off).toUInt32 <<< 24) |||
+  ((fipsByteAt bs (off + 1)).toUInt32 <<< 16) |||
+  ((fipsByteAt bs (off + 2)).toUInt32 <<< 8) |||
+  (fipsByteAt bs (off + 3)).toUInt32
+
+private def fipsReadU64BE (bs : ByteArray) (off : Nat) : UInt64 :=
+  ((fipsByteAt bs off).toUInt64 <<< 56) |||
+  ((fipsByteAt bs (off + 1)).toUInt64 <<< 48) |||
+  ((fipsByteAt bs (off + 2)).toUInt64 <<< 40) |||
+  ((fipsByteAt bs (off + 3)).toUInt64 <<< 32) |||
+  ((fipsByteAt bs (off + 4)).toUInt64 <<< 24) |||
+  ((fipsByteAt bs (off + 5)).toUInt64 <<< 16) |||
+  ((fipsByteAt bs (off + 6)).toUInt64 <<< 8) |||
+  (fipsByteAt bs (off + 7)).toUInt64
+
+def fipsSchedule256 (m : Nat → UInt32) : Nat → UInt32
+  | t =>
+    if _ : t < 16 then m t
+    else
+      fipsSmlS1_32 (fipsSchedule256 m (t - 2)) +
+      fipsSchedule256 m (t - 7) +
+      fipsSmlS0_32 (fipsSchedule256 m (t - 15)) +
+      fipsSchedule256 m (t - 16)
+
+def fipsRounds256 (m : Nat → UInt32) : Nat → Nat → FipsState UInt32 → FipsState UInt32
+  | 0, _, s => s
+  | rem + 1, idx, s =>
+    let t1 := s.h7 + fipsBigS1_32 s.h4 + fipsCh32 s.h4 s.h5 s.h6 +
+      fipsK256 idx + fipsSchedule256 m idx
+    let t2 := fipsBigS0_32 s.h0 + fipsMaj32 s.h0 s.h1 s.h2
+    fipsRounds256 m rem (idx + 1)
+      { h0 := t1 + t2, h1 := s.h0, h2 := s.h1, h3 := s.h2
+        h4 := s.h3 + t1, h5 := s.h4, h6 := s.h5, h7 := s.h6 }
+
+def fipsCompress256 (s : FipsState UInt32) (bs : ByteArray) (off : Nat) : FipsState UInt32 :=
+  let m := fun i => fipsReadU32BE bs (off + 4 * i)
+  let r := fipsRounds256 m 64 0 s
+  { h0 := s.h0 + r.h0, h1 := s.h1 + r.h1, h2 := s.h2 + r.h2, h3 := s.h3 + r.h3
+    h4 := s.h4 + r.h4, h5 := s.h5 + r.h5, h6 := s.h6 + r.h6, h7 := s.h7 + r.h7 }
+
+def fipsCompressBlocks256 (bs : ByteArray) : Nat → Nat → FipsState UInt32 → FipsState UInt32
+  | 0, _, st => st
+  | rem + 1, off, st =>
+    fipsCompressBlocks256 bs rem (off + 64) (fipsCompress256 st bs off)
+
+def textbookSha256 (msg : ByteArray) : Digest :=
+  let pad := textbookPad256 0 msg
+  let st := fipsCompressBlocks256 pad (pad.size / 64) 0 fipsInit256
+  .sha256 st.h0 st.h1 st.h2 st.h3 st.h4 st.h5 st.h6 st.h7
+
+def fipsSchedule512 (m : Nat → UInt64) : Nat → UInt64
+  | t =>
+    if _ : t < 16 then m t
+    else
+      fipsSmlS1_64 (fipsSchedule512 m (t - 2)) +
+      fipsSchedule512 m (t - 7) +
+      fipsSmlS0_64 (fipsSchedule512 m (t - 15)) +
+      fipsSchedule512 m (t - 16)
+
+def fipsRounds512 (m : Nat → UInt64) : Nat → Nat → FipsState UInt64 → FipsState UInt64
+  | 0, _, s => s
+  | rem + 1, idx, s =>
+    let t1 := s.h7 + fipsBigS1_64 s.h4 + fipsCh64 s.h4 s.h5 s.h6 +
+      fipsK512 idx + fipsSchedule512 m idx
+    let t2 := fipsBigS0_64 s.h0 + fipsMaj64 s.h0 s.h1 s.h2
+    fipsRounds512 m rem (idx + 1)
+      { h0 := t1 + t2, h1 := s.h0, h2 := s.h1, h3 := s.h2
+        h4 := s.h3 + t1, h5 := s.h4, h6 := s.h5, h7 := s.h6 }
+
+def fipsCompress512 (s : FipsState UInt64) (bs : ByteArray) (off : Nat) : FipsState UInt64 :=
+  let m := fun i => fipsReadU64BE bs (off + 8 * i)
+  let r := fipsRounds512 m 80 0 s
+  { h0 := s.h0 + r.h0, h1 := s.h1 + r.h1, h2 := s.h2 + r.h2, h3 := s.h3 + r.h3
+    h4 := s.h4 + r.h4, h5 := s.h5 + r.h5, h6 := s.h6 + r.h6, h7 := s.h7 + r.h7 }
+
+def fipsCompressBlocks512 (bs : ByteArray) : Nat → Nat → FipsState UInt64 → FipsState UInt64
+  | 0, _, st => st
+  | rem + 1, off, st =>
+    fipsCompressBlocks512 bs rem (off + 128) (fipsCompress512 st bs off)
+
+def textbookSha512 (msg : ByteArray) : Digest :=
+  let pad := textbookPad512 msg
+  let st := fipsCompressBlocks512 pad (pad.size / 128) 0 fipsInit512
+  .sha512 st.h0 st.h1 st.h2 st.h3 st.h4 st.h5 st.h6 st.h7
+
+private def toFipsState256 (s : Impl.State256) : FipsState UInt32 :=
+  { h0 := s.h0, h1 := s.h1, h2 := s.h2, h3 := s.h3
+    h4 := s.h4, h5 := s.h5, h6 := s.h6, h7 := s.h7 }
+
+private def toFipsState512 (s : Impl.State512) : FipsState UInt64 :=
+  { h0 := s.h0, h1 := s.h1, h2 := s.h2, h3 := s.h3
+    h4 := s.h4, h5 := s.h5, h6 := s.h6, h7 := s.h7 }
+
+private def checkListEq {α : Type} [BEq α] (f : Nat → α) : Nat → List α → Bool
+  | _, [] => true
+  | i, x :: xs => (f i == x) && checkListEq f (i + 1) xs
+
+private theorem eq_of_checkListEq {α : Type} [BEq α] [LawfulBEq α] (f : Nat → α) (d : α)
+    (base : Nat) (xs : List α) (h : checkListEq f base xs = true) :
+    ∀ k, k < xs.length → f (base + k) = xs.getD k d := by
+  induction xs generalizing base with
+  | nil => intro k hk; cases hk
+  | cons x rest ih =>
+    unfold checkListEq at h
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    intro k hk
+    cases k with
+    | zero => simpa using h.1
+    | succ k' =>
+      have hk' : k' < rest.length := by simpa using hk
+      have := ih (base + 1) h.2 k' hk'
+      simpa [Nat.add_assoc, Nat.add_comm 1 k'] using this
+
+private theorem init256_eq_fips : toFipsState256 Impl.init256 = fipsInit256 := by
+  have h : (toFipsState256 Impl.init256).toList = fipsInit256.toList := by decide +kernel
+  cases hf : fipsInit256
+  rw [hf] at h
+  simp only [toFipsState256, FipsState.toList, List.cons.injEq, and_true] at h ⊢
+  rcases h with ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩
+  simp [h0, h1, h2, h3, h4, h5, h6, h7]
+
+private theorem init512_eq_fips : toFipsState512 Impl.init512 = fipsInit512 := by
+  have h : (toFipsState512 Impl.init512).toList = fipsInit512.toList := by decide +kernel
+  cases hf : fipsInit512
+  rw [hf] at h
+  simp only [toFipsState512, FipsState.toList, List.cons.injEq, and_true] at h ⊢
+  rcases h with ⟨h0, h1, h2, h3, h4, h5, h6, h7⟩
+  simp [h0, h1, h2, h3, h4, h5, h6, h7]
+
+private theorem k256_ge_64 (i : Nat) (hi : 64 ≤ i) : Impl.k256 i = 0 := by
+  obtain ⟨k, rfl⟩ := Nat.exists_eq_add_of_le' hi
+  rfl
+
+private theorem k512_ge_80 (i : Nat) (hi : 80 ≤ i) : Impl.k512 i = 0 := by
+  obtain ⟨k, rfl⟩ := Nat.exists_eq_add_of_le' hi
+  rfl
+
+private theorem k256_eq_fips (i : Nat) : Impl.k256 i = fipsK256 i := by
+  by_cases hi : i < 64
+  · have hchk : checkListEq Impl.k256 0 fipsK256List = true := by decide +kernel
+    have hlen : fipsK256List.length = 64 := by simp [fipsK256List, fipsPrimes64_spec.1]
+    simpa [fipsK256] using eq_of_checkListEq Impl.k256 0 0 fipsK256List hchk i (by omega)
+  · rw [k256_ge_64 i (by omega), fipsK256_default i (by omega)]
+
+private theorem k512_eq_fips (i : Nat) : Impl.k512 i = fipsK512 i := by
+  by_cases hi : i < 80
+  · have hchk : checkListEq Impl.k512 0 fipsK512List = true := by decide +kernel
+    have hlen : fipsK512List.length = 80 := by simp [fipsK512List, fipsPrimes80_spec.1]
+    simpa [fipsK512] using eq_of_checkListEq Impl.k512 0 0 fipsK512List hchk i (by omega)
+  · rw [k512_ge_80 i (by omega), fipsK512_default i (by omega)]
+
+private theorem bv_rotr_eq {w : Nat} (x : BitVec w) (n : Nat) (hlt : n < w) :
+    (x >>> n) ||| (x <<< (w - n)) = x.rotateRight n := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hmod : n % w = n := Nat.mod_eq_of_lt hlt
+  simp only [BitVec.getLsbD_or, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_shiftLeft,
+    BitVec.getLsbD_rotateRight, hmod, hi, decide_true, Bool.true_and]
+  by_cases h : i < w - n
+  · simp [h]
+  · simp [h, BitVec.getLsbD_of_ge x (n + i) (by omega)]
+
+private theorem u32_rotr_eq (x n : UInt32) (hpos : 0 < n.toNat) (hlt : n.toNat < 32) :
+    (x >>> n) ||| (x <<< (32 - n)) = fipsRotr32 x n.toNat := by
+  apply UInt32.toBitVec_inj.mp
+  unfold fipsRotr32
+  have h1 : n.toNat % 32 = n.toNat := Nat.mod_eq_of_lt hlt
+  have h2 : (4294967296 - n.toNat) % 32 = 32 - n.toNat := by omega
+  simpa [BitVec.ushiftRight_eq, BitVec.shiftLeft_eq, h1, h2] using bv_rotr_eq x.toBitVec n.toNat hlt
+
+private theorem u64_rotr_eq (x n : UInt64) (hpos : 0 < n.toNat) (hlt : n.toNat < 64) :
+    (x >>> n) ||| (x <<< (64 - n)) = fipsRotr64 x n.toNat := by
+  apply UInt64.toBitVec_inj.mp
+  unfold fipsRotr64
+  have h1 : n.toNat % 64 = n.toNat := Nat.mod_eq_of_lt hlt
+  have h2 : (18446744073709551616 - n.toNat) % 64 = 64 - n.toNat := by omega
+  simpa [BitVec.ushiftRight_eq, BitVec.shiftLeft_eq, h1, h2] using bv_rotr_eq x.toBitVec n.toNat hlt
+
+private theorem bigS0_32_eq_fips (x : UInt32) : Impl.bigS0_32 x = fipsBigS0_32 x := by
+  change ((x >>> 2) ||| (x <<< (32 - 2))) ^^^
+         ((x >>> 13) ||| (x <<< (32 - 13))) ^^^
+         ((x >>> 22) ||| (x <<< (32 - 22))) = fipsBigS0_32 x
+  unfold fipsBigS0_32
+  rw [u32_rotr_eq x 2 (by decide) (by decide), u32_rotr_eq x 13 (by decide) (by decide),
+    u32_rotr_eq x 22 (by decide) (by decide)]
+  rfl
+
+private theorem bigS1_32_eq_fips (x : UInt32) : Impl.bigS1_32 x = fipsBigS1_32 x := by
+  change ((x >>> 6) ||| (x <<< (32 - 6))) ^^^
+         ((x >>> 11) ||| (x <<< (32 - 11))) ^^^
+         ((x >>> 25) ||| (x <<< (32 - 25))) = fipsBigS1_32 x
+  unfold fipsBigS1_32
+  rw [u32_rotr_eq x 6 (by decide) (by decide), u32_rotr_eq x 11 (by decide) (by decide),
+    u32_rotr_eq x 25 (by decide) (by decide)]
+  rfl
+
+private theorem smlS0_32_eq_fips (x : UInt32) : Impl.smlS0_32 x = fipsSmlS0_32 x := by
+  change ((x >>> 7) ||| (x <<< (32 - 7))) ^^^
+         ((x >>> 18) ||| (x <<< (32 - 18))) ^^^
+         (x >>> 3) = fipsSmlS0_32 x
+  unfold fipsSmlS0_32
+  rw [u32_rotr_eq x 7 (by decide) (by decide), u32_rotr_eq x 18 (by decide) (by decide)]
+  rfl
+
+private theorem smlS1_32_eq_fips (x : UInt32) : Impl.smlS1_32 x = fipsSmlS1_32 x := by
+  change ((x >>> 17) ||| (x <<< (32 - 17))) ^^^
+         ((x >>> 19) ||| (x <<< (32 - 19))) ^^^
+         (x >>> 10) = fipsSmlS1_32 x
+  unfold fipsSmlS1_32
+  rw [u32_rotr_eq x 17 (by decide) (by decide), u32_rotr_eq x 19 (by decide) (by decide)]
+  rfl
+
+private theorem bigS0_64_eq_fips (x : UInt64) : Impl.bigS0_64 x = fipsBigS0_64 x := by
+  change ((x >>> 28) ||| (x <<< (64 - 28))) ^^^
+         ((x >>> 34) ||| (x <<< (64 - 34))) ^^^
+         ((x >>> 39) ||| (x <<< (64 - 39))) = fipsBigS0_64 x
+  unfold fipsBigS0_64
+  rw [u64_rotr_eq x 28 (by decide) (by decide), u64_rotr_eq x 34 (by decide) (by decide),
+    u64_rotr_eq x 39 (by decide) (by decide)]
+  rfl
+
+private theorem bigS1_64_eq_fips (x : UInt64) : Impl.bigS1_64 x = fipsBigS1_64 x := by
+  change ((x >>> 14) ||| (x <<< (64 - 14))) ^^^
+         ((x >>> 18) ||| (x <<< (64 - 18))) ^^^
+         ((x >>> 41) ||| (x <<< (64 - 41))) = fipsBigS1_64 x
+  unfold fipsBigS1_64
+  rw [u64_rotr_eq x 14 (by decide) (by decide), u64_rotr_eq x 18 (by decide) (by decide),
+    u64_rotr_eq x 41 (by decide) (by decide)]
+  rfl
+
+private theorem smlS0_64_eq_fips (x : UInt64) : Impl.smlS0_64 x = fipsSmlS0_64 x := by
+  change ((x >>> 1) ||| (x <<< (64 - 1))) ^^^
+         ((x >>> 8) ||| (x <<< (64 - 8))) ^^^
+         (x >>> 7) = fipsSmlS0_64 x
+  unfold fipsSmlS0_64
+  rw [u64_rotr_eq x 1 (by decide) (by decide), u64_rotr_eq x 8 (by decide) (by decide)]
+  rfl
+
+private theorem smlS1_64_eq_fips (x : UInt64) : Impl.smlS1_64 x = fipsSmlS1_64 x := by
+  change ((x >>> 19) ||| (x <<< (64 - 19))) ^^^
+         ((x >>> 61) ||| (x <<< (64 - 61))) ^^^
+         (x >>> 6) = fipsSmlS1_64 x
+  unfold fipsSmlS1_64
+  rw [u64_rotr_eq x 19 (by decide) (by decide), u64_rotr_eq x 61 (by decide) (by decide)]
+  rfl
+
+private theorem schedule256_eq_fips (m : Nat → UInt32) (t : Nat) :
+    schedule256 m t = fipsSchedule256 m t := by
+  induction t using Nat.strongRecOn with
+  | ind t ih =>
+    rw [schedule256, fipsSchedule256]
+    by_cases ht : t < 16
+    · simp [ht]
+    · simp only [ht, ↓reduceDIte]
+      rw [smlS1_32_eq_fips, smlS0_32_eq_fips,
+        ih (t - 2) (by omega), ih (t - 7) (by omega),
+        ih (t - 15) (by omega), ih (t - 16) (by omega)]
+
+private theorem textbookRounds256_eq_fips (m : Nat → UInt32) (rem idx : Nat) (s : Impl.State256) :
+    toFipsState256 (textbookRounds256 m rem idx s) =
+      fipsRounds256 m rem idx (toFipsState256 s) := by
+  induction rem generalizing idx s with
+  | zero => rfl
+  | succ r ih =>
+    unfold textbookRounds256 fipsRounds256
+    dsimp only
+    rw [ih]
+    have hch : Impl.ch32 s.h4 s.h5 s.h6 = fipsCh32 s.h4 s.h5 s.h6 := rfl
+    have hmaj : Impl.maj32 s.h0 s.h1 s.h2 = fipsMaj32 s.h0 s.h1 s.h2 := rfl
+    simp only [toFipsState256, bigS0_32_eq_fips, bigS1_32_eq_fips, hch, hmaj,
+      k256_eq_fips, schedule256_eq_fips]
+
+private theorem compressBlockFn256_eq_fips (s : Impl.State256) (bs : ByteArray) (off : Nat) :
+    toFipsState256 (Impl.compressBlockFn256 s (fun j => Impl.byteAt bs (off + j))) =
+      fipsCompress256 (toFipsState256 s) bs off := by
+  let m : Nat → UInt32 := fun i => fipsReadU32BE bs (off + 4 * i)
+  have hm : ∀ i < 16,
+      Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) (4 * i) = schedule256 m i := by
+    intro i hi
+    rw [schedule256]
+    simp only [hi, ↓reduceDIte]
+    unfold Impl.readU32BEFn m fipsReadU32BE
+    simp only [← Nat.add_assoc]
+    rfl
+  unfold Impl.compressBlockFn256 fipsCompress256
+  dsimp only
+  have hr : Impl.rounds256 64 0 s.h0 s.h1 s.h2 s.h3 s.h4 s.h5 s.h6 s.h7
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 0)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 4)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 8)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 12)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 16)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 20)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 24)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 28)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 32)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 36)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 40)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 44)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 48)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 52)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 56)
+      (Impl.readU32BEFn (fun j => Impl.byteAt bs (off + j)) 60) =
+      textbookRounds256 m 64 0 s := by
+    rw [hm 0 (by omega), hm 1 (by omega), hm 2 (by omega), hm 3 (by omega),
+      hm 4 (by omega), hm 5 (by omega), hm 6 (by omega), hm 7 (by omega),
+      hm 8 (by omega), hm 9 (by omega), hm 10 (by omega), hm 11 (by omega),
+      hm 12 (by omega), hm 13 (by omega), hm 14 (by omega), hm 15 (by omega)]
+    exact rounds256_schedule_eq m 64 0 s.h0 s.h1 s.h2 s.h3 s.h4 s.h5 s.h6 s.h7
+  have hrf : toFipsState256 (textbookRounds256 m 64 0 s) =
+      fipsRounds256 m 64 0 (toFipsState256 s) :=
+    textbookRounds256_eq_fips m 64 0 s
+  rw [hr]
+  cases htr : textbookRounds256 m 64 0 s
+  rw [htr] at hrf
+  rw [← hrf]
+  rfl
+
+private theorem compressFull256_eq_fips (bs : ByteArray) (n off : Nat) (st : Impl.State256) :
+    toFipsState256 (Impl.compressFull256 bs n off st) =
+      fipsCompressBlocks256 bs n off (toFipsState256 st) := by
+  induction n generalizing off st with
+  | zero => rfl
+  | succ k ih =>
+    unfold Impl.compressFull256 fipsCompressBlocks256
+    rw [ih, compressBlockFn256_eq_fips]
+
+theorem sha256_eq_textbook (msg : ByteArray) :
+    sha256 msg = textbookSha256 msg := by
+  change Digest.sha256
+    (Impl.sha256WithState Impl.init256 0 msg).h0
+    (Impl.sha256WithState Impl.init256 0 msg).h1
+    (Impl.sha256WithState Impl.init256 0 msg).h2
+    (Impl.sha256WithState Impl.init256 0 msg).h3
+    (Impl.sha256WithState Impl.init256 0 msg).h4
+    (Impl.sha256WithState Impl.init256 0 msg).h5
+    (Impl.sha256WithState Impl.init256 0 msg).h6
+    (Impl.sha256WithState Impl.init256 0 msg).h7 = textbookSha256 msg
+  have hst : toFipsState256 (Impl.sha256WithState Impl.init256 0 msg) =
+      fipsCompressBlocks256 (textbookPad256 0 msg) ((textbookPad256 0 msg).size / 64) 0
+        fipsInit256 := by
+    rw [pad256_eq_textbook, compressFull256_eq_fips, init256_eq_fips]
+  unfold textbookSha256
+  dsimp only
+  rw [← hst]
+  rfl
+
+private theorem schedule512_eq_fips (m : Nat → UInt64) (t : Nat) :
+    schedule512 m t = fipsSchedule512 m t := by
+  induction t using Nat.strongRecOn with
+  | ind t ih =>
+    rw [schedule512, fipsSchedule512]
+    by_cases ht : t < 16
+    · simp [ht]
+    · simp only [ht, ↓reduceDIte]
+      rw [smlS1_64_eq_fips, smlS0_64_eq_fips,
+        ih (t - 2) (by omega), ih (t - 7) (by omega),
+        ih (t - 15) (by omega), ih (t - 16) (by omega)]
+
+private theorem textbookRounds512_eq_fips (m : Nat → UInt64) (rem idx : Nat) (s : Impl.State512) :
+    toFipsState512 (textbookRounds512 m rem idx s) =
+      fipsRounds512 m rem idx (toFipsState512 s) := by
+  induction rem generalizing idx s with
+  | zero => rfl
+  | succ r ih =>
+    unfold textbookRounds512 fipsRounds512
+    dsimp only
+    rw [ih]
+    have hch : Impl.ch64 s.h4 s.h5 s.h6 = fipsCh64 s.h4 s.h5 s.h6 := rfl
+    have hmaj : Impl.maj64 s.h0 s.h1 s.h2 = fipsMaj64 s.h0 s.h1 s.h2 := rfl
+    simp only [toFipsState512, bigS0_64_eq_fips, bigS1_64_eq_fips, hch, hmaj,
+      k512_eq_fips, schedule512_eq_fips]
+
+private theorem compressBlockFn512_eq_fips (s : Impl.State512) (bs : ByteArray) (off : Nat) :
+    toFipsState512 (Impl.compressBlockFn512 s (fun j => Impl.byteAt bs (off + j))) =
+      fipsCompress512 (toFipsState512 s) bs off := by
+  let m : Nat → UInt64 := fun i => fipsReadU64BE bs (off + 8 * i)
+  have hm : ∀ i < 16,
+      Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) (8 * i) = schedule512 m i := by
+    intro i hi
+    rw [schedule512]
+    simp only [hi, ↓reduceDIte]
+    unfold Impl.readU64BEFn m fipsReadU64BE
+    simp only [← Nat.add_assoc]
+    rfl
+  unfold Impl.compressBlockFn512 fipsCompress512
+  dsimp only
+  have hr : Impl.rounds512 80 0 s.h0 s.h1 s.h2 s.h3 s.h4 s.h5 s.h6 s.h7
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 0)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 8)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 16)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 24)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 32)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 40)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 48)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 56)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 64)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 72)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 80)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 88)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 96)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 104)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 112)
+      (Impl.readU64BEFn (fun j => Impl.byteAt bs (off + j)) 120) =
+      textbookRounds512 m 80 0 s := by
+    rw [hm 0 (by omega), hm 1 (by omega), hm 2 (by omega), hm 3 (by omega),
+      hm 4 (by omega), hm 5 (by omega), hm 6 (by omega), hm 7 (by omega),
+      hm 8 (by omega), hm 9 (by omega), hm 10 (by omega), hm 11 (by omega),
+      hm 12 (by omega), hm 13 (by omega), hm 14 (by omega), hm 15 (by omega)]
+    exact rounds512_schedule_eq m 80 0 s.h0 s.h1 s.h2 s.h3 s.h4 s.h5 s.h6 s.h7
+  have hrf : toFipsState512 (textbookRounds512 m 80 0 s) =
+      fipsRounds512 m 80 0 (toFipsState512 s) :=
+    textbookRounds512_eq_fips m 80 0 s
+  rw [hr]
+  cases htr : textbookRounds512 m 80 0 s
+  rw [htr] at hrf
+  rw [← hrf]
+  rfl
+
+private theorem compressFull512_eq_fips (bs : ByteArray) (n off : Nat) (st : Impl.State512) :
+    toFipsState512 (Impl.compressFull512 bs n off st) =
+      fipsCompressBlocks512 bs n off (toFipsState512 st) := by
+  induction n generalizing off st with
+  | zero => rfl
+  | succ k ih =>
+    unfold Impl.compressFull512 fipsCompressBlocks512
+    rw [ih, compressBlockFn512_eq_fips]
+
+theorem sha512_eq_textbook (msg : ByteArray) :
+    sha512 msg = textbookSha512 msg := by
+  change Digest.sha512
+    (Impl.sha512State msg).h0
+    (Impl.sha512State msg).h1
+    (Impl.sha512State msg).h2
+    (Impl.sha512State msg).h3
+    (Impl.sha512State msg).h4
+    (Impl.sha512State msg).h5
+    (Impl.sha512State msg).h6
+    (Impl.sha512State msg).h7 = textbookSha512 msg
+  have hst : toFipsState512 (Impl.sha512State msg) =
+      fipsCompressBlocks512 (textbookPad512 msg) ((textbookPad512 msg).size / 128) 0
+        fipsInit512 := by
+    rw [pad512_eq_textbook, compressFull512_eq_fips, init512_eq_fips]
+  unfold textbookSha512
+  dsimp only
+  rw [← hst]
+  rfl
 
 end LeanSweProofs.Pure.CryptoHash
