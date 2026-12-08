@@ -88,7 +88,7 @@ private def runClock (seed : UInt64) (steps : Nat) : IO Unit := do
   let r0b ← IO.monoNanosNow
   let (rs2a, _) ← execStep rs1 seed "edge_sleep_half_a" (.sleep 500_000_000)
   let (rs2b, _) ← execStep rs2a seed "edge_sleep_half_b" (.sleep 500_000_000)
-  let (rs2, _) ← execStep rs2b seed "edge_sleep_half_c" (.sleep 500_000_000)
+  let (rs2, _) ← execStep rs2b seed "edge_sleep_1500ms" (.sleep 1_500_000_000)
   let r1a ← IO.monoNanosNow
   let (rs3, o1) ← execStep rs2 seed "edge_mono1" .nowMono
   let r1b ← IO.monoNanosNow
