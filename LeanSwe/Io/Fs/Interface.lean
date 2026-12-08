@@ -16,11 +16,13 @@ Invalid paths or targets return `.error .invalidInput` with unchanged filesystem
 resolution allows at most `40` total symbolic link expansions per path argument (`rename` enforces
 this limit independently on `src` and `dst`); exceeding `40` expansions returns
 `.error .symlinkLoop`. Permission checks follow effective UID, effective GID, supplementary groups,
-and the host `fs.protected_symlinks` sysctl (enforced on trailing symlink expansion, and permitted
-to deny non-trailing or parent symlink expansion). `writeFile` opens existing entries without
-`O_CREAT` and falls back to `O_CREAT` on `ENOENT`. When multiple modeled error conditions hold
-simultaneously on an operation, any applicable `FsError` may be returned without a fixed check
-order.
+and the host `fs.protected_symlinks` (enforced on trailing symlink expansion, and
+permitted to deny non-trailing or parent symlink expansion), `fs.protected_regular`, and
+`fs.protected_fifos` sysctls. `writeFile` opens with `O_CREAT`, applying sticky-directory open
+restrictions to existing entries (including non-FIFO special files in world-writable sticky
+directories even when both `fs.protected_fifos` and `fs.protected_regular` are `0`, though not in
+group-writable-only sticky directories). When multiple modeled error conditions hold simultaneously
+on an operation, any applicable `FsError` may be returned without a fixed check order.
 
 Modeled outcomes return `Except FsError`. Fatal host, quota, mount, and link-limit errors
 (`ENOMEM`, `ENOSPC`, `EDQUOT`, `EIO`, `EMFILE`, `ENFILE`, `EFAULT`, `EROFS`, `ETXTBSY`, `EFBIG`,
@@ -37,10 +39,12 @@ append-only flags, `RLIMIT_FSIZE`, mount flags (`nosuid`, `noexec`, `nodev`, `no
 (`chroot` or mount-namespace boundaries), overmounted working directories or ancestors, recursive
 tree operations, atomic temp-rename writes, and streaming file descriptors.
 
-Known side effects: `writeFile` opening a reader-held FIFO delivers EOF when rejected via `fstat`
-and closed; `readFile` opening a writer-held FIFO triggers `EPIPE` or `SIGPIPE` on the writer's
-next write when rejected and closed. A fatal `IO.Error` in `writeFile` after `open(O_TRUNC)` may
-leave the file truncated or partially written.
+Known side effects: in `writeFile`, when `open` fails before opening a FIFO (for example under
+`fs.protected_fifos` or missing write permission), no EOF is delivered; otherwise opening a
+reader-held FIFO delivers EOF when rejected via `fstat` and closed. `readFile` opening a
+writer-held FIFO triggers `EPIPE` or `SIGPIPE` on the writer's next write when rejected and closed.
+A fatal `IO.Error` in `writeFile` after `open(O_TRUNC)` may leave the file truncated or partially
+written.
 -/
 
 namespace LeanSwe.Io.Fs

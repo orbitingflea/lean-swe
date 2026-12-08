@@ -246,16 +246,8 @@ LEAN_EXPORT lean_obj_res leanswe_fs_read_file(b_lean_obj_arg path_obj) {
 LEAN_EXPORT lean_obj_res leanswe_fs_write_file(b_lean_obj_arg path_obj, b_lean_obj_arg data_obj) {
   char pbuf[FS_PATH_LIMIT];
   if (!validate_abs_path(path_obj, pbuf)) return mk_fs_err(FS_INVALID_INPUT);
-  int base = O_WRONLY | O_TRUNC | O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
-  int fd = open_retry(pbuf, base, 0);
-  if (fd < 0 && errno == ENOENT) {
-    fd = open_retry(pbuf, base | O_CREAT, 0666);
-    if (fd < 0 && errno == EACCES) {
-      int e2 = errno;
-      fd = open_retry(pbuf, base, 0);
-      if (fd < 0) return map_errno(errno == ENOENT ? e2 : errno, MAP_DEV_INVALID);
-    }
-  }
+  int flags = O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
+  int fd = open_retry(pbuf, flags, 0666);
   if (fd < 0) return map_errno(errno, MAP_DEV_INVALID);
   struct stat st;
   if (fstat(fd, &st) != 0) {

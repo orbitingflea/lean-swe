@@ -241,7 +241,7 @@ private def trackMkfifo (tag : String) (env : Env) (path : ByteArray) (mode : UI
     em with
     fs := {
       em.fs with
-      others := em.fs.others.insert p actual
+      others := em.fs.others.insert p ⟨.fifo, actual⟩
       owners := em.fs.owners.insert p (uid, gid)
     }
   })
@@ -329,14 +329,19 @@ private def readCapEff : IO UInt64 :=
 private def readThreadSigBlk : IO UInt64 :=
   readProcStatusHex "/proc/thread-self/status" "SigBlk"
 
-private def readProtectedSymlinks : IO Bool := do
-  let path := "/proc/sys/fs/protected_symlinks"
+private def readFsSysctl (name : String) (maxVal : UInt8) : IO UInt8 := do
+  let path := s!"/proc/sys/fs/{name}"
   let raw ← try IO.FS.readFile path catch e =>
     throw (IO.userError s!"cannot read {path}: {e}")
-  match raw.trimAscii.toString with
-  | "0" => pure false
-  | "1" => pure true
-  | other => throw (IO.userError s!"unexpected value in {path}: {repr other}")
+  let trimmed := raw.trimAscii.toString
+  let val? : Option UInt8 := match trimmed with
+    | "0" => some 0
+    | "1" => some 1
+    | "2" => if maxVal >= 2 then some 2 else none
+    | _ => none
+  match val? with
+  | some v => pure v
+  | none => throw (IO.userError s!"unexpected value in {path}: {repr trimmed}")
 
 private def readU64LE (bs : ByteArray) (off : Nat) : UInt64 := Id.run do
   let mut v : UInt64 := 0
@@ -511,7 +516,7 @@ private def isTrackedFifo (call : ExecCall) (raw : ByteArray) : Bool :=
   | none => false
   | some p =>
     match Fs.Model.resolvePath { fs := call.fs } call.host.fs p .followFinal with
-    | .found target false _ => call.host.fs.others.contains target
+    | .found target false _ => (call.host.fs.others.get? target matches some ⟨.fifo, _⟩)
     | _ => false
 
 private def parseFirstDec? (bs : ByteArray) : Option Nat := Id.run do
@@ -1877,7 +1882,7 @@ private def checkPureModel : IO Unit := do
     fs := {
       envProt0.2.fs with
       protectedSymlinks := true
-      others := envProt0.2.fs.others.insert fifoPath 0o755
+      others := envProt0.2.fs.others.insert fifoPath ⟨.fifo, 0o755⟩
       owners := envProt0.2.fs.owners.insert fifoPath (1000, 1000)
     }
   }
@@ -2467,7 +2472,7 @@ private def checkPureModel : IO Unit := do
     emFake with
     fs := {
       emFake.fs with
-      others := emFake.fs.others.insert fifoStopPath 0o600
+      others := emFake.fs.others.insert fifoStopPath ⟨.fifo, 0o600⟩
       owners := emFake.fs.owners.insert fifoStopPath (1000, 1000)
     }
   }
@@ -4327,7 +4332,9 @@ private structure ProbeInit where
 private def initProbeEnv (probePath : System.FilePath) : IO ProbeInit := do
   let (euid, egid, grpArr) ← rawGetCreds
   let groups := grpArr.foldl (init := ({} : Std.HashSet UInt32)) (·.insert ·)
-  let protectedSymlinks ← readProtectedSymlinks
+  let protectedSymlinks := (← readFsSysctl "protected_symlinks" 1) == 1
+  let protectedRegular ← readFsSysctl "protected_regular" 2
+  let protectedFifos ← readFsSysctl "protected_fifos" 2
   let pageSize ← readPageSize
   let rlimStack ← readRlimStack
   let probeReal ← IO.FS.realPath probePath
@@ -4349,7 +4356,7 @@ private def initProbeEnv (probePath : System.FilePath) : IO ProbeInit := do
     }
   }
   let emInit : ExecMeta := {
-    fs := { euid, egid, groups, protectedSymlinks }
+    fs := { euid, egid, groups, protectedSymlinks, protectedRegular, protectedFifos }
     pageSize
     rlimStack
   }
