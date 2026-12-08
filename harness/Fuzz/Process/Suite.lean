@@ -5225,6 +5225,10 @@ private def runRlimSubprocessChecks (probeReal : System.FilePath) (pageSize : Na
         IO.eprintln s!"process rlim skip: target={label} ({fmtProcOut res})"
       else if res.exitCode != 0 then
         throw (IO.userError s!"process rlim probe failed target={label} exit={res.exitCode}: {fmtProcOut res}")
+      else
+        let err := res.stderr.trimAscii.toString
+        if !err.isEmpty then
+          IO.eprintln err
   runEnvInheritSubprocessChecks helper probeReal cwd
   runSigModeSubprocessChecks helper probeReal cwd
 
