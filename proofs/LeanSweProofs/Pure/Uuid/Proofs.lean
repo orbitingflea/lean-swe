@@ -1,8 +1,6 @@
-import LeanSwe.Pure.Uuid.Types
-import LeanSwe.Pure.Uuid.Impl
 import LeanSwe.Pure.Uuid.Interface
 
-namespace LeanSweProofs.Pure.Uuid.Proofs
+namespace LeanSweProofs.Pure.Uuid
 
 open LeanSwe.Pure.Uuid
 
@@ -210,6 +208,18 @@ theorem toBytes_fromBytes {bs : ByteArray} {u : Uuid} (h : Uuid.fromBytes bs = s
       · have ht := h1 ⟨7, by omega⟩; simp at ht; exact ht
   · cases h
 
+theorem fromBytes_eq_some_iff {bs : ByteArray} {u : Uuid} :
+    Uuid.fromBytes bs = some u ↔ u.toBytes = bs :=
+  ⟨toBytes_fromBytes, fun h => h ▸ fromBytes_toBytes u⟩
+
+theorem toBytes_injective : Function.Injective Uuid.toBytes :=
+  fun _ _ h => Option.some.inj ((fromBytes_toBytes _).symm.trans (h ▸ fromBytes_toBytes _))
+
+theorem fromBytes_injective {bs1 bs2 : ByteArray} {u : Uuid}
+    (h1 : Uuid.fromBytes bs1 = some u) (h2 : Uuid.fromBytes bs2 = some u) :
+    bs1 = bs2 :=
+  (toBytes_fromBytes h1).symm.trans (toBytes_fromBytes h2)
+
 theorem fromBytes_eq_none_iff {bs : ByteArray} : Uuid.fromBytes bs = none ↔ bs.size ≠ 16 := by
   by_cases h : bs.size = 16 <;> simp [Uuid.fromBytes, Impl.fromBytes, h]
 
@@ -232,18 +242,9 @@ private theorem masked_u64_byte (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) (mask set : UI
     u64_byte_getLsbD _ _ (by omega) hj, u64_byte_getLsbD _ _ (by omega) hj]
   simp [UInt64.toBitVec_or, UInt64.toBitVec_and]
 
-private theorem u8_and_ff (b : UInt8) : b &&& 0xff = b := by
-  apply UInt8.eq_of_toBitVec_eq
-  apply BitVec.eq_of_getLsbD_eq
-  intro j hj
-  rw [UInt8.toBitVec_and, BitVec.getLsbD_and]
-  have h1 : (0xff : UInt8).toBitVec.getLsbD j = true := by
-    match j with | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => decide
-  rw [h1, Bool.and_true]
-
 private theorem u8_mask_keep {b m s : UInt8} (hm : m = 0xff) (hs : s = 0x00) :
     (b &&& m) ||| s = b := by
-  subst hm; subst hs; simpa using u8_and_ff b
+  subst hm; subst hs; exact UInt8.or_zero.trans UInt8.and_neg_one
 
 private theorem u8_mask_eq {b m m' s s' : UInt8} (hm : m = m') (hs : s = s') :
     (b &&& m) ||| s = (b &&& m') ||| s' := by
@@ -391,6 +392,24 @@ theorem v4FromBytes_idempotent {u : Uuid} (h : u.isV4 = true) :
           getLsbD_false_of_dvd _ (k := 63) (by decide) (by omega)
         rw [hcomp, BitVec.getLsbD_not, decide_eq_true hlt, hzeroC, hzero8]
         simp
+
+theorem isV4_iff_bytes (u : Uuid) :
+    u.isV4 = true ↔
+      u.toBytes[6]'(by simp [toBytes_size]) >>> 4 = 0x4 ∧
+      u.toBytes[8]'(by simp [toBytes_size]) >>> 6 = 0x2 := by
+  cases u with
+  | mk hi lo =>
+    change (((hi >>> 12) &&& 0xf == 0x4) && (lo >>> 62 == 0x2)) = true ↔
+      (hi >>> 8).toUInt8 >>> 4 = 0x4 ∧ (lo >>> 56).toUInt8 >>> 6 = 0x2
+    have hlt : lo.toNat < 2 ^ 64 := lo.toBitVec.isLt
+    simp [← UInt64.toNat_inj, ← UInt8.toNat_inj, UInt64.toNat_and, UInt64.toNat_shiftRight,
+      UInt64.toNat_toUInt8, UInt8.toNat_shiftRight, Nat.shiftRight_eq_div_pow,
+      show ∀ n : Nat, n &&& 15 = n % 16 from fun n => Nat.and_two_pow_sub_one_eq_mod n 4]
+    omega
+
+theorem isV4_iff_v4FromBytes (u : Uuid) :
+    u.isV4 = true ↔ Uuid.v4FromBytes u.toBytes = some u :=
+  ⟨v4FromBytes_idempotent, v4FromBytes_isV4⟩
 
 private theorem u64_and_15_lt (n : UInt64) : (n &&& 0xf).toNat < 16 := by
   rw [UInt64.toNat_and]
@@ -720,11 +739,6 @@ private theorem parseHexN_eq_some_iff (n : Nat) (hn : 4 * n ≤ 64) (acc out : U
           rw [hdz, hb]
           simp [hi, h4]
 
-private theorem u64_zero_shift (k : Nat) : (0 : UInt64).toBitVec >>> k = 0#64 := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i _
-  simp
-
 private theorem u64_of_bv_shift {a b : UInt64} {k : Nat} (hk : k < 64)
     (h : a.toBitVec >>> k = b.toBitVec) : b = a >>> k.toUInt64 := by
   apply UInt64.eq_of_toBitVec_eq
@@ -801,7 +815,7 @@ private theorem parseChars_eq_some_iff {cs : List Char} {u : Uuid} :
         simp only [hp5, Option.bind_some, Option.some.injEq] at h
         subst h
         obtain ⟨hh1, hm1, hd1, _⟩ :=
-          (parseHexN_eq_some_iff 8 (by omega) 0 h1 (u64_zero_shift 32) cs ('-' :: r1)).mp hp1
+          (parseHexN_eq_some_iff 8 (by omega) 0 h1 BitVec.zero_ushiftRight cs ('-' :: r1)).mp hp1
         have hh1_hi : h1.toBitVec >>> 48 = 0#64 := by
           apply BitVec.eq_of_getLsbD_eq
           intro i _
@@ -820,7 +834,7 @@ private theorem parseChars_eq_some_iff {cs : List Char} {u : Uuid} :
         obtain ⟨hh3, hm3, hd3, _⟩ :=
           (parseHexN_eq_some_iff 4 (by omega) h2 hi hh2_hi r2 ('-' :: r3)).mp hp3
         obtain ⟨hl1, hm4, hd4, _⟩ :=
-          (parseHexN_eq_some_iff 4 (by omega) 0 l1 (u64_zero_shift 48) r3 ('-' :: r4)).mp hp4
+          (parseHexN_eq_some_iff 4 (by omega) 0 l1 BitVec.zero_ushiftRight r3 ('-' :: r4)).mp hp4
         obtain ⟨hl2, hm5, hd5, _⟩ :=
           (parseHexN_eq_some_iff 12 (by omega) l1 lo hl1 r4 []).mp hp5
         have eh2 : h2 = hi >>> (16 : Nat).toUInt64 := u64_of_bv_shift (by omega) hh3
@@ -865,7 +879,7 @@ private theorem parseChars_eq_some_iff {cs : List Char} {u : Uuid} :
         simpa [hexN_length] using this
       have hp1 : Impl.parseHexN 8 0 cs = some (hi >>> 32, '-' :: r1) :=
         (parseHexN_eq_some_iff 8 (by omega) 0 (hi >>> 32)
-          (u64_zero_shift 32) cs ('-' :: r1)).mpr
+          BitVec.zero_ushiftRight cs ('-' :: r1)).mpr
           ⟨bv_shift_ge_zero hi (a := 32) (b := 32) (by omega) (by omega), hm1, hdr1, hlen1⟩
       have hsh2 : (hi >>> 16).toBitVec >>> 16 = (hi >>> 32).toBitVec := by
         apply BitVec.eq_of_getLsbD_eq
@@ -892,7 +906,7 @@ private theorem parseChars_eq_some_iff {cs : List Char} {u : Uuid} :
       have hsh4 := bv_shift_ge_zero lo (a := 48) (b := 16) (by omega) (by omega)
       have hp4 : Impl.parseHexN 4 0 r3 = some (lo >>> 48, '-' :: r4) :=
         (parseHexN_eq_some_iff 4 (by omega) 0 (lo >>> 48)
-          (u64_zero_shift 48) r3 ('-' :: r4)).mpr ⟨hsh4, hm4, hdr4, hlen4⟩
+          BitVec.zero_ushiftRight r3 ('-' :: r4)).mpr ⟨hsh4, hm4, hdr4, hlen4⟩
       have hsh5 : lo.toBitVec >>> 48 = (lo >>> 48).toBitVec := by
         apply BitVec.eq_of_getLsbD_eq
         intro i _
@@ -933,18 +947,12 @@ theorem parse_eq_some_iff {s : String} {u : Uuid} :
       rw [← String.ofList_toList (s := s), utf8ByteSize_ofList_ascii s.toList hascii, hlen]
     simp [Uuid.parse, Impl.parse, hsize, parseChars_eq_some_iff.mpr hm]
 
-private theorem map_eq_self_of_mem {α : Type} {f : α → α} :
-    ∀ {l : List α}, (∀ x ∈ l, f x = x) → l.map f = l
-  | [], _ => rfl
-  | x :: xs, h => by
-    rw [List.map_cons, h x (by simp), map_eq_self_of_mem fun y hy => h y (by simp [hy])]
-
 theorem parse_toString (u : Uuid) : Uuid.parse u.toString = some u := by
   apply parse_eq_some_iff.mpr
   rw [← String.ofList_toList (s := u.toString.toLower)]
   simp only [String.toLower, String.toList_map, Uuid.toString, Impl.toString, String.toList_ofList]
   congr 1
-  apply map_eq_self_of_mem
+  refine (List.map_congr_left ?_).trans (List.map_id' _)
   have hd : ∀ n : UInt64, (Impl.hexDigit n).toLower = Impl.hexDigit n := fun n => by
     unfold Impl.hexDigit
     split <;> decide
@@ -970,6 +978,93 @@ theorem parse_toString (u : Uuid) : Uuid.parse u.toString = some u := by
   · exact hn _ _ c h
   · rfl
   · exact hn _ _ c h
+
+theorem toString_injective : Function.Injective Uuid.toString :=
+  fun _ _ h => Option.some.inj ((parse_toString _).symm.trans (h ▸ parse_toString _))
+
+theorem parse_eq_some_toLower_eq {s1 s2 : String} {u : Uuid}
+    (h1 : Uuid.parse s1 = some u) (h2 : Uuid.parse s2 = some u) :
+    s1.toLower = s2.toLower :=
+  (parse_eq_some_iff.mp h1).trans (parse_eq_some_iff.mp h2).symm
+
+instance : LawfulBEq Uuid where
+  eq_of_beq {a b} h := by
+    cases a with
+    | mk ah al =>
+      cases b with
+      | mk bh bl =>
+        change (ah == bh && al == bl) = true at h
+        rw [Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at h
+        exact congr (congrArg Uuid.mk h.1) h.2
+  rfl {a} := by
+    cases a with
+    | mk ah al =>
+      change (ah == ah && al == al) = true
+      simp
+
+instance : Std.TransOrd Uuid where
+  eq_swap {a b} := by
+    cases a with
+    | mk ah al =>
+      cases b with
+      | mk bh bl =>
+        change ((compare ah bh).then ((compare al bl).then .eq)) =
+          ((compare bh ah).then ((compare bl al).then .eq)).swap
+        simp only [Ordering.swap_then, Ordering.then_eq]
+        rw [Std.OrientedOrd.eq_swap (a := ah) (b := bh),
+          Std.OrientedOrd.eq_swap (a := al) (b := bl)]
+  isLE_trans {a b c} hab hbc := by
+    cases a with
+    | mk ah al =>
+      cases b with
+      | mk bh bl =>
+        cases c with
+        | mk ch cl =>
+          change ((compare ah bh).then ((compare al bl).then .eq)).isLE at hab
+          change ((compare bh ch).then ((compare bl cl).then .eq)).isLE at hbc
+          change ((compare ah ch).then ((compare al cl).then .eq)).isLE
+          simp only [Ordering.then_eq] at hab hbc ⊢
+          cases h1 : compare ah bh <;> cases h2 : compare bh ch
+          · cases h3 : compare ah ch
+            · rfl
+            · have heq := Std.LawfulEqOrd.eq_of_compare h3
+              subst heq
+              have hsw := Std.OrientedOrd.eq_swap (a := ah) (b := bh)
+              rw [h1, h2] at hsw
+              cases hsw
+            · have hle := Std.TransOrd.isLE_trans (a := ah) (b := bh) (c := ch)
+                (by simp [h1]) (by simp [h2])
+              simp [h3] at hle
+          · have heq := Std.LawfulEqOrd.eq_of_compare h2
+            subst heq
+            simp [h1]
+          · simp [h2] at hbc
+          · have heq := Std.LawfulEqOrd.eq_of_compare h1
+            subst heq
+            simp [h2]
+          · have heq1 := Std.LawfulEqOrd.eq_of_compare h1
+            have heq2 := Std.LawfulEqOrd.eq_of_compare h2
+            subst heq1
+            subst heq2
+            simp only [h1, Ordering.eq_then] at hab
+            simp only [h2, Ordering.eq_then] at hbc
+            simp only [Std.ReflOrd.compare_self, Ordering.eq_then]
+            exact Std.TransOrd.isLE_trans hab hbc
+          · simp [h2] at hbc
+          · simp [h1] at hab
+          · simp [h1] at hab
+          · simp [h1] at hab
+
+instance : Std.LawfulEqOrd Uuid where
+  eq_of_compare {a b} h := by
+    cases a with
+    | mk ah al =>
+      cases b with
+      | mk bh bl =>
+        change (compare ah bh).then ((compare al bl).then .eq) = .eq at h
+        rw [Ordering.then_eq, Ordering.then_eq_eq] at h
+        exact congr (congrArg Uuid.mk (Std.LawfulEqOrd.eq_of_compare h.1))
+          (Std.LawfulEqOrd.eq_of_compare h.2)
 
 private def rfc9562Input : ByteArray :=
   ByteArray.mk #[
@@ -1074,6 +1169,59 @@ theorem vec_neg_parse_non_ascii :
     ("919108f7-52d1-4320-9bac-f847db414０").utf8ByteSize = 36 ∧
     Uuid.parse "919108f7-52d1-4320-9bac-f847db414０" = none := by decide
 
+theorem vec_rfc9562_fromBytes :
+    Uuid.fromBytes rfc9562Bytes = some rfc9562Expected ∧
+    Uuid.fromBytes (ByteArray.mk (Array.replicate 16 0x00)) = some Uuid.nil ∧
+    Uuid.v4FromBytes rfc9562Bytes = some rfc9562Expected := by decide
+
+theorem vec_isV4_variant_digits :
+    (Uuid.parse "919108f7-52d1-4320-8bac-f847db4148a8").map Uuid.isV4 = some true ∧
+    (Uuid.parse "919108f7-52d1-4320-9bac-f847db4148a8").map Uuid.isV4 = some true ∧
+    (Uuid.parse "919108f7-52d1-4320-abac-f847db4148a8").map Uuid.isV4 = some true ∧
+    (Uuid.parse "919108f7-52d1-4320-bbac-f847db4148a8").map Uuid.isV4 = some true ∧
+    (Uuid.parse "919108f7-52d1-4320-Abac-f847db4148a8").map Uuid.isV4 = some true ∧
+    (Uuid.parse "919108f7-52d1-4320-Bbac-f847db4148a8").map Uuid.isV4 = some true := by decide
+
+theorem vec_neg_isV4_version_variant :
+    ({ rfc9562Expected with
+      hi := (rfc9562Expected.hi &&& (0xffffffffffff0fff : UInt64)) ||| ((0x0 : UInt64) <<< 12)
+    } : Uuid).isV4 = false ∧
+    ({ rfc9562Expected with
+      hi := (rfc9562Expected.hi &&& (0xffffffffffff0fff : UInt64)) ||| ((0x3 : UInt64) <<< 12)
+    } : Uuid).isV4 = false ∧
+    ({ rfc9562Expected with
+      hi := (rfc9562Expected.hi &&& (0xffffffffffff0fff : UInt64)) ||| ((0x5 : UInt64) <<< 12)
+    } : Uuid).isV4 = false ∧
+    ({ rfc9562Expected with
+      hi := (rfc9562Expected.hi &&& (0xffffffffffff0fff : UInt64)) ||| ((0xf : UInt64) <<< 12)
+    } : Uuid).isV4 = false ∧
+    ({ rfc9562Expected with
+      lo := (rfc9562Expected.lo &&& (0x0fffffffffffffff : UInt64)) ||| ((0x0 : UInt64) <<< 60)
+    } : Uuid).isV4 = false ∧
+    ({ rfc9562Expected with
+      lo := (rfc9562Expected.lo &&& (0x0fffffffffffffff : UInt64)) ||| ((0x7 : UInt64) <<< 60)
+    } : Uuid).isV4 = false ∧
+    ({ rfc9562Expected with
+      lo := (rfc9562Expected.lo &&& (0x0fffffffffffffff : UInt64)) ||| ((0xc : UInt64) <<< 60)
+    } : Uuid).isV4 = false ∧
+    ({ rfc9562Expected with
+      lo := (rfc9562Expected.lo &&& (0x0fffffffffffffff : UInt64)) ||| ((0xf : UInt64) <<< 60)
+    } : Uuid).isV4 = false := by decide
+
+theorem vec_neg_parse_non_hyphen_seps :
+    Uuid.parse "919108f7-52d104320-9bac-f847db4148a8" = none ∧
+    Uuid.parse "919108f7-52d1-432009bac-f847db4148a8" = none ∧
+    Uuid.parse "919108f7-52d1-4320-9bac0f847db4148a8" = none := by decide
+
+theorem vec_ord_lexicographic :
+    compare ({ hi := 1, lo := 0xffffffffffffffff } : Uuid) { hi := 2, lo := 0 } = .lt ∧
+    compare ({ hi := 2, lo := 0 } : Uuid) { hi := 1, lo := 0xffffffffffffffff } = .gt ∧
+    compare ({ hi := 1, lo := 2 } : Uuid) { hi := 1, lo := 3 } = .lt ∧
+    compare ({ hi := 1, lo := 3 } : Uuid) { hi := 1, lo := 2 } = .gt ∧
+    compare rfc9562Expected rfc9562Expected = .eq ∧
+    (rfc9562Expected == rfc9562Expected) = true ∧
+    (rfc9562Expected == Uuid.nil) = false := by decide
+
 section
 open LeanSwe.Pure.Uuid.Uuid
 
@@ -1085,4 +1233,4 @@ theorem toString_open_unambiguous :
 
 end
 
-end LeanSweProofs.Pure.Uuid.Proofs
+end LeanSweProofs.Pure.Uuid
