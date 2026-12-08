@@ -3,15 +3,41 @@
 #include <errno.h>
 #include <lean/lean.h>
 #include <limits.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(rlim_t) == sizeof(uint64_t) && (rlim_t)-1 > 0, "rlim_t must be unsigned 64-bit");
 _Static_assert(sizeof(pid_t) == 4 && (pid_t)-1 < 0 && sizeof(id_t) >= sizeof(pid_t),
                "pid_t must be signed 32-bit and fit in id_t");
+_Static_assert(sizeof(sig_atomic_t) == 4 && (sig_atomic_t)-1 < 0,
+               "sig_atomic_t must be signed 32-bit");
+
+static volatile sig_atomic_t sig_hits[2] = {0, 0};
+
+static void count_sig(int sig) {
+  size_t idx = (sig == SIGPIPE) ? 0u : (sig == SIGUSR1) ? 1u : 2u;
+  if (idx < 2u && sig_hits[idx] < (sig_atomic_t)INT32_MAX) {
+    sig_hits[idx] = sig_hits[idx] + 1;
+  }
+}
+
+static int sig_from_kind(uint32_t sig_kind, int *sig_out) {
+  if (sig_kind == 0u) {
+    *sig_out = SIGPIPE;
+    return 1;
+  }
+  if (sig_kind == 1u) {
+    *sig_out = SIGUSR1;
+    return 1;
+  }
+  return 0;
+}
 
 static lean_obj_res mk_err(int err) {
   return lean_io_result_mk_error(lean_decode_io_error(err > 0 ? err : EIO, NULL));
@@ -139,4 +165,101 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_process_fifo_no_writer(uint32_t fd) {
     return mk_err(e);
   }
   return mk_err(EIO);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_process_set_sig(
+    uint32_t sig_kind, uint32_t disp, uint32_t blocked, uint32_t pending) {
+  int sig = 0;
+  if (!sig_from_kind(sig_kind, &sig) || disp > 2u || blocked > 1u || pending > 1u ||
+      (pending == 1u && blocked == 0u)) {
+    return mk_err(EINVAL);
+  }
+  sigset_t set;
+  if (sigemptyset(&set) != 0 || sigaddset(&set, sig) != 0) {
+    int e = errno;
+    return mk_err(e);
+  }
+  int pe = pthread_sigmask(SIG_BLOCK, &set, NULL);
+  if (pe != 0) return mk_err(pe);
+  struct timespec zero = {0, 0};
+  for (;;) {
+    int sr = sigtimedwait(&set, NULL, &zero);
+    if (sr == sig) continue;
+    int e = (sr == -1) ? errno : 0;
+    if (sr == -1 && e == EINTR) continue;
+    if (sr == -1 && e == EAGAIN) break;
+    return mk_err(sr == -1 ? e : EIO);
+  }
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sigemptyset(&sa.sa_mask);
+  if (disp == 0u) {
+    sa.sa_handler = SIG_DFL;
+  } else if (disp == 1u) {
+    sa.sa_handler = SIG_IGN;
+  } else {
+    sa.sa_handler = count_sig;
+  }
+  if (sigaction(sig, &sa, NULL) != 0) {
+    int e = errno;
+    return mk_err(e);
+  }
+  sig_hits[sig_kind] = 0;
+  if (pending == 1u) {
+    pe = pthread_kill(pthread_self(), sig);
+    if (pe != 0) return mk_err(pe);
+  }
+  if (blocked == 0u) {
+    pe = pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+    if (pe != 0) return mk_err(pe);
+  }
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_process_get_sig(uint32_t sig_kind) {
+  int sig = 0;
+  if (!sig_from_kind(sig_kind, &sig)) return mk_err(EINVAL);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  if (sigaction(sig, NULL, &sa) != 0) {
+    int e = errno;
+    return mk_err(e);
+  }
+  uint32_t disp;
+  if ((sa.sa_flags & SA_SIGINFO) != 0) {
+    disp = 2u;
+  } else if (sa.sa_handler == SIG_DFL) {
+    disp = 0u;
+  } else if (sa.sa_handler == SIG_IGN) {
+    disp = 1u;
+  } else {
+    disp = 2u;
+  }
+  sigset_t cur;
+  sigemptyset(&cur);
+  int pe = pthread_sigmask(SIG_BLOCK, NULL, &cur);
+  if (pe != 0) return mk_err(pe);
+  int is_blk = sigismember(&cur, sig);
+  if (is_blk < 0) {
+    int e = errno;
+    return mk_err(e);
+  }
+  sigset_t pnd;
+  sigemptyset(&pnd);
+  if (sigpending(&pnd) != 0) {
+    int e = errno;
+    return mk_err(e);
+  }
+  int is_pnd = sigismember(&pnd, sig);
+  if (is_pnd < 0) {
+    int e = errno;
+    return mk_err(e);
+  }
+  sig_atomic_t hits = sig_hits[sig_kind];
+  if (hits < 0) return mk_err(EIO);
+  uint32_t state = disp | (is_blk ? 4u : 0u) | (is_pnd ? 8u : 0u);
+  lean_obj_res pair = lean_alloc_ctor(0, 2, 0);
+  lean_ctor_set(pair, 0, lean_box_uint32(state));
+  lean_ctor_set(pair, 1, lean_box_uint32((uint32_t)hits));
+  return lean_io_result_mk_ok(pair);
 }
