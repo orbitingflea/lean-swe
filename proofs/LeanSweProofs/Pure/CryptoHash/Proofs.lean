@@ -3023,4 +3023,348 @@ theorem sha512_eq_textbook (msg : ByteArray) :
   rw [← hst]
   rfl
 
+instance : LawfulBEq HashAlg where
+  eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h
+  rfl {a} := by cases a <;> rfl
+
+instance : Std.TransOrd HashAlg where
+  eq_swap {a b} := by cases a <;> cases b <;> rfl
+  isLE_trans {a b c} hab hbc := by
+    cases a <;> cases b <;> cases c <;> first | rfl | exact hab | exact hbc
+
+instance : Std.LawfulEqOrd HashAlg where
+  eq_of_compare {a b} h := by cases a <;> cases b <;> first | rfl | cases h
+
+instance : LawfulBEq Digest where
+  eq_of_beq {a b} h := by
+    cases a <;> cases b
+    · change instBEqDigest.beq _ _ = true at h
+      simp only [instBEqDigest.beq, Bool.and_eq_true, beq_iff_eq] at h
+      rcases h with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      rfl
+    · cases h
+    · cases h
+    · change instBEqDigest.beq _ _ = true at h
+      simp only [instBEqDigest.beq, Bool.and_eq_true, beq_iff_eq] at h
+      rcases h with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      rfl
+  rfl {a} := by
+    cases a <;> (change instBEqDigest.beq _ _ = true; simp [instBEqDigest.beq])
+
+private theorem nat_compare_div_mod (a b base : Nat) (hb : 0 < base) :
+    compare a b = (compare (a / base) (b / base)).then (compare (a % base) (b % base)) := by
+  have ha := Nat.div_add_mod a base
+  have hbm := Nat.div_add_mod b base
+  have hma := Nat.mod_lt a hb
+  have hmb := Nat.mod_lt b hb
+  simp only [compare, compareOfLessAndEq]
+  by_cases h1 : a / base < b / base
+  · have hmul : base * (a / base + 1) ≤ base * (b / base) := Nat.mul_le_mul_left base h1
+    rw [Nat.mul_add, Nat.mul_one] at hmul
+    simp [h1, show a < b by omega]
+  · by_cases h2 : a / base = b / base
+    · rw [h2] at ha
+      by_cases h3 : a % base < b % base
+      · simp [h2, h3, show a < b by omega]
+      · by_cases h4 : a % base = b % base
+        · simp [show a = b by omega]
+        · simp [h2, h3, h4, show ¬(a < b) by omega, show a ≠ b by omega]
+    · have hmul : base * (b / base + 1) ≤ base * (a / base) := Nat.mul_le_mul_left base (by omega)
+      rw [Nat.mul_add, Nat.mul_one] at hmul
+      simp [h1, h2, show ¬(a < b) by omega, show a ≠ b by omega]
+
+private theorem u8_cmp_nat (a b : UInt8) : compare a b = compare a.toNat b.toNat := by
+  simp [compare, compareOfLessAndEq, UInt8.lt_iff_toNat_lt, UInt8.toNat_inj]
+
+private theorem u32_cmp_nat (a b : UInt32) : compare a b = compare a.toNat b.toNat := by
+  simp [compare, compareOfLessAndEq, UInt32.lt_iff_toNat_lt, UInt32.toNat_inj]
+
+private theorem u64_cmp_nat (a b : UInt64) : compare a b = compare a.toNat b.toNat := by
+  simp [compare, compareOfLessAndEq, UInt64.lt_iff_toNat_lt, UInt64.toNat_inj]
+
+private theorem u32Byte_toNat (w s : UInt32) (hs : s.toNat < 32) :
+    (Impl.u32Byte w s).toNat = (w.toNat / 2 ^ s.toNat) % 256 := by
+  simp [Impl.u32Byte, UInt32.toNat_shiftRight, Nat.mod_eq_of_lt hs, Nat.shiftRight_eq_div_pow]
+
+private theorem u32_cmp_bytes (a b : UInt32) :
+    compare a b =
+      (compare (Impl.u32Byte a 24) (Impl.u32Byte b 24)).then
+        ((compare (Impl.u32Byte a 16) (Impl.u32Byte b 16)).then
+          ((compare (Impl.u32Byte a 8) (Impl.u32Byte b 8)).then
+            (compare (Impl.u32Byte a 0) (Impl.u32Byte b 0)))) := by
+  rw [u32_cmp_nat, nat_compare_div_mod a.toNat b.toNat 256 (by decide),
+    nat_compare_div_mod (a.toNat / 256) (b.toNat / 256) 256 (by decide),
+    nat_compare_div_mod (a.toNat / 256 / 256) (b.toNat / 256 / 256) 256 (by decide)]
+  simp only [Ordering.then_assoc, u8_cmp_nat,
+    u32Byte_toNat _ 24 (by decide), u32Byte_toNat _ 16 (by decide),
+    u32Byte_toNat _ 8 (by decide), u32Byte_toNat _ 0 (by decide)]
+  have ha : a.toNat < 2 ^ 32 := a.toBitVec.isLt
+  have hb : b.toNat < 2 ^ 32 := b.toBitVec.isLt
+  simp [Nat.div_div_eq_div_mul, Nat.mod_eq_of_lt (show a.toNat / 2 ^ 24 < 256 by omega),
+    Nat.mod_eq_of_lt (show b.toNat / 2 ^ 24 < 256 by omega)]
+
+private theorem u64_cmp_halves (a b : UInt64) :
+    compare a b =
+      (compare (a >>> 32).toUInt32 (b >>> 32).toUInt32).then (compare a.toUInt32 b.toUInt32) := by
+  rw [u64_cmp_nat, nat_compare_div_mod a.toNat b.toNat (2 ^ 32) (by decide)]
+  have ha : a.toNat < 2 ^ 64 := a.toBitVec.isLt
+  have hb : b.toNat < 2 ^ 64 := b.toBitVec.isLt
+  simp [u32_cmp_nat, UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow,
+    Nat.mod_eq_of_lt (show a.toNat / 2 ^ 32 < 2 ^ 32 by omega),
+    Nat.mod_eq_of_lt (show b.toNat / 2 ^ 32 < 2 ^ 32 by omega)]
+
+private def u32BytesCons (w : UInt32) (rest : List UInt8) : List UInt8 :=
+  Impl.u32Byte w 24 :: Impl.u32Byte w 16 :: Impl.u32Byte w 8 :: Impl.u32Byte w 0 :: rest
+
+private def u64BytesCons (w : UInt64) (rest : List UInt8) : List UInt8 :=
+  u32BytesCons (w >>> 32).toUInt32 (u32BytesCons w.toUInt32 rest)
+
+private def u64RawBytesCons (w : UInt64) (rest : List UInt8) : List UInt8 :=
+  Impl.u64Byte w 56 :: Impl.u64Byte w 48 :: Impl.u64Byte w 40 :: Impl.u64Byte w 32 ::
+  Impl.u64Byte w 24 :: Impl.u64Byte w 16 :: Impl.u64Byte w 8 :: Impl.u64Byte w 0 :: rest
+
+private theorem u64Byte_hi (w : UInt64) (s : UInt32) (hs : s.toNat + 8 ≤ 32) :
+    Impl.u64Byte w (32 + s.toUInt64) = Impl.u32Byte (w >>> 32).toUInt32 s := by
+  apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i hi
+  simp [Impl.u64Byte, Impl.u32Byte, hi, Nat.mod_eq_of_lt (show 32 + s.toNat < 64 by omega),
+    Nat.mod_eq_of_lt (show s.toNat < 32 by omega), show s.toNat + i < 32 by omega, Nat.add_assoc]
+
+private theorem u64Byte_lo (w : UInt64) (s : UInt32) (hs : s.toNat + 8 ≤ 32) :
+    Impl.u64Byte w s.toUInt64 = Impl.u32Byte w.toUInt32 s := by
+  apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i hi
+  simp [Impl.u64Byte, Impl.u32Byte, hi, Nat.mod_eq_of_lt (show s.toNat < 64 by omega),
+    Nat.mod_eq_of_lt (show s.toNat < 32 by omega), show s.toNat + i < 32 by omega]
+
+private theorem u64RawBytesCons_eq (w : UInt64) (rest : List UInt8) :
+    u64RawBytesCons w rest = u64BytesCons w rest := by
+  simp only [u64RawBytesCons, u64BytesCons, u32BytesCons,
+    show Impl.u64Byte w 56 = _ from u64Byte_hi w 24 (by decide),
+    show Impl.u64Byte w 48 = _ from u64Byte_hi w 16 (by decide),
+    show Impl.u64Byte w 40 = _ from u64Byte_hi w 8 (by decide),
+    show Impl.u64Byte w 32 = _ from u64Byte_hi w 0 (by decide),
+    show Impl.u64Byte w 24 = _ from u64Byte_lo w 24 (by decide),
+    show Impl.u64Byte w 16 = _ from u64Byte_lo w 16 (by decide),
+    show Impl.u64Byte w 8 = _ from u64Byte_lo w 8 (by decide),
+    show Impl.u64Byte w 0 = _ from u64Byte_lo w 0 (by decide)]
+
+private theorem toBytes_toList_sha512 (h0 h1 h2 h3 h4 h5 h6 h7 : UInt64) :
+    (Digest.sha512 h0 h1 h2 h3 h4 h5 h6 h7).toBytes.data.toList =
+      u64BytesCons h0 (u64BytesCons h1 (u64BytesCons h2 (u64BytesCons h3
+        (u64BytesCons h4 (u64BytesCons h5 (u64BytesCons h6 (u64BytesCons h7 []))))))) := by
+  change u64RawBytesCons h0 (u64RawBytesCons h1 (u64RawBytesCons h2 (u64RawBytesCons h3
+    (u64RawBytesCons h4 (u64RawBytesCons h5 (u64RawBytesCons h6 (u64RawBytesCons h7 []))))))) = _
+  simp only [u64RawBytesCons_eq]
+
+private theorem compareLex_cons {α : Type} [Ord α] (a b : α) (as bs : List α) :
+    List.compareLex compare (a :: as) (b :: bs) =
+      (compare a b).then (List.compareLex compare as bs) := by
+  cases h : compare a b <;> simp [List.compareLex, h]
+
+private theorem compareLex_u32BytesCons (a b : UInt32) (ra rb : List UInt8) :
+    List.compareLex compare (u32BytesCons a ra) (u32BytesCons b rb) =
+      (compare a b).then (List.compareLex compare ra rb) := by
+  simp only [u32BytesCons, compareLex_cons, u32_cmp_bytes, Ordering.then_assoc]
+
+private theorem compareLex_u64BytesCons (a b : UInt64) (ra rb : List UInt8) :
+    List.compareLex compare (u64BytesCons a ra) (u64BytesCons b rb) =
+      (compare a b).then (List.compareLex compare ra rb) := by
+  unfold u64BytesCons
+  rw [compareLex_u32BytesCons, compareLex_u32BytesCons, ← Ordering.then_assoc, ← u64_cmp_halves]
+
+theorem compare_eq_toBytes (a b : Digest) :
+    compare a b = (compare a.alg b.alg).then (compare a.toBytes b.toBytes) := by
+  cases a with
+  | sha256 a0 a1 a2 a3 a4 a5 a6 a7 =>
+    cases b with
+    | sha256 b0 b1 b2 b3 b4 b5 b6 b7 =>
+      rw [← ByteArray.compare_data_data, Array.compare_eq_compareLex,
+        Array.compareLex_eq_compareLex_toList]
+      change _ = Ordering.eq.then (List.compareLex compare
+        (u32BytesCons a0 (u32BytesCons a1 (u32BytesCons a2 (u32BytesCons a3
+          (u32BytesCons a4 (u32BytesCons a5 (u32BytesCons a6 (u32BytesCons a7 []))))))))
+        (u32BytesCons b0 (u32BytesCons b1 (u32BytesCons b2 (u32BytesCons b3
+          (u32BytesCons b4 (u32BytesCons b5 (u32BytesCons b6 (u32BytesCons b7 [])))))))))
+      simp only [compareLex_u32BytesCons, List.compareLex]
+      rfl
+    | sha512 => rfl
+  | sha512 a0 a1 a2 a3 a4 a5 a6 a7 =>
+    cases b with
+    | sha256 => rfl
+    | sha512 b0 b1 b2 b3 b4 b5 b6 b7 =>
+      rw [← ByteArray.compare_data_data, Array.compare_eq_compareLex,
+        Array.compareLex_eq_compareLex_toList, toBytes_toList_sha512, toBytes_toList_sha512]
+      simp only [compareLex_u64BytesCons, List.compareLex]
+      rfl
+
+private def byteHex (b : UInt8) : List Char :=
+  [Impl.hexDigit (b >>> 4), Impl.hexDigit b]
+
+private theorem hexDigit_hi_nibble (w s : UInt32) (hs : s.toNat + 8 ≤ 32) :
+    Impl.hexDigit (Impl.u32Byte w s >>> 4) = Impl.hexDigit (w >>> (s + 4)).toUInt8 := by
+  rw [← hexDigit_mask (Impl.u32Byte w s >>> 4), ← hexDigit_mask (w >>> (s + 4)).toUInt8]
+  congr 1
+  apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_getLsbD_eq; intro i hi
+  by_cases hi4 : i < 4
+  · simp [Impl.u32Byte, hi, Nat.mod_eq_of_lt (show s.toNat < 32 by omega),
+      Nat.mod_eq_of_lt (show s.toNat + 4 < 32 by omega), show 4 + i < 8 by omega,
+      show s.toNat + (4 + i) = s.toNat + 4 + i by omega]
+  · have hbit : (15#8 : BitVec 8).getLsbD i = false := by
+      rw [BitVec.getLsbD_ofNat]
+      have : i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
+      rcases this with rfl | rfl | rfl | rfl <;> decide
+    have hbit' : (15#8 : BitVec 8)[i] = false := hbit
+    simp [hi, hbit']
+
+private theorem u32HexChars_eq_flatMap (w : UInt32) (r : List UInt8) :
+    Impl.u32HexChars w (r.flatMap byteHex) = (u32BytesCons w r).flatMap byteHex := by
+  simp only [Impl.u32HexChars, u32BytesCons, byteHex, List.flatMap_cons, List.cons_append,
+    List.nil_append, hexDigit_hi_nibble w 24 (by decide), hexDigit_hi_nibble w 16 (by decide),
+    hexDigit_hi_nibble w 8 (by decide), hexDigit_hi_nibble w 0 (by decide)]
+  have h0 : Impl.u32Byte w 0 = w.toUInt8 := by simp [Impl.u32Byte]
+  rw [h0]
+  rfl
+
+private theorem u64HexChars_eq_flatMap (w : UInt64) (r : List UInt8) :
+    Impl.u64HexChars w (r.flatMap byteHex) = (u64BytesCons w r).flatMap byteHex := by
+  unfold Impl.u64HexChars u64BytesCons
+  rw [u32HexChars_eq_flatMap, u32HexChars_eq_flatMap]
+
+private theorem toHex_toList (d : Digest) :
+    d.toHex.toList = d.toBytes.data.toList.flatMap byteHex := by
+  cases d with
+  | sha256 h0 h1 h2 h3 h4 h5 h6 h7 =>
+    simp only [Digest.toHex, Impl.toHex, String.toList_ofList]
+    change Impl.u32HexChars h0 (Impl.u32HexChars h1 (Impl.u32HexChars h2 (Impl.u32HexChars h3
+      (Impl.u32HexChars h4 (Impl.u32HexChars h5 (Impl.u32HexChars h6 (Impl.u32HexChars h7
+        (([] : List UInt8).flatMap byteHex)))))))) =
+      (u32BytesCons h0 (u32BytesCons h1 (u32BytesCons h2 (u32BytesCons h3
+        (u32BytesCons h4 (u32BytesCons h5 (u32BytesCons h6 (u32BytesCons h7 [])))))))).flatMap
+          byteHex
+    simp only [u32HexChars_eq_flatMap]
+  | sha512 h0 h1 h2 h3 h4 h5 h6 h7 =>
+    rw [toBytes_toList_sha512]
+    simp only [Digest.toHex, Impl.toHex, String.toList_ofList]
+    change Impl.u64HexChars h0 (Impl.u64HexChars h1 (Impl.u64HexChars h2 (Impl.u64HexChars h3
+      (Impl.u64HexChars h4 (Impl.u64HexChars h5 (Impl.u64HexChars h6 (Impl.u64HexChars h7
+        (([] : List UInt8).flatMap byteHex)))))))) = _
+    simp only [u64HexChars_eq_flatMap]
+
+private theorem hexDigit_cmp (a b : UInt8) :
+    compare (Impl.hexDigit a) (Impl.hexDigit b) = compare (a.toNat % 16) (b.toNat % 16) := by
+  have hdec : ∀ x y : Fin 16,
+      compare (Impl.hexDigit (UInt8.ofNat x.val)) (Impl.hexDigit (UInt8.ofNat y.val)) =
+        compare x.val y.val := by
+    decide
+  rw [← hexDigit_mask a, ← hexDigit_mask b]
+  have ha : (a &&& 0x0f).toNat = a.toNat % 16 := by
+    rw [UInt8.toNat_and, show (0x0f : UInt8).toNat = 2 ^ 4 - 1 from rfl,
+      Nat.and_two_pow_sub_one_eq_mod]
+  have hb : (b &&& 0x0f).toNat = b.toNat % 16 := by
+    rw [UInt8.toNat_and, show (0x0f : UInt8).toNat = 2 ^ 4 - 1 from rfl,
+      Nat.and_two_pow_sub_one_eq_mod]
+  have h := hdec ⟨(a &&& 0x0f).toNat, nibble_lt_16 a⟩ ⟨(b &&& 0x0f).toNat, nibble_lt_16 b⟩
+  simp only [UInt8.ofNat_toNat] at h
+  simpa [ha, hb] using h
+
+private theorem u8_cmp_hex (a b : UInt8) :
+    compare a b =
+      (compare (Impl.hexDigit (a >>> 4)) (Impl.hexDigit (b >>> 4))).then
+        (compare (Impl.hexDigit a) (Impl.hexDigit b)) := by
+  rw [u8_cmp_nat, nat_compare_div_mod a.toNat b.toNat 16 (by decide), hexDigit_cmp, hexDigit_cmp]
+  have ha : a.toNat < 256 := a.toBitVec.isLt
+  have hb : b.toNat < 256 := b.toBitVec.isLt
+  simp [UInt8.toNat_shiftRight, Nat.shiftRight_eq_div_pow,
+    Nat.mod_eq_of_lt (show a.toNat / 16 < 16 by omega),
+    Nat.mod_eq_of_lt (show b.toNat / 16 < 16 by omega)]
+
+private theorem flatMap_compareLex_2 {α β : Type} [Ord α] [Ord β]
+    (f g : α → β)
+    (hfg : ∀ x y, compare x y = (compare (f x) (f y)).then (compare (g x) (g y)))
+    (xs ys : List α) :
+    List.compareLex compare (xs.flatMap fun x => [f x, g x]) (ys.flatMap fun y => [f y, g y]) =
+      List.compareLex compare xs ys := by
+  induction xs generalizing ys with
+  | nil => cases ys <;> rfl
+  | cons x xs ih =>
+    cases ys with
+    | nil => rfl
+    | cons y ys =>
+      simp only [List.flatMap_cons, List.cons_append, List.nil_append, compareLex_cons]
+      rw [← Ordering.then_assoc, ← hfg x y, ih ys]
+
+theorem compare_eq_toHex (a b : Digest) :
+    compare a b = (compare a.alg b.alg).then (compare a.toHex b.toHex) := by
+  rw [compare_eq_toBytes, ← String.compare_toList_toList, List.compare_eq_compareLex,
+    toHex_toList, toHex_toList, ← ByteArray.compare_data_data,
+    Array.compare_eq_compareLex, Array.compareLex_eq_compareLex_toList]
+  exact congrArg (Ordering.then _)
+    (flatMap_compareLex_2 (fun x : UInt8 => Impl.hexDigit (x >>> 4)) Impl.hexDigit u8_cmp_hex _ _).symm
+
+instance : Std.TransOrd Digest where
+  eq_swap {a b} := by
+    rw [compare_eq_toBytes a b, compare_eq_toBytes b a, Ordering.swap_then,
+      Std.OrientedOrd.eq_swap (a := a.alg) (b := b.alg),
+      Std.OrientedOrd.eq_swap (a := a.toBytes) (b := b.toBytes)]
+  isLE_trans {a b c} hab hbc := by
+    rw [compare_eq_toBytes] at hab hbc ⊢
+    cases ha : a.alg <;> cases hb : b.alg <;> cases hc : c.alg <;>
+      simp only [ha, hb, hc] at hab hbc ⊢ <;>
+      first
+      | rfl
+      | exact False.elim (Bool.false_ne_true hab)
+      | exact False.elim (Bool.false_ne_true hbc)
+      | exact Std.TransOrd.isLE_trans hab hbc
+
+instance : Std.LawfulEqOrd Digest where
+  eq_of_compare {a b} h := by
+    rw [compare_eq_toBytes, Ordering.then_eq_eq] at h
+    have halg : a.alg = b.alg := Std.LawfulEqOrd.eq_of_compare h.1
+    have hbs : a.toBytes = b.toBytes := Std.LawfulEqOrd.eq_of_compare h.2
+    have hf : Digest.fromBytes a.alg a.toBytes = Digest.fromBytes b.alg b.toBytes := by
+      rw [halg, hbs]
+    rw [fromBytes_toBytes, fromBytes_toBytes] at hf
+    exact Option.some.inj hf
+
+private def fipsDigest256Bytes : Digest → ByteArray
+  | .sha256 h0 h1 h2 h3 h4 h5 h6 h7 =>
+    ByteArray.mk #[
+      (h0 >>> 24).toUInt8, (h0 >>> 16).toUInt8, (h0 >>> 8).toUInt8, (h0 >>> 0).toUInt8,
+      (h1 >>> 24).toUInt8, (h1 >>> 16).toUInt8, (h1 >>> 8).toUInt8, (h1 >>> 0).toUInt8,
+      (h2 >>> 24).toUInt8, (h2 >>> 16).toUInt8, (h2 >>> 8).toUInt8, (h2 >>> 0).toUInt8,
+      (h3 >>> 24).toUInt8, (h3 >>> 16).toUInt8, (h3 >>> 8).toUInt8, (h3 >>> 0).toUInt8,
+      (h4 >>> 24).toUInt8, (h4 >>> 16).toUInt8, (h4 >>> 8).toUInt8, (h4 >>> 0).toUInt8,
+      (h5 >>> 24).toUInt8, (h5 >>> 16).toUInt8, (h5 >>> 8).toUInt8, (h5 >>> 0).toUInt8,
+      (h6 >>> 24).toUInt8, (h6 >>> 16).toUInt8, (h6 >>> 8).toUInt8, (h6 >>> 0).toUInt8,
+      (h7 >>> 24).toUInt8, (h7 >>> 16).toUInt8, (h7 >>> 8).toUInt8, (h7 >>> 0).toUInt8]
+  | .sha512 .. => ByteArray.empty
+
+private def fipsPadKey64 (key : ByteArray) : ByteArray :=
+  let k0 := if key.size > 64 then fipsDigest256Bytes (textbookSha256 key) else key
+  ByteArray.mk (Array.ofFn fun i : Fin 64 => fipsByteAt k0 i.val)
+
+private def fipsXorBytes64 (bs : ByteArray) (pad : UInt8) : ByteArray :=
+  ByteArray.mk (Array.ofFn fun i : Fin 64 => fipsByteAt bs i.val ^^^ pad)
+
+def fipsHmacSha256 (key msg : ByteArray) : Digest :=
+  let kp := fipsPadKey64 key
+  let ipad := fipsXorBytes64 kp 0x36
+  let opad := fipsXorBytes64 kp 0x5c
+  textbookSha256 (opad ++ fipsDigest256Bytes (textbookSha256 (ipad ++ msg)))
+
+private theorem fipsDigest256Bytes_eq_toBytes (d : Digest) (h : d.alg = .sha256) :
+    fipsDigest256Bytes d = d.toBytes := by
+  cases d with
+  | sha256 => rfl
+  | sha512 => cases h
+
+theorem hmacSha256_eq_fips (key msg : ByteArray) :
+    hmacSha256 key msg = fipsHmacSha256 key msg := by
+  rw [hmacSha256_eq_textbook]
+  unfold textbookHmacSha256 fipsHmacSha256 padKey64 fipsPadKey64 xorBytes64 fipsXorBytes64
+  dsimp only
+  rw [← fipsDigest256Bytes_eq_toBytes (sha256 key) (alg_sha256 key),
+    ← fipsDigest256Bytes_eq_toBytes (sha256 _) (alg_sha256 _),
+    sha256_eq_textbook, sha256_eq_textbook, sha256_eq_textbook]
+  rfl
+
 end LeanSweProofs.Pure.CryptoHash
