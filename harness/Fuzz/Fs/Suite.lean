@@ -230,20 +230,6 @@ private def execExpectAny (tag : String) (env : Env) (op : Op) (wants : List Out
   assertTrue s!"{tag}: unexpected {fmtOut out}" (wants.contains out)
   pure env'
 
-private def readSysctl (name : String) (maxVal : UInt8) : IO UInt8 := do
-  let path := s!"/proc/sys/fs/{name}"
-  let raw ← try IO.FS.readFile path catch e =>
-    throw (IO.userError s!"cannot read {path}: {e}")
-  let trimmed := raw.trimAscii.toString
-  let val? : Option UInt8 := match trimmed with
-    | "0" => some 0
-    | "1" => some 1
-    | "2" => if maxVal >= 2 then some 2 else none
-    | _ => none
-  match val? with
-  | some v => pure v
-  | none => throw (IO.userError s!"unexpected value in {path}: {repr trimmed}")
-
 private def initEnv (sandbox : ByteArray) (umask : UInt32)
     (creds : UInt32 × UInt32 × Array UInt32) : IO Env := do
   let some sbPath := parseCanonical? sandbox

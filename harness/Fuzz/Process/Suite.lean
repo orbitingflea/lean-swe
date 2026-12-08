@@ -128,23 +128,6 @@ private def recordDirChain (env : Env) (p : AbsPath) : IO Env := do
     curEnv := setNode curEnv cur (.dir pm) (pUid, pGid)
   return curEnv
 
-private def splitTarget (target : ByteArray) : Bool × List ByteArray := Id.run do
-  let isAbs := !target.isEmpty && target.get! 0 == 0x2f
-  let mut out : Array ByteArray := #[]
-  let mut i := 0
-  let mut segStart := 0
-  while i < target.size do
-    if target.get! i == 0x2f then
-      if i > segStart then
-        out := out.push (target.extract segStart i)
-      i := i + 1
-      segStart := i
-    else
-      i := i + 1
-  if target.size > segStart then
-    out := out.push (target.extract segStart target.size)
-  return (isAbs, out.toList)
-
 private def recordPathWithSymlinks (env : Env) (raw : ByteArray) : IO (Env × AbsPath) := do
   let startAbs ← requireCanonical "symlink walk" raw
   let (rm, rUid, rGid) ← requireLstatMeta "/" (b "/")
@@ -177,7 +160,7 @@ where
             if target.isEmpty || target.data.contains 0 then
               throw (IO.userError "invalid symlink target during walk")
             let env' := setNode curEnv child (.symlink target) (uid, gid)
-            let (isAbs, tSegs) := splitTarget target
+            let (isAbs, tSegs, _) := Fs.Model.parseTarget target
             go fuel' (if isAbs then .root else cur) (tSegs ++ rest) env'
         | _ =>
           throw (IO.userError "non-directory component during symlink walk")
@@ -310,10 +293,6 @@ private def parseDecNat? (s : String) : Option Nat :=
     if '0' <= c && c <= '9' then some (acc * 10 + (c.toNat - '0'.toNat))
     else none
 
-private def firstAsciiToken (s : String) : String :=
-  let isWs (c : Char) : Bool := c == ' ' || c == '\t' || c == '\r'
-  String.ofList ((s.toList.dropWhile isWs).takeWhile (!isWs ·))
-
 private def readProcStatusHex (path field : String) : IO UInt64 := do
   let raw ← IO.FS.readFile path
   let pfx := s!"{field}:"
@@ -330,20 +309,6 @@ private def readCapEff : IO UInt64 :=
 
 private def readThreadSigBlk : IO UInt64 :=
   readProcStatusHex "/proc/thread-self/status" "SigBlk"
-
-private def readFsSysctl (name : String) (maxVal : UInt8) : IO UInt8 := do
-  let path := s!"/proc/sys/fs/{name}"
-  let raw ← try IO.FS.readFile path catch e =>
-    throw (IO.userError s!"cannot read {path}: {e}")
-  let trimmed := raw.trimAscii.toString
-  let val? : Option UInt8 := match trimmed with
-    | "0" => some 0
-    | "1" => some 1
-    | "2" => if maxVal >= 2 then some 2 else none
-    | _ => none
-  match val? with
-  | some v => pure v
-  | none => throw (IO.userError s!"unexpected value in {path}: {repr trimmed}")
 
 private def readU64LE (bs : ByteArray) (off : Nat) : UInt64 := Id.run do
   let mut v : UInt64 := 0
@@ -364,18 +329,6 @@ private def readPageSize : IO Nat := do
       throw (IO.userError s!"unsupported AT_PAGESZ: {ps}")
     i := i + 16
   throw (IO.userError "missing AT_PAGESZ in /proc/self/auxv")
-
-private def readRlimStack : IO (Option Nat) := do
-  let raw ← IO.FS.readFile "/proc/self/limits"
-  let pfx := "Max stack size "
-  for line in raw.splitOn "\n" do
-    if line.startsWith pfx then
-      let soft := firstAsciiToken (line.drop pfx.length).toString
-      if soft == "unlimited" then return none
-      match parseDecNat? soft with
-      | some n => return some n
-      | none => throw (IO.userError s!"malformed Max stack size line: {line}")
-  throw (IO.userError "missing Max stack size in /proc/self/limits")
 
 private def makeTempDir (env : Env) (realTmpAbs : AbsPath) (seed : UInt64) :
     IO (Env × ByteArray) := do
@@ -4707,11 +4660,9 @@ private structure ProbeInit where
 private def initProbeEnv (probePath : System.FilePath) : IO ProbeInit := do
   let (euid, egid, grpArr) ← rawGetCreds
   let groups := grpArr.foldl (init := ({} : Std.HashSet UInt32)) (·.insert ·)
-  let protectedSymlinks := (← readFsSysctl "protected_symlinks" 1) == 1
-  let protectedRegular ← readFsSysctl "protected_regular" 2
-  let protectedFifos ← readFsSysctl "protected_fifos" 2
+  let protectedSymlinks := (← readSysctl "protected_symlinks" 1) == 1
   let pageSize ← readPageSize
-  let rlimStack ← readRlimStack
+  let rlimStack := (← rawGetRlimStack).1.map UInt64.toNat
   let probeReal ← IO.FS.realPath probePath
   let probe := probeReal.toString.toUTF8
   assertTrue "probe path valid" (validateAbsPath probe)
@@ -4731,7 +4682,7 @@ private def initProbeEnv (probePath : System.FilePath) : IO ProbeInit := do
     }
   }
   let emInit : ExecMeta := {
-    fs := { euid, egid, groups, protectedSymlinks, protectedRegular, protectedFifos }
+    fs := { euid, egid, groups, protectedSymlinks }
     pageSize
     rlimStack
   }
@@ -4770,7 +4721,7 @@ def rlimitProbeMain (args : List String) : IO UInt32 := do
       IO.eprintln s!"process rlim skip: target={targetStr} denied"
       return 77
     try
-      let actual ← readRlimStack
+      let actual := (← rawGetRlimStack).1.map UInt64.toNat
       assertTrue s!"rlim {targetStr}: actual={repr actual}" (actual == target?.map UInt64.toNat)
       let env : Env := (init.env.1, { init.env.2 with rlimStack := actual })
       checkValid s!"rlim {targetStr}" env
