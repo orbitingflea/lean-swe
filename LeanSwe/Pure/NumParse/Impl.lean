@@ -1,7 +1,7 @@
 namespace LeanSwe.Pure.NumParse.Impl
 
-def int64Min : Int := -9223372036854775808
-def int64Max : Int := 9223372036854775807
+def int64MaxMag : Nat := 9223372036854775807
+def int64MinMag : Nat := 9223372036854775808
 
 def strByteAt (s : String) (i : Nat) : UInt8 :=
   if h : i < s.utf8ByteSize then s.getUTF8Byte ⟨i⟩ h else 0
@@ -17,56 +17,65 @@ def digitVal (base : Nat) (c : UInt8) : Option Nat :=
   | some d => if d < base then some d else none
   | none => none
 
-def scanDigits (s : String) (base i : Nat) : Nat → Nat → Bool → Option Nat
+def withinLimit (limit? : Option Nat) (acc : Nat) : Bool :=
+  match limit? with
+  | none => true
+  | some lim => acc <= lim
+
+def scanDigits (s : String) (base : Nat) (limit? : Option Nat) (i : Nat) :
+    Nat → Nat → Bool → Option Nat
   | 0, acc, prevSep => if prevSep then none else some acc
   | r + 1, acc, prevSep =>
     let c := strByteAt s i
     if c == 0x5f then
-      if prevSep then none else scanDigits s base (i + 1) r acc true
+      if prevSep then none else scanDigits s base limit? (i + 1) r acc true
     else
       match digitVal base c with
       | none => none
-      | some d => scanDigits s base (i + 1) r (acc * base + d) false
+      | some d =>
+        let acc' := acc * base + d
+        if withinLimit limit? acc' then
+          scanDigits s base limit? (i + 1) r acc' false
+        else none
 
-def parseDecFrom (s : String) (start n : Nat) : Option Nat :=
+def parseDecFrom (s : String) (limit? : Option Nat) (start n : Nat) : Option Nat :=
   if start < n then
     let d0 := strByteAt s start
     if d0 == 0x30 then
       if start + 1 == n then some 0 else none
     else if 0x31 <= d0 && d0 <= 0x39 then
-      scanDigits s 10 (start + 1) (n - (start + 1)) (d0 - 0x30).toNat false
+      let d := (d0 - 0x30).toNat
+      if withinLimit limit? d then
+        scanDigits s 10 limit? (start + 1) (n - (start + 1)) d false
+      else none
     else none
   else none
 
-def parsePrefixed (s : String) (base n : Nat) : Option Nat :=
-  if 2 < n then
-    match digitVal base (strByteAt s 2) with
-    | some d0 => scanDigits s base 3 (n - 3) d0 false
-    | none => none
-  else none
-
-def parseInt (s : String) : Option Int :=
+def parseSigned (s : String) (posLim? negLim? : Option Nat) : Option (Bool × Nat) :=
   let n := s.utf8ByteSize
   if n == 0 then none
   else
     let c0 := strByteAt s 0
     if c0 == 0x2b then
-      (parseDecFrom s 1 n).map Int.ofNat
+      (parseDecFrom s posLim? 1 n).map (false, ·)
     else if c0 == 0x2d then
-      (parseDecFrom s 1 n).map fun k => -(Int.ofNat k)
+      (parseDecFrom s negLim? 1 n).map (true, ·)
     else if c0 == 0x30 && 2 <= n then
       let c1 := strByteAt s 1
-      if c1 == 0x78 || c1 == 0x58 then (parsePrefixed s 16 n).map Int.ofNat
-      else if c1 == 0x6f || c1 == 0x4f then (parsePrefixed s 8 n).map Int.ofNat
-      else if c1 == 0x62 || c1 == 0x42 then (parsePrefixed s 2 n).map Int.ofNat
+      if c1 == 0x78 || c1 == 0x58 then (scanDigits s 16 posLim? 2 (n - 2) 0 true).map (false, ·)
+      else if c1 == 0x6f || c1 == 0x4f then (scanDigits s 8 posLim? 2 (n - 2) 0 true).map (false, ·)
+      else if c1 == 0x62 || c1 == 0x42 then (scanDigits s 2 posLim? 2 (n - 2) 0 true).map (false, ·)
       else none
     else
-      (parseDecFrom s 0 n).map Int.ofNat
+      (parseDecFrom s posLim? 0 n).map (false, ·)
+
+def parseInt (s : String) : Option Int :=
+  (parseSigned s none none).map fun (neg, k) =>
+    if neg then -(Int.ofNat k) else Int.ofNat k
 
 def parseInt64 (s : String) : Option Int64 :=
-  match parseInt s with
-  | none => none
-  | some x => if int64Min <= x && x <= int64Max then some (Int64.ofInt x) else none
+  (parseSigned s (some int64MaxMag) (some int64MinMag)).map fun (neg, k) =>
+    if neg then -Int64.ofNat k else Int64.ofNat k
 
 def digitChar (d : Nat) : Char :=
   Char.ofNat (d + 48)
