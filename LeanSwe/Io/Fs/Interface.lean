@@ -18,11 +18,12 @@ this limit independently on `src` and `dst`); exceeding `40` expansions returns
 `.error .symlinkLoop`. Permission checks follow effective UID, effective GID, supplementary groups,
 and the host `fs.protected_symlinks` (enforced on trailing symlink expansion, and
 permitted to deny non-trailing or parent symlink expansion), `fs.protected_regular`, and
-`fs.protected_fifos` sysctls. `writeFile` opens with `O_CREAT`, applying sticky-directory open
-restrictions to existing entries (including non-FIFO special files in world-writable sticky
-directories even when both `fs.protected_fifos` and `fs.protected_regular` are `0`, though not in
-group-writable-only sticky directories). When multiple modeled error conditions hold simultaneously
-on an operation, any applicable `FsError` may be returned without a fixed check order.
+`fs.protected_fifos` sysctls. `writeFile` opens with `O_CREAT` and applies sticky-directory open
+restrictions to existing regular files and `EntryInfo.other` entries (non-regular, non-directory
+special files). Regular files use `fs.protected_regular`. `EntryInfo.other` entries permit
+`.permissionDenied` at level `max 1 fs.protected_fifos`. When multiple modeled error conditions
+hold simultaneously on an operation, any applicable `FsError` may be returned without a fixed
+check order.
 
 Modeled outcomes return `Except FsError`. Fatal host, quota, mount, and link-limit errors
 (`ENOMEM`, `ENOSPC`, `EDQUOT`, `EIO`, `EMFILE`, `ENFILE`, `EFAULT`, `EROFS`, `ETXTBSY`, `EFBIG`,
