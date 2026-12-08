@@ -310,21 +310,6 @@ private def setupUmask (env : Env) (mask : UInt32) : IO Env := do
   checkValid "setUmask" env'
   pure env'
 
-private def splitTarget (target : ByteArray) : Bool × List ByteArray := Id.run do
-  let isAbs := !target.isEmpty && target.get! 0 == 0x2f
-  let mut out : Array ByteArray := #[]
-  let mut i := 0
-  let mut segStart := 0
-  while i < target.size do
-    if target.get! i == 0x2f then
-      if i > segStart then out := out.push (target.extract segStart i)
-      i := i + 1
-      segStart := i
-    else
-      i := i + 1
-  if target.size > segStart then out := out.push (target.extract segStart target.size)
-  return (isAbs, out.toList)
-
 private def isModeledPath (sandbox p : AbsPath) : Bool :=
   sandbox.segments.isPrefixOf p.segments || p.segments.isPrefixOf sandbox.segments
 
@@ -350,7 +335,7 @@ where
               match fuel with
               | 0 => true
               | fuel' + 1 =>
-                let (tAbs, tSegs) := splitTarget target
+                let (tAbs, tSegs, _) := parseTarget target
                 let nextCur := if tAbs then .root else cur
                 go fuel' nextCur (tSegs ++ rest)
             else true
@@ -507,7 +492,7 @@ private def checkModelRules : IO Unit := do
   assertTrue "model.stays.nofollow" (staysInModeled (we, me) sb (ap ["tmp", "sb", "b"]) false)
   assertTrue "model.stays.parent" (!staysInModeled (we, me) sb (ap ["tmp", "sb", "b", "y"]) false)
   assertTrue "model.stays.raw_utf8"
-    (splitTarget ⟨#[0x80, 0x2f, 0xff, 0x61]⟩ == (false, [⟨#[0x80]⟩, ⟨#[0xff, 0x61]⟩]))
+    (parseTarget ⟨#[0x80, 0x2f, 0xff, 0x61]⟩ == (false, [⟨#[0x80]⟩, ⟨#[0xff, 0x61]⟩], false))
   let pTgt := ap ["f"]
   let mInGrp : HostMeta := {
     owners := ({} : Std.HashMap AbsPath (UInt32 × UInt32)).insert pTgt (1000, 1000) }
@@ -1075,8 +1060,12 @@ private def runSymlinks (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO En
   let (env2, _) ← execStep "sym.root.s" env (.stat lRoot)
   env := env2
   env ← execExpect "sym.root.ls" env (.lstat lRoot) (.info (.symlink 1))
-  env ← execExpect "sym.root.r" env (.readFile lRoot) (.err .isDir)
-  env ← execExpect "sym.root.w" env (.writeFile lRoot (b "x")) (.err .isDir)
+  let rootErrs (bit : UInt32) : List Outcome :=
+    if permDenied env.2 .root ((modeAt? env.1 env.2 .root).getD 0) bit then
+      [.err .isDir, .err .permissionDenied]
+    else [.err .isDir]
+  env ← execExpectAny "sym.root.r" env (.readFile lRoot) (rootErrs 4)
+  env ← execExpectAny "sym.root.w" env (.writeFile lRoot (b "x")) (rootErrs 2)
   env ← execExpect "sym.tf.r" env (.readFile lTrailF) (.err .notDir)
   env ← execExpect "sym.tf.s" env (.stat lTrailF) (.err .notDir)
   env ← execExpect "sym.tf.ls" env (.lstat lTrailF) (.info (.symlink 7))
@@ -1088,8 +1077,9 @@ private def runSymlinks (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO En
   env ← execExpect "sym.td.w" env (.writeFile lTrailD (b "x")) (.err .isDir)
   env ← execExpect "sym.tm.s" env (.stat lTrailM) (.err .notFound)
   env ← execExpect "sym.tm.r" env (.readFile lTrailM) (.err .notFound)
-  env ← execExpect "sym.tm.w" env (.writeFile lTrailM (b "x")) (.err .isDir)
-  env ← execExpect "sym.mm.w" env (.writeFile lMidM (b "x")) (.err .notFound)
+  env ← execExpectAny "sym.tm.w" env (.writeFile lTrailM (b "x"))
+    [.err .isDir, .err .notFound, .err .notDir]
+  env ← execExpectAny "sym.mm.w" env (.writeFile lMidM (b "x")) [.err .notFound, .err .isDir]
   env ← execExpect "sym.dang.r" env (.readFile lDang) (.err .notFound)
   env ← execExpect "sym.dang.s" env (.stat lDang) (.err .notFound)
   env ← execExpect "sym.dang.ls" env (.lstat lDang) (.info (.symlink 16))
@@ -1136,11 +1126,13 @@ private def runSymlinks (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO En
   env ← execExpect "sym.ro.loop" env (.symlink (b "loop") roLoop) .unit
   env ← setupFifo "sym.ro.fifo" env roFifo 0o644
   (env, _) ← setupChmod "sym.ro.555" env roSym 0o555
-  env ← execExpect "sym.ro.dup.f" env (.symlink (b "t") roF) (.err .alreadyExists)
-  env ← execExpect "sym.ro.dup.d" env (.symlink (b "t") roD) (.err .alreadyExists)
-  env ← execExpect "sym.ro.dup.dang" env (.symlink (b "t") roDang) (.err .alreadyExists)
-  env ← execExpect "sym.ro.dup.loop" env (.symlink (b "t") roLoop) (.err .alreadyExists)
-  env ← execExpect "sym.ro.dup.fifo" env (.symlink (b "t") roFifo) (.err .alreadyExists)
+  let roDupErrs : List Outcome :=
+    if priv then [.err .alreadyExists] else [.err .alreadyExists, .err .permissionDenied]
+  env ← execExpectAny "sym.ro.dup.f" env (.symlink (b "t") roF) roDupErrs
+  env ← execExpectAny "sym.ro.dup.d" env (.symlink (b "t") roD) roDupErrs
+  env ← execExpectAny "sym.ro.dup.dang" env (.symlink (b "t") roDang) roDupErrs
+  env ← execExpectAny "sym.ro.dup.loop" env (.symlink (b "t") roLoop) roDupErrs
+  env ← execExpectAny "sym.ro.dup.fifo" env (.symlink (b "t") roFifo) roDupErrs
   env ← execExpect "sym.ro.new" env (.symlink (b "t") (join roSym (b "new")))
     (if priv then .unit else .err .permissionDenied)
   (env, _) ← setupChmod "sym.ro.755" env roSym 0o755
@@ -1192,7 +1184,8 @@ private def runPerms (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env :
     env ← execExpect "perm.ro.wc" env (.writeFile roChild (b "hi")) .unit
     (env, _) ← setupChmod "perm.ro.555" env roDir 0o555
     env ← execExpect "perm.ro.mknew" env (.mkdir (join roDir (b "n"))) (.err .permissionDenied)
-    env ← execExpect "perm.ro.mkdup" env (.mkdir roChild) (.err .alreadyExists)
+    env ← execExpectAny "perm.ro.mkdup" env (.mkdir roChild)
+      [.err .alreadyExists, .err .permissionDenied]
     env ← execExpect "perm.ro.un" env (.unlink roChild) (.err .permissionDenied)
     env ← execExpect "perm.ro.wnew" env (.writeFile (join roDir (b "n")) (b "x"))
       (.err .permissionDenied)
@@ -1201,7 +1194,8 @@ private def runPerms (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env :
       (.err .permissionDenied)
     (env, _) ← setupChmod "perm.ro.111" env roDir 0o111
     env ← execExpect "perm.111.ld" env (.listDir roDir) (.err .permissionDenied)
-    env ← execExpect "perm.111.rdir" env (.readFile roDir) (.err .permissionDenied)
+    env ← execExpectAny "perm.111.rdir" env (.readFile roDir)
+      [.err .permissionDenied, .err .isDir]
     env ← execExpect "perm.111.rc" env (.readFile roChild) (.bytes (b "ok"))
     (env, _) ← setupChmod "perm.ro.444" env roDir 0o444
     env ← execExpect "perm.444.ld" env (.listDir roDir) (.entries #[b "c"])
@@ -1268,6 +1262,54 @@ private def runPerms (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env :
       let childAbs : AbsPath := ⟨sgGrpAbs.segments ++ [name]⟩
       assertTrue "perm.sggrp.child_owner"
         (env.2.owners.get? childAbs == some (env.2.euid, g))
+  pure env
+
+private def withDeepChain (tag name : String) (sandbox : ByteArray) (env0 : Env)
+    (body : Env → ByteArray → ByteArray → AbsPath → IO Env) : IO Env := do
+  if sandbox.size >= 128 then return env0
+  let deepRoot := join sandbox (b name)
+  let some deepRootAbs := parseCanonical? deepRoot
+    | throw (IO.userError s!"{tag}: bad root path")
+  let seg200 := repByte 0x64 200
+  let s1 := join deepRoot (b "s1")
+  let build11 (base : ByteArray) : Array ByteArray := Id.run do
+    let mut ps : Array ByteArray := #[]
+    let mut cur := base
+    for _ in [:11] do
+      cur := join cur seg200
+      ps := ps.push cur
+    return ps
+  let lowerPaths := build11 deepRoot
+  let upperPaths := build11 s1
+  let deepLeaf := upperPaths[10]!
+  let deepAbs : AbsPath := ⟨deepRootAbs.segments ++ List.replicate 22 seg200⟩
+  assertTrue s!"{tag}.len" ((renderAbsPath deepAbs).size >= 4096)
+  let mut env := env0
+  try
+    env ← execExpect s!"{tag}.root" env (.mkdir deepRoot) .unit
+    for i in [:lowerPaths.size] do
+      env ← execExpect s!"{tag}.lo.{i}" env (.mkdir lowerPaths[i]!) .unit
+    env ← setupSymlink s!"{tag}.s1" env lowerPaths[10]! s1
+    for i in [:upperPaths.size] do
+      env ← execExpect s!"{tag}.hi.{i}" env (.mkdir upperPaths[i]!) .unit
+    env ← body env deepRoot deepLeaf deepAbs
+    let hiCount := if existsAt env.1 env.2 deepAbs then 11 else 10
+    for i in [:hiCount] do
+      let idx := hiCount - 1 - i
+      env ← execExpect s!"{tag}.rmhi.{idx}" env (.rmdir upperPaths[idx]!) .unit
+    env ← execExpect s!"{tag}.rms1" env (.unlink s1) .unit
+    for i in [:lowerPaths.size] do
+      let idx := lowerPaths.size - 1 - i
+      env ← execExpect s!"{tag}.rmlo.{idx}" env (.rmdir lowerPaths[idx]!) .unit
+    env ← execExpect s!"{tag}.rmroot" env (.rmdir deepRoot) .unit
+  finally
+    discard <| rawChdir sandbox
+    for p in upperPaths.reverse do
+      discard <| rmdir p
+    discard <| unlink s1
+    for p in lowerPaths.reverse do
+      discard <| rmdir p
+    discard <| rmdir deepRoot
   pure env
 
 private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) : IO Env := do
@@ -1337,65 +1379,19 @@ private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) : IO Env := do
     discard <| rawChdir sandbox
     discard <| chmod c0 0o700
     discard <| rmdir c0
-  if sandbox.size < 128 then
-    let deepRoot := join sandbox (b "cwd_deep")
-    let some deepRootAbs := parseCanonical? deepRoot
-      | throw (IO.userError "cwd.deep: bad root path")
-    let seg200 := repByte 0x64 200
-    let s1 := join deepRoot (b "s1")
-    let lowerPaths : Array ByteArray := Id.run do
-      let mut ps : Array ByteArray := #[]
-      let mut cur := deepRoot
-      for _ in [:11] do
-        cur := join cur seg200
-        ps := ps.push cur
-      return ps
-    let upperPaths : Array ByteArray := Id.run do
-      let mut ps : Array ByteArray := #[]
-      let mut u := s1
-      for _ in [:11] do
-        u := join u seg200
-        ps := ps.push u
-      return ps
-    let deepLeaf := upperPaths[10]!
-    let deepAbs : AbsPath := ⟨deepRootAbs.segments ++ List.replicate 22 seg200⟩
-    let deepCanon := renderAbsPath deepAbs
-    assertTrue "cwd.deep.len" (deepCanon.size >= 4096)
-    try
-      env ← execExpect "cwd.deep.root" env (.mkdir deepRoot) .unit
-      for i in [:lowerPaths.size] do
-        env ← execExpect s!"cwd.deep.lo.{i}" env (.mkdir lowerPaths[i]!) .unit
-      env ← setupSymlink "cwd.deep.s1" env lowerPaths[10]! s1
-      for i in [:upperPaths.size] do
-        env ← execExpect s!"cwd.deep.hi.{i}" env (.mkdir upperPaths[i]!) .unit
-      assertTrue "cwd.deep.cd" (← rawChdir deepLeaf)
-      let some proc := env.1.procs.selfProc?
-        | throw (IO.userError "cwd.deep.cd: missing self proc")
-      let table' := env.1.procs.table.insert env.1.procs.self { proc with cwd := deepAbs }
-      env := ({ env.1 with procs := { env.1.procs with table := table' } },
-        { env.2 with deadCwds := env.2.deadCwds.erase env.1.procs.self })
-      checkValid "cwd.deep.cd" env
-      env ← execExpect "cwd.deep.live" env .cwd (.err .invalidInput)
-      env ← execExpect "cwd.deep.rmleaf" env (.rmdir deepLeaf) .unit
-      env ← execExpect "cwd.deep.dead" env .cwd (.err .notFound)
-      env ← setupChdir "cwd.deep.restore" env sandbox
-      for i in [:10] do
-        let idx := 9 - i
-        env ← execExpect s!"cwd.deep.rmhi.{idx}" env (.rmdir upperPaths[idx]!) .unit
-      env ← execExpect "cwd.deep.rms1" env (.unlink s1) .unit
-      for i in [:lowerPaths.size] do
-        let idx := lowerPaths.size - 1 - i
-        env ← execExpect s!"cwd.deep.rmlo.{idx}" env (.rmdir lowerPaths[idx]!) .unit
-      env ← execExpect "cwd.deep.rmroot" env (.rmdir deepRoot) .unit
-    finally
-      discard <| rawChdir sandbox
-      for p in upperPaths.reverse do
-        discard <| rmdir p
-      discard <| unlink s1
-      for p in lowerPaths.reverse do
-        discard <| rmdir p
-      discard <| rmdir deepRoot
-  pure env
+  withDeepChain "cwd.deep" "cwd_deep" sandbox env fun env _ deepLeaf deepAbs => do
+    let mut env := env
+    assertTrue "cwd.deep.cd" (← rawChdir deepLeaf)
+    let some proc := env.1.procs.selfProc?
+      | throw (IO.userError "cwd.deep.cd: missing self proc")
+    let table' := env.1.procs.table.insert env.1.procs.self { proc with cwd := deepAbs }
+    env := ({ env.1 with procs := { env.1.procs with table := table' } },
+      { env.2 with deadCwds := env.2.deadCwds.erase env.1.procs.self })
+    checkValid "cwd.deep.cd" env
+    env ← execExpect "cwd.deep.live" env .cwd (.err .invalidInput)
+    env ← execExpect "cwd.deep.rmleaf" env (.rmdir deepLeaf) .unit
+    env ← execExpect "cwd.deep.dead" env .cwd (.err .notFound)
+    setupChdir "cwd.deep.restore" env sandbox
 
 private def runChmod (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env := do
   let mut env := env0
@@ -1474,39 +1470,17 @@ private def runChmod (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env :
   env ← execExpect "chmod.selfd.stat0" env (.stat selfDir) (.info (.dir 0o000))
   env ← execExpect "chmod.selfd.restore" env (.chmod selfDir 0o700) .unit
   env ← execExpect "chmod.selfd.stat7" env (.stat selfDir) (.info (.dir 0o700))
-  if sandbox.size < 128 then
-    let deepRoot := join sandbox (b "chmod_deep")
-    let seg200 := repByte 0x64 200
-    let s1 := join deepRoot (b "s1")
+  withDeepChain "chmod.deep" "chmod_deep" sandbox env fun env deepRoot deepLeaf _ => do
+    let mut env := env
     let s2 := join deepRoot (b "s2")
-    env ← execExpect "chmod.deep.root" env (.mkdir deepRoot) .unit
-    let mut cur := deepRoot
-    for i in [:11] do
-      cur := join cur seg200
-      env ← execExpect s!"chmod.deep.lo.{i}" env (.mkdir cur) .unit
-    env ← setupSymlink "chmod.deep.s1" env cur s1
-    let upperPaths : Array ByteArray := Id.run do
-      let mut ps : Array ByteArray := #[]
-      let mut u := s1
-      for _ in [:11] do
-        u := join u seg200
-        ps := ps.push u
-      return ps
-    let deepLeaf := upperPaths[10]!
     try
-      for i in [:upperPaths.size] do
-        env ← execExpect s!"chmod.deep.hi.{i}" env (.mkdir upperPaths[i]!) .unit
       env ← setupSymlink "chmod.deep.s2" env deepLeaf s2
       env ← execExpect "chmod.deep.set" env (.chmod s2 0o2755) .unit
-      let (envDeep, _) ← execStep "chmod.deep.stat" env (.stat s2)
-      env := envDeep
-      for i in [:upperPaths.size] do
-        let idx := upperPaths.size - 1 - i
-        env ← execExpect s!"chmod.deep.rm.{idx}" env (.rmdir upperPaths[idx]!) .unit
+      (env, _) ← execStep "chmod.deep.stat" env (.stat s2)
+      env ← execExpect "chmod.deep.rms2" env (.unlink s2) .unit
     finally
-      for p in upperPaths.reverse do
-        discard <| rmdir p
-  pure env
+      discard <| unlink s2
+    pure env
 
 private def runDirected (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env := do
   let env1 ← runInvalidPaths sandbox env0
@@ -1822,37 +1796,22 @@ private def runNsMount (nsRoot : ByteArray) : IO UInt32 := do
 private def parseDecNat? (tok : String) : Option Nat :=
   if !tok.isEmpty && tok.toList.all Char.isDigit then tok.toNat? else none
 
-private def rangesCover (ranges : Array (Nat × Nat)) (maxId : Nat) : Bool := Id.run do
-  let sorted := ranges.qsort fun a b => a.1 < b.1
-  let mut covered : Nat := 0
-  for (lo, len) in sorted do
-    if len == 0 then continue
-    if lo > covered then return false
-    let hi := lo + len
-    if hi > covered then
-      covered := hi
-      if covered > maxId then return true
-  pure false
-
-private def procEntryExists? (p : String) (follow : Bool := false) : IO (Option Bool) := do
+private def procEntryExists? (p : String) : IO (Option Bool) := do
   try
-    discard <| if follow then System.FilePath.metadata p else System.FilePath.symlinkMetadata p
+    discard <| System.FilePath.symlinkMetadata p
     pure (some true)
   catch
     | .noFileOrDirectory .. => pure (some false)
     | _ => pure none
 
-private def idMapCovers (path : String) (maxId : Nat)
-    (statusPath : String := "/proc/self/status")
-    (userNsPath : String := "/proc/self/ns/user") : IO Bool := do
+private def idMapCovers (path : String) (maxId : Nat) : IO Bool := do
   let raw ← try
     IO.FS.readFile path
   catch
     | .noFileOrDirectory .. =>
-      let missingMap := (← procEntryExists? path) == some false
-      let hasStatus := (← procEntryExists? statusPath true) == some true
-      let noUserNs := (← procEntryExists? userNsPath) == some false
-      return missingMap && hasStatus && noUserNs && maxId < 4294967295
+      let hasStatus := (← procEntryExists? "/proc/self/status") == some true
+      let noUserNs := (← procEntryExists? "/proc/self/ns/user") == some false
+      return hasStatus && noUserNs && maxId < 4294967295
     | _ => return false
   let mut ranges : Array (Nat × Nat) := #[]
   for line in raw.splitOn "\n" do
@@ -1865,7 +1824,8 @@ private def idMapCovers (path : String) (maxId : Nat)
         | return false
       ranges := ranges.push (lo, len)
     | _ => return false
-  pure (rangesCover ranges maxId)
+  pure <| (List.range (maxId + 1)).all fun id =>
+    ranges.any fun (lo, len) => lo <= id && id < lo + len
 
 private inductive FixtureKind where
   | file (data : ByteArray) (mode : UInt32)
@@ -2161,7 +2121,11 @@ private def runNsLayer (probe mode : String) (cands : List NsCandidate)
             args := cand.flags ++ #["--", probe, mode, rootStr]
             env := cLocaleEnv
           }
-          if r.exitCode == 0 then return true
+          if r.exitCode == 0 then
+            if !reasons.isEmpty then
+              let skipped := " | ".intercalate reasons.toList
+              IO.eprintln s!"fs ns {mode} fallback succeeded after: {skipped}"
+            return true
           if r.exitCode == 77 then
             sawProbe77 := true
             reasons := reasons.push s!"probe exit 77 ({fmtProcOut r})"

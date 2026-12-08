@@ -82,7 +82,7 @@ def renderAbsPath (p : AbsPath) : ByteArray :=
   | [] => ⟨#[slashByte]⟩
   | segs => segs.foldl (init := ByteArray.empty) fun acc seg => acc.push slashByte ++ seg
 
-private def parseTarget (target : ByteArray) : Bool × List ByteArray × Bool :=
+def parseTarget (target : ByteArray) : Bool × List ByteArray × Bool :=
   let tAbs := !target.isEmpty && target.get! 0 == slashByte
   let tTrail := !target.isEmpty && target.get! (target.size - 1) == slashByte
   let tSegs := (splitSlash target 0).filter (!·.isEmpty)
