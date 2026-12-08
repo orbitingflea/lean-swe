@@ -1988,19 +1988,6 @@ theorem sha256_prepend_block (block msg : ByteArray) (h : block.size = 64) :
     · rfl
   simp only [htail]
 
-private def padKey64 (key : ByteArray) : ByteArray :=
-  let k0 := if key.size > 64 then (sha256 key).toBytes else key
-  ByteArray.mk (Array.ofFn fun i : Fin 64 => Impl.byteAt k0 i.val)
-
-private def xorBytes64 (bs : ByteArray) (pad : UInt8) : ByteArray :=
-  ByteArray.mk (Array.ofFn fun i : Fin 64 => Impl.byteAt bs i.val ^^^ pad)
-
-def textbookHmacSha256 (key msg : ByteArray) : Digest :=
-  let kp := padKey64 key
-  let ipad := xorBytes64 kp 0x36
-  let opad := xorBytes64 kp 0x5c
-  sha256 (opad ++ (sha256 (ipad ++ msg)).toBytes)
-
 private theorem size_mk_ofFn {n : Nat} (f : Fin n → UInt8) :
     (ByteArray.mk (Array.ofFn f)).size = n := by
   rw [ByteArray.size]
@@ -2015,33 +2002,6 @@ private theorem byteAt_mk (arr : Array UInt8) (j : Nat) (hj : j < arr.size) :
 private theorem byteAt_mk_ofFn {n : Nat} (f : Fin n → UInt8) (j : Nat) (hj : j < n) :
     Impl.byteAt (ByteArray.mk (Array.ofFn f)) j = f ⟨j, hj⟩ :=
   (byteAt_mk (Array.ofFn f) j (by rw [Array.size_ofFn]; exact hj)).trans (Array.getElem_ofFn _)
-
-private theorem size_xorBytes64 (bs : ByteArray) (pad : UInt8) : (xorBytes64 bs pad).size = 64 :=
-  size_mk_ofFn _
-
-private theorem byteAt_xorPadKey (key : ByteArray) (pad : UInt8) (j : Nat) (hj : j < 64) :
-    Impl.byteAt (xorBytes64 (padKey64 key) pad) j =
-      Impl.keyBlockByte
-        (if key.size > 64 then Impl.stateToBytes256 (Impl.sha256WithState Impl.init256 0 key)
-          else key)
-        pad j := by
-  unfold xorBytes64
-  rw [byteAt_mk_ofFn _ j hj]
-  unfold padKey64
-  rw [byteAt_mk_ofFn _ j hj]
-  rfl
-
-theorem hmacSha256_eq_textbook (key msg : ByteArray) :
-    hmacSha256 key msg = textbookHmacSha256 key msg := by
-  unfold textbookHmacSha256
-  dsimp only
-  rw [sha256_prepend_block _ _ (size_xorBytes64 _ 0x36),
-    sha256_prepend_block _ _ (size_xorBytes64 _ 0x5c)]
-  unfold hmacSha256 Impl.hmacSha256
-  dsimp only
-  rw [compressBlockFn256_congr Impl.init256 _ _ (byteAt_xorPadKey key 0x36),
-    compressBlockFn256_congr Impl.init256 _ _ (byteAt_xorPadKey key 0x5c)]
-  rfl
 
 private def repByte (n : Nat) (b : UInt8) : ByteArray :=
   ByteArray.mk (Array.replicate n b)
@@ -2571,7 +2531,7 @@ def fipsSmlS0_64 (x : UInt64) : UInt64 :=
 def fipsSmlS1_64 (x : UInt64) : UInt64 :=
   fipsRotr64 x 19 ^^^ fipsRotr64 x 61 ^^^ (x >>> 6)
 
-private def fipsByteAt (bs : ByteArray) (i : Nat) : UInt8 :=
+def fipsByteAt (bs : ByteArray) (i : Nat) : UInt8 :=
   if h : i < bs.size then bs[i] else 0
 
 private def fipsReadU32BE (bs : ByteArray) (off : Nat) : UInt32 :=
@@ -3325,7 +3285,7 @@ instance : Std.LawfulEqOrd Digest where
     rw [fromBytes_toBytes, fromBytes_toBytes] at hf
     exact Option.some.inj hf
 
-private def fipsDigest256Bytes : Digest → ByteArray
+def fipsDigest256Bytes : Digest → ByteArray
   | .sha256 h0 h1 h2 h3 h4 h5 h6 h7 =>
     ByteArray.mk #[
       (h0 >>> 24).toUInt8, (h0 >>> 16).toUInt8, (h0 >>> 8).toUInt8, (h0 >>> 0).toUInt8,
@@ -3338,33 +3298,48 @@ private def fipsDigest256Bytes : Digest → ByteArray
       (h7 >>> 24).toUInt8, (h7 >>> 16).toUInt8, (h7 >>> 8).toUInt8, (h7 >>> 0).toUInt8]
   | .sha512 .. => ByteArray.empty
 
-private def fipsPadKey64 (key : ByteArray) : ByteArray :=
+def padKey64 (key : ByteArray) : ByteArray :=
   let k0 := if key.size > 64 then fipsDigest256Bytes (textbookSha256 key) else key
   ByteArray.mk (Array.ofFn fun i : Fin 64 => fipsByteAt k0 i.val)
 
-private def fipsXorBytes64 (bs : ByteArray) (pad : UInt8) : ByteArray :=
+def xorBytes64 (bs : ByteArray) (pad : UInt8) : ByteArray :=
   ByteArray.mk (Array.ofFn fun i : Fin 64 => fipsByteAt bs i.val ^^^ pad)
 
-def fipsHmacSha256 (key msg : ByteArray) : Digest :=
-  let kp := fipsPadKey64 key
-  let ipad := fipsXorBytes64 kp 0x36
-  let opad := fipsXorBytes64 kp 0x5c
+def textbookHmacSha256 (key msg : ByteArray) : Digest :=
+  let kp := padKey64 key
+  let ipad := xorBytes64 kp 0x36
+  let opad := xorBytes64 kp 0x5c
   textbookSha256 (opad ++ fipsDigest256Bytes (textbookSha256 (ipad ++ msg)))
 
-private theorem fipsDigest256Bytes_eq_toBytes (d : Digest) (h : d.alg = .sha256) :
+theorem fipsDigest256Bytes_eq_toBytes (d : Digest) (h : d.alg = .sha256) :
     fipsDigest256Bytes d = d.toBytes := by
   cases d with
   | sha256 => rfl
   | sha512 => cases h
 
-theorem hmacSha256_eq_fips (key msg : ByteArray) :
-    hmacSha256 key msg = fipsHmacSha256 key msg := by
-  rw [hmacSha256_eq_textbook]
-  unfold textbookHmacSha256 fipsHmacSha256 padKey64 fipsPadKey64 xorBytes64 fipsXorBytes64
+theorem hmacSha256_eq_textbook (key msg : ByteArray) :
+    hmacSha256 key msg = textbookHmacSha256 key msg := by
+  have hsize (bs : ByteArray) (pad : UInt8) : (xorBytes64 bs pad).size = 64 := size_mk_ofFn _
+  have hbyte (pad : UInt8) (j : Nat) (hj : j < 64) :
+      Impl.byteAt (xorBytes64 (padKey64 key) pad) j =
+        Impl.keyBlockByte
+          (if key.size > 64 then Impl.stateToBytes256 (Impl.sha256WithState Impl.init256 0 key)
+            else key)
+          pad j := by
+    unfold xorBytes64 padKey64
+    rw [byteAt_mk_ofFn _ j hj, show fipsByteAt = Impl.byteAt from rfl, byteAt_mk_ofFn _ j hj,
+      ← sha256_eq_textbook, fipsDigest256Bytes_eq_toBytes _ (alg_sha256 _)]
+    rfl
+  unfold textbookHmacSha256
   dsimp only
-  rw [← fipsDigest256Bytes_eq_toBytes (sha256 key) (alg_sha256 key),
-    ← fipsDigest256Bytes_eq_toBytes (sha256 _) (alg_sha256 _),
-    sha256_eq_textbook, sha256_eq_textbook, sha256_eq_textbook]
+  rw [← sha256_eq_textbook, ← sha256_eq_textbook,
+    fipsDigest256Bytes_eq_toBytes _ (alg_sha256 _),
+    sha256_prepend_block _ _ (hsize _ 0x36),
+    sha256_prepend_block _ _ (hsize _ 0x5c)]
+  unfold hmacSha256 Impl.hmacSha256
+  dsimp only
+  rw [compressBlockFn256_congr Impl.init256 _ _ (hbyte 0x36),
+    compressBlockFn256_congr Impl.init256 _ _ (hbyte 0x5c)]
   rfl
 
 end LeanSweProofs.Pure.CryptoHash
