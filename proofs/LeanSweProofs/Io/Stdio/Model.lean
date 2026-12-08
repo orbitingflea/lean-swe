@@ -8,6 +8,8 @@ inductive Op where
   | readStdin (maxBytes : Nat) | writeStdout (bytes : ByteArray) | writeStderr (bytes : ByteArray)
   deriving BEq, DecidableEq
 
+/-- Modeled stdio outcome. `.closed` excludes fatal host faults, and post-write peer close is
+modeled as `.written` followed by `externalStep`. -/
 inductive Outcome where
   | read (bytes : ByteArray) | written | closed
   deriving BEq, DecidableEq

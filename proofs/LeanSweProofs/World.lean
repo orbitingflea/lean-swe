@@ -17,7 +17,7 @@ def isValid (w : World) : Bool :=
   w.fs.isValid && w.procs.isValid
 
 /-- Requires no concurrent mutation of `self`'s `env`, `pgid`, or emitted output logs during the
-modeled step; stream `.closed` flags are monotonic (excluding reopening a named FIFO or PTY slave). -/
+modeled step. Stream `.closed` flags are monotonic once observed. -/
 def externalStep (w w' : World) : Bool :=
   w.isValid && w'.isValid && w'.procs.self == w.procs.self &&
     match w.procs.selfProc?, w'.procs.selfProc? with

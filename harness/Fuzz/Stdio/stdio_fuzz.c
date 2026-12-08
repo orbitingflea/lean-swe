@@ -22,6 +22,20 @@
 
 typedef struct { uint8_t *data; size_t len, cap; } buf_t;
 
+#define LEANSWE_STDIO_FLAG_CLOSE_IN 1u
+#define LEANSWE_STDIO_FLAG_CLOSE_OUT 2u
+#define LEANSWE_STDIO_FLAG_CLOSE_ERR 4u
+#define LEANSWE_STDIO_FLAG_BREAK_OUT 8u
+#define LEANSWE_STDIO_FLAG_BREAK_ERR 16u
+#define LEANSWE_STDIO_FLAG_WRONG_IN 32u
+#define LEANSWE_STDIO_FLAG_WRONG_OUT 64u
+#define LEANSWE_STDIO_FLAG_WRONG_ERR 128u
+#define LEANSWE_STDIO_FLAG_NONBLOCK 256u
+#define LEANSWE_STDIO_FLAG_SIGALRM 512u
+#define LEANSWE_STDIO_FLAG_BLOCK_SIGPIPE 1024u
+#define LEANSWE_STDIO_FLAG_PENDING_SIGPIPE 2048u
+#define LEANSWE_STDIO_FLAG_DIR_IN 4096u
+
 static lean_obj_res mk_err(int e) {
   return lean_io_result_mk_error(lean_decode_io_error(e ? e : EIO, NULL));
 }
@@ -118,25 +132,36 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run(
   for (int i = 0; i < 3; i++)
     if (pipe(&fds[i * 2]) != 0 || fcntl(fds[i * 2], F_SETFD, FD_CLOEXEC) != 0 ||
         fcntl(fds[i * 2 + 1], F_SETFD, FD_CLOEXEC) != 0) { err = errno; goto fail_pipes; }
-  if (flags & 8u) close_fd(&fds[2]);
-  if (flags & 16u) close_fd(&fds[4]);
+  if (flags & LEANSWE_STDIO_FLAG_BREAK_OUT) close_fd(&fds[2]);
+  if (flags & LEANSWE_STDIO_FLAG_BREAK_ERR) close_fd(&fds[4]);
   pid_t pid = fork();
   if (pid < 0) { err = errno; goto fail_pipes; }
   if (pid == 0) {
+    static const uint32_t close_flags[3] = {
+      LEANSWE_STDIO_FLAG_CLOSE_IN, LEANSWE_STDIO_FLAG_CLOSE_OUT, LEANSWE_STDIO_FLAG_CLOSE_ERR
+    };
+    static const uint32_t wrong_flags[3] = {
+      LEANSWE_STDIO_FLAG_WRONG_IN, LEANSWE_STDIO_FLAG_WRONG_OUT, LEANSWE_STDIO_FLAG_WRONG_ERR
+    };
     int want[3] = {fds[0], fds[3], fds[5]}, tmp[3];
     for (int i = 0; i < 3; i++)
       if ((tmp[i] = fcntl(want[i], F_DUPFD_CLOEXEC, 3)) < 0) _exit(126);
     for (int i = 0; i < 3; i++) {
-      if (flags & (1u << i)) {
+      if (flags & close_flags[i]) {
         close(i);
-      } else if (flags & (32u << i)) {
+      } else if (flags & wrong_flags[i]) {
         int mode = i == 0 ? O_WRONLY : O_RDONLY, fd;
         do { fd = open("/dev/null", mode); } while (fd < 0 && errno == EINTR);
         if (fd < 0) _exit(126);
         if (fd != i) { if (dup2(fd, i) != i) _exit(126); close(fd); }
+      } else if (i == 0 && (flags & LEANSWE_STDIO_FLAG_DIR_IN)) {
+        int fd;
+        do { fd = open("/tmp", O_RDONLY | O_DIRECTORY); } while (fd < 0 && errno == EINTR);
+        if (fd < 0) _exit(126);
+        if (fd != 0) { if (dup2(fd, 0) != 0) _exit(126); close(fd); }
       } else {
         if (dup2(tmp[i], i) != i) _exit(126);
-        if (flags & 256u) {
+        if (flags & LEANSWE_STDIO_FLAG_NONBLOCK) {
           int fl = fcntl(i, F_GETFL, 0);
           if (fl < 0 || fcntl(i, F_SETFL, fl | O_NONBLOCK) != 0) _exit(126);
         }
@@ -149,7 +174,9 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run(
   close(fds[0]); close(fds[3]); close(fds[5]);
   int pfd[3] = {fds[1], fds[2], fds[4]};
   size_t in_len = lean_sarray_size(in_obj), in_off = 0, cuts[2] = {cut_out, cut_err};
-  if ((flags & (1u | 32u)) || in_len == 0) close_fd(&pfd[0]);
+  uint32_t drop_in = LEANSWE_STDIO_FLAG_CLOSE_IN | LEANSWE_STDIO_FLAG_WRONG_IN |
+                     LEANSWE_STDIO_FLAG_DIR_IN;
+  if ((flags & drop_in) || in_len == 0) close_fd(&pfd[0]);
   else if (fcntl(pfd[0], F_SETFL, O_NONBLOCK) != 0) { err = errno; close_fd(&pfd[0]); }
   sigset_t ps, old; sigemptyset(&ps); sigaddset(&ps, SIGPIPE);
   int masked = 0, wb = 0, wp = 0, hit_epipe = 0;
@@ -157,7 +184,7 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run(
     masked = 1; wb = sigismember(&old, SIGPIPE) == 1;
     if (wb) { sigset_t pe; wp = sigpending(&pe) != 0 || sigismember(&pe, SIGPIPE) == 1; }
   }
-  int paced = (flags & (256u | 512u)) != 0;
+  int paced = (flags & (LEANSWE_STDIO_FLAG_NONBLOCK | LEANSWE_STDIO_FLAG_SIGALRM)) != 0;
   int wait_ready = paced && pfd[0] >= 0 && pfd[1] >= 0;
   int slow_in = paced ? 4 : 0;
   int slow_out[2] = { paced ? 4 : 0, paced ? 4 : 0 };
@@ -224,7 +251,7 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_fifo(
       fcntl(syncp[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(syncp[1], F_SETFD, FD_CLOEXEC) != 0) {
     err = errno; goto cleanup;
   }
-  do { r1 = open(path, O_RDONLY | O_NONBLOCK); } while (r1 < 0 && errno == EINTR);
+  do { r1 = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (r1 < 0 && errno == EINTR);
   if (r1 < 0) { err = errno; goto cleanup; }
   pid_t pid = fork();
   if (pid < 0) { err = errno; goto cleanup; }
@@ -263,7 +290,7 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_fifo(
   }
   close_fd(&r1);
   if (!reaped && err == 0) {
-    do { r2 = open(path, O_RDONLY | O_NONBLOCK); } while (r2 < 0 && errno == EINTR);
+    do { r2 = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (r2 < 0 && errno == EINTR);
     if (r2 < 0) err = errno;
   }
   while (err == 0 && r2 >= 0) {
@@ -466,9 +493,35 @@ static void reap_child(pid_t pid, int *reaped, int *st, int *err) {
   if (pid <= 0 || *reaped) return;
   if (*err != 0) (void)kill(pid, SIGKILL);
   while (waitpid(pid, st, 0) < 0) {
-    if (errno != EINTR) { if (*err == 0) *err = errno; return; }
+    if (errno != EINTR) {
+      if (errno == ECHILD) *reaped = 1;
+      if (*err == 0) *err = errno;
+      return;
+    }
   }
   *reaped = 1;
+}
+
+static int open_raw_pty(int *m_out, int *s_out, char *slave_path, size_t slave_cap) {
+  int m = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC), s = -1, err = 0;
+  if (m < 0 || grantpt(m) != 0 || unlockpt(m) != 0 ||
+      ptsname_r(m, slave_path, slave_cap) != 0) {
+    err = errno ? errno : EIO;
+    goto fail;
+  }
+  do { s = open(slave_path, O_RDWR | O_NOCTTY | O_CLOEXEC); } while (s < 0 && errno == EINTR);
+  if (s < 0) { err = errno; goto fail; }
+  struct termios tio;
+  if (tcgetattr(s, &tio) != 0) { err = errno; goto fail; }
+  cfmakeraw(&tio);
+  if (tcsetattr(s, TCSANOW, &tio) != 0) { err = errno; goto fail; }
+  *m_out = m;
+  *s_out = s;
+  return 0;
+fail:
+  close_fd(&s);
+  close_fd(&m);
+  return err;
 }
 
 LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_pty(
@@ -480,17 +533,7 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_pty(
   pid_t pid = -1;
   buf_t ob = { 0 };
   char slave_path[128];
-  m = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
-  if (m < 0 || grantpt(m) != 0 || unlockpt(m) != 0 ||
-      ptsname_r(m, slave_path, sizeof slave_path) != 0) {
-    err = errno ? errno : EIO; goto cleanup;
-  }
-  do { s = open(slave_path, O_RDWR | O_NOCTTY | O_CLOEXEC); } while (s < 0 && errno == EINTR);
-  if (s < 0) { err = errno; goto cleanup; }
-  struct termios tio;
-  if (tcgetattr(s, &tio) != 0) { err = errno; goto cleanup; }
-  cfmakeraw(&tio);
-  if (tcsetattr(s, TCSANOW, &tio) != 0) { err = errno; goto cleanup; }
+  if ((err = open_raw_pty(&m, &s, slave_path, sizeof slave_path)) != 0) goto cleanup;
   close_fd(&s);
   if ((err = set_nonblock(m)) != 0) goto cleanup;
   size_t skip = 0;
@@ -548,7 +591,7 @@ cleanup:
   return ret;
 }
 
-#if defined(__linux__) && defined(SO_TIMESTAMPING)
+#ifdef __linux__
 static int tcp_loopback_pair(int small_buf, int *c_out, int *a_out) {
   int ls = -1, c = -1, a = -1, err = 0, one = 1, sz = 4096;
   ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -586,6 +629,9 @@ fail:
   close_fd(&ls); close_fd(&c); close_fd(&a);
   return err;
 }
+#endif
+
+#if defined(__linux__) && defined(SO_TIMESTAMPING)
 
 static int queue_tx_timestamp(int c, int a, int clear_opt) {
   int ts = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_OPT_TSONLY;
@@ -724,6 +770,114 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_tcp_errq(
     b_lean_obj_arg exe_o, b_lean_obj_arg seed_o, uint8_t is_write,
     b_lean_obj_arg in_obj, uint32_t stall_ms) {
   (void)exe_o; (void)seed_o; (void)is_write; (void)in_obj; (void)stall_ms;
+  return mk_err(ENOTSUP);
+}
+#endif
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_reg(
+    b_lean_obj_arg exe_o, b_lean_obj_arg seed_o, b_lean_obj_arg in_obj) {
+  const char *exe = lean_string_cstr(exe_o), *seed_s = lean_string_cstr(seed_o);
+  if (bad_str(exe_o, exe) || bad_str(seed_o, seed_s)) return mk_err(EINVAL);
+  char dir[] = "/tmp/leanswe-reg-XXXXXX", p_in[64], p_out[64], p_err[64];
+  if (!mkdtemp(dir)) return mk_err(errno);
+  snprintf(p_in, sizeof p_in, "%s/in", dir);
+  snprintf(p_out, sizeof p_out, "%s/out", dir);
+  snprintf(p_err, sizeof p_err, "%s/err", dir);
+  int in_fd = -1, out_fd = -1, err_fd = -1, err = 0, st = 0, reaped = 0;
+  pid_t pid = -1;
+  buf_t ob[2] = { { 0 }, { 0 } };
+  do { in_fd = open(p_in, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); }
+  while (in_fd < 0 && errno == EINTR);
+  if (in_fd < 0) { err = errno; goto cleanup; }
+  const uint8_t *in_ptr = lean_sarray_cptr(in_obj);
+  size_t in_len = lean_sarray_size(in_obj), off = 0;
+  while (off < in_len) {
+    ssize_t put;
+    do { put = write(in_fd, in_ptr + off, in_len - off); } while (put < 0 && errno == EINTR);
+    if (put <= 0) { err = put < 0 ? errno : EIO; goto cleanup; }
+    off += (size_t)put;
+  }
+  close_fd(&in_fd);
+  do { in_fd = open(p_in, O_RDONLY | O_CLOEXEC); } while (in_fd < 0 && errno == EINTR);
+  if (in_fd < 0) { err = errno; goto cleanup; }
+  do { out_fd = open(p_out, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); }
+  while (out_fd < 0 && errno == EINTR);
+  if (out_fd < 0) { err = errno; goto cleanup; }
+  do { err_fd = open(p_err, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); }
+  while (err_fd < 0 && errno == EINTR);
+  if (err_fd < 0) { err = errno; goto cleanup; }
+  pid = spawn_stdio_child(exe, seed_s, "reg", in_fd, out_fd, err_fd);
+  if (pid < 0) { err = errno; goto cleanup; }
+  reap_child(pid, &reaped, &st, &err);
+  pid = -1;
+  if (err == 0 && (lseek(out_fd, 0, SEEK_SET) != 0 || lseek(err_fd, 0, SEEK_SET) != 0))
+    err = errno;
+  while (err == 0 && out_fd >= 0) err = drain_pipe(&out_fd, &ob[0], 0);
+  while (err == 0 && err_fd >= 0) err = drain_pipe(&err_fd, &ob[1], 0);
+cleanup:
+  reap_child(pid, &reaped, &st, &err);
+  close_fd(&in_fd); close_fd(&out_fd); close_fd(&err_fd);
+  unlink(p_in); unlink(p_out); unlink(p_err); rmdir(dir);
+  lean_obj_res ret = mk_run_res(err, st, &ob[0], &ob[1]);
+  free(ob[0].data); free(ob[1].data);
+  return ret;
+}
+
+#ifdef __linux__
+LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_closed_peer(
+    b_lean_obj_arg exe_o, b_lean_obj_arg seed_o, uint32_t mode) {
+  static const char *const mode_names[4] = {
+    "tcp_rst_read", "tcp_rst_write", "pty_master_read_closed_slave", "pty_slave_closed_master"
+  };
+  const char *exe = lean_string_cstr(exe_o), *seed_s = lean_string_cstr(seed_o);
+  if (bad_str(exe_o, exe) || bad_str(seed_o, seed_s) || mode > 3u) return mk_err(EINVAL);
+  int c = -1, a = -1, m = -1, s = -1, err = 0, st = 0, reaped = 0;
+  pid_t pid = -1;
+  if (mode <= 1u) {
+    if ((err = tcp_loopback_pair(0, &c, &a)) != 0) goto cleanup;
+    struct linger lg = { 1, 0 };
+    if (setsockopt(a, SOL_SOCKET, SO_LINGER, &lg, sizeof lg) != 0) { err = errno; goto cleanup; }
+    close_fd(&a);
+    int64_t end = mono_ms() + 2000;
+    for (;;) {
+      int64_t rem = end - mono_ms();
+      if (rem <= 0) { err = ETIMEDOUT; goto cleanup; }
+      struct pollfd pf = { c, 0, 0 };
+      int rc = poll(&pf, 1, (int)(rem > INT_MAX ? INT_MAX : rem));
+      if (rc < 0) { if (errno == EINTR) continue; err = errno; goto cleanup; }
+      if (rc == 0) { err = ETIMEDOUT; goto cleanup; }
+      if (pf.revents & POLLNVAL) { err = EBADF; goto cleanup; }
+      if (pf.revents & POLLERR) break;
+      sleep_ns(1000000L);
+    }
+    pid = spawn_stdio_child(exe, seed_s, mode_names[mode],
+        mode == 0u ? c : -1, mode == 1u ? c : -1, -1);
+    if (pid < 0) { err = errno; goto cleanup; }
+    close_fd(&c);
+  } else {
+    char slave_path[128];
+    if ((err = open_raw_pty(&m, &s, slave_path, sizeof slave_path)) != 0) goto cleanup;
+    if (mode == 2u) {
+      close_fd(&s);
+      pid = spawn_stdio_child(exe, seed_s, mode_names[mode], m, -1, -1);
+      if (pid < 0) { err = errno; goto cleanup; }
+      close_fd(&m);
+    } else {
+      close_fd(&m);
+      pid = spawn_stdio_child(exe, seed_s, mode_names[mode], s, s, -1);
+      if (pid < 0) { err = errno; goto cleanup; }
+      close_fd(&s);
+    }
+  }
+cleanup:
+  reap_child(pid, &reaped, &st, &err);
+  close_fd(&a); close_fd(&c); close_fd(&s); close_fd(&m);
+  return err ? mk_err(err) : lean_io_result_mk_ok(lean_box_uint32(exit_code(st)));
+}
+#else
+LEAN_EXPORT lean_obj_res leanswe_fuzz_stdio_run_closed_peer(
+    b_lean_obj_arg exe_o, b_lean_obj_arg seed_o, uint32_t mode) {
+  (void)exe_o; (void)seed_o; (void)mode;
   return mk_err(ENOTSUP);
 }
 #endif
