@@ -76,6 +76,22 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_process_set_rlim_stack_soft(b_lean_obj_arg
   return mk_err(e);
 }
 
+LEAN_EXPORT lean_obj_res leanswe_fuzz_process_set_rlim_core_zero(void) {
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_CORE, &rl) != 0) {
+    int e = errno;
+    return mk_err(e);
+  }
+  if (rl.rlim_cur == 0) return lean_io_result_mk_ok(lean_box(1));
+  rl.rlim_cur = 0;
+  if (setrlimit(RLIMIT_CORE, &rl) == 0) {
+    return lean_io_result_mk_ok(lean_box(1));
+  }
+  int e = errno;
+  if (e == EPERM || e == EINVAL) return lean_io_result_mk_ok(lean_box(0));
+  return mk_err(e);
+}
+
 LEAN_EXPORT lean_obj_res leanswe_fuzz_process_get_ids(void) {
   pid_t pid = getpid();
   pid_t pgid = getpgrp();

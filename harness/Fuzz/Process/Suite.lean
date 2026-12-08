@@ -42,6 +42,9 @@ private opaque rawGetRlimStack : IO (Option UInt64 × Option UInt64)
 @[extern "leanswe_fuzz_process_set_rlim_stack_soft"]
 private opaque rawSetRlimStackSoft (soft : @& Option UInt64) : IO Bool
 
+@[extern "leanswe_fuzz_process_set_rlim_core_zero"]
+private opaque rawSetRlimCoreZero : IO Bool
+
 @[extern "leanswe_fuzz_process_get_ids"]
 private opaque rawGetIds : IO (UInt64 × UInt64)
 
@@ -65,6 +68,24 @@ private def repPat (pat : ByteArray) (n : Nat) : ByteArray :=
 
 private def hasPfx (bs pfx : ByteArray) : Bool :=
   bs.size >= pfx.size && bs.extract 0 pfx.size == pfx
+
+private def hasShebangWs (bs : ByteArray) : Bool :=
+  bs.data.any fun c => c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d
+
+private def mkElfWithInterp (emLo emHi : UInt8) (pOff pFilesz : UInt64) (tail : ByteArray) :
+    ByteArray :=
+  let putU64 (buf : Array UInt8) (off : Nat) (v : UInt64) : Array UInt8 := Id.run do
+    let mut out := buf
+    for i in [:8] do
+      out := out.set! (off + i) (v >>> (i * 8).toUInt64).toUInt8
+    return out
+  let hdr := Array.replicate 120 (0 : UInt8)
+    |>.set! 0 0x7f |>.set! 1 0x45 |>.set! 2 0x4c |>.set! 3 0x46
+    |>.set! 4 0x02 |>.set! 5 0x01 |>.set! 6 0x01
+    |>.set! 16 2 |>.set! 18 emLo |>.set! 19 emHi |>.set! 20 1
+    |>.set! 32 64 |>.set! 52 64 |>.set! 54 56 |>.set! 56 1
+    |>.set! 64 3
+  ByteArray.mk (putU64 (putU64 hdr 72 pOff) 96 pFilesz) ++ tail
 
 private def assertTrue (tag : String) (ok : Bool) : IO Unit := do
   if !ok then throw (IO.userError s!"process fuzz failed ({tag})")
@@ -1119,6 +1140,8 @@ private structure RandFixtures where
   probe100 : ByteArray
   emptyExecFile : ByteArray
   corruptElfFile : ByteArray
+  zero64File : ByteArray
+  badInterpElfFile : ByteArray
   loopA : ByteArray
   probeLink : ByteArray
   symRegSlash : ByteArray
@@ -3812,6 +3835,72 @@ private def checkDirectedTimeout (probe : ByteArray) (oracle : ChildOracle)
 
   pure (env, tmoAliveFifo)
 
+private def checkDirectedExecFormats (probeBytes : ByteArray) (oracle : ChildOracle)
+    (tmpDir probeLink : ByteArray) (env0 : Env) :
+    IO (Env × ByteArray × ByteArray × ByteArray) := do
+  let elfPrefix : ByteArray := ⟨#[0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01]⟩
+  assertTrue "probe elf header" (probeBytes.size >= 20 && hasPfx probeBytes elfPrefix)
+  let emLo := probeBytes.get! 18
+  let emHi := probeBytes.get! 19
+  let eMachine := emLo.toNat + emHi.toNat * 256
+  assertTrue "probe elf machine" (eMachine == 62 || eMachine == 183)
+  let corruptElfFile := joinPath tmpDir (b "corrupt_elf")
+  let zero64File := joinPath tmpDir (b "zero64")
+  let badInterpElfFile := joinPath tmpDir (b "bad_interp_elf")
+  let corruptElfData := mkElfWithInterp emLo emHi 0x8000000000000000 2 ByteArray.empty
+  let zero64Data := repByte 0 64
+  let badInterpTail := zero64File.push 0
+  let badInterpElfData := mkElfWithInterp emLo emHi 120 badInterpTail.size.toUInt64 badInterpTail
+  assertTrue "corrupt elf differs from probe" (corruptElfData != probeBytes)
+  assertTrue "zero64 differs from probe" (zero64Data != probeBytes)
+  assertTrue "bad interp elf differs from probe" (badInterpElfData != probeBytes)
+  let mut env := env0
+  env ← trackWriteFile "write corrupt_elf" env corruptElfFile corruptElfData
+  env ← trackChmod "chmod corrupt_elf" env corruptElfFile 0o755
+  env ← trackWriteFile "write zero64" env zero64File zero64Data
+  env ← trackChmod "chmod zero64" env zero64File 0o755
+  env ← trackWriteFile "write bad_interp_elf" env badInterpElfFile badInterpElfData
+  env ← trackChmod "chmod bad_interp_elf" env badInterpElfFile 0o755
+  let corruptElfSpec : RunSpec := { program := corruptElfFile, env := some #[] }
+  let corruptElfOut ← run corruptElfSpec
+  assertTrue "corrupt elf notExecutable" (corruptElfOut matches .error .notExecutable)
+  expectStep "corrupt elf" oracle env corruptElfSpec corruptElfOut
+  let zero64Spec : RunSpec := { program := zero64File, env := some #[] }
+  let zero64Out ← run zero64Spec
+  assertTrue "zero64 notExecutable" (zero64Out matches .error .notExecutable)
+  expectStep "zero64" oracle env zero64Spec zero64Out
+  let badInterpElfSpec : RunSpec := { program := badInterpElfFile, env := some #[] }
+  let badInterpElfOut ← run badInterpElfSpec
+  assertTrue "bad interp elf notExecutable" (badInterpElfOut matches .error .notExecutable)
+  expectStep "bad interp elf" oracle env badInterpElfSpec badInterpElfOut
+  let shOkData := b "#!" ++ probeLink ++ b " args\n"
+  let shMissData := b "#!" ++ joinPath tmpDir (b "no_interp") ++ b "\n"
+  if shOkData.size <= 256 && !hasShebangWs tmpDir then
+    let shOkFile := joinPath tmpDir (b "sh_ok")
+    let shMissFile := joinPath tmpDir (b "sh_miss")
+    env ← trackWriteFile "write sh_ok" env shOkFile shOkData
+    env ← trackChmod "chmod sh_ok" env shOkFile 0o755
+    env ← trackWriteFile "write sh_miss" env shMissFile shMissData
+    env ← trackChmod "chmod sh_miss" env shMissFile 0o755
+    let shWant : RunResult := { emptyOk with stdout := renderNullArgs #[shOkFile, b "hi", b ""] }
+    let shOracle : ChildOracle := fun call =>
+      if !execCallValid call then
+        .exec fun _ _ => false
+      else
+        .exec
+          (fun r _ => call.programData == shOkData && r == shWant)
+          (if call.programData == shMissData then [.notFound] else [])
+    let shOkSpec : RunSpec := { program := shOkFile, args := #[b "hi", b ""], env := some #[] }
+    let shOkOut ← run shOkSpec
+    assertTrue "sh_ok ok" (shOkOut matches .ok _)
+    expectStep "sh_ok" shOracle env shOkSpec shOkOut
+    let shMissSpec : RunSpec := { program := shMissFile, env := some #[] }
+    let shMissOut ← run shMissSpec
+    assertTrue "sh_miss notFound" (shMissOut matches .error .notFound)
+    expectStep "sh_miss" shOracle env shMissSpec shMissOut
+    assertTrue "sh_miss rejectOracle" (!step rejectOracle env.1 env.2 shMissSpec shMissOut env.1)
+  pure (env, corruptElfFile, zero64File, badInterpElfFile)
+
 private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle : ChildOracle)
     (tmpDir noPermDir parentCwd : ByteArray) (env0 : Env) (dacMatch : Bool) :
     IO (Env × RandFixtures) := do
@@ -3826,7 +3915,6 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
   let probe010 := joinPath tmpDir (b "probe_010")
   let probe100 := joinPath tmpDir (b "probe_100")
   let emptyExecFile := joinPath tmpDir (b "empty_exec")
-  let corruptElfFile := joinPath tmpDir (b "corrupt_elf")
   let loopA := joinPath tmpDir (b "loop_a")
   let loopB := joinPath tmpDir (b "loop_b")
   let probeLink := joinPath tmpDir (b "probe_link")
@@ -3836,8 +3924,6 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
   let symMissing := joinPath tmpDir (b "sym_missing")
   let sinkFile := joinPath tmpDir (b "stdin_sink")
   let touchFile := joinPath tmpDir (b "touched")
-  let corruptElfData : ByteArray := ⟨#[0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]⟩
-  assertTrue "corrupt elf differs from probe" (corruptElfData != probeBytes)
 
   let canRestoreParent ← rawChdir parentCwd
   let mut env := env0
@@ -3872,8 +3958,6 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
   env ← trackChmod "chmod probe_100" env probe100 0o100
   env ← trackWriteFile "write empty_exec" env emptyExecFile ByteArray.empty
   env ← trackChmod "chmod empty_exec" env emptyExecFile 0o755
-  env ← trackWriteFile "write corrupt_elf" env corruptElfFile corruptElfData
-  env ← trackChmod "chmod corrupt_elf" env corruptElfFile 0o755
   env ← trackSymlink "symlink loopA" env loopB loopA
   env ← trackSymlink "symlink loopB" env loopA loopB
   env ← trackSymlink "symlink probeLink" env probe probeLink
@@ -3941,8 +4025,9 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
   expectStep "notDir prog" rejectOracle env notDirSpec (← run notDirSpec)
   let emptyExecSpec : RunSpec := { program := emptyExecFile }
   expectStep "empty +x" rejectOracle env emptyExecSpec (← run emptyExecSpec)
-  let corruptElfSpec : RunSpec := { program := corruptElfFile }
-  expectStep "corrupt elf" oracle env corruptElfSpec (← run corruptElfSpec)
+  let (envFmt, corruptElfFile, zero64File, badInterpElfFile) ←
+    checkDirectedExecFormats probeBytes oracle tmpDir probeLink env
+  env := envFmt
   let loopProgSpec : RunSpec := { program := loopA }
   expectStep "symlinkLoop prog" rejectOracle env loopProgSpec (← run loopProgSpec)
   let symRegProg : RunSpec := { program := symRegSlash }
@@ -4305,6 +4390,8 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
     probe100
     emptyExecFile
     corruptElfFile
+    zero64File
+    badInterpElfFile
     loopA
     probeLink
     symRegSlash
@@ -4325,12 +4412,21 @@ private def genNonNulBytes (len : Nat) (allowEq : Bool) : Gen ByteArray := do
     out := out.push (if !allowEq && v == 0x3d then 0x5f else v.toUInt8)
   return out
 
+private def genNonNulPayload (len : Nat) : Gen ByteArray := do
+  if len <= 64 then
+    genNonNulBytes len true
+  else
+    let patLen ← modifyGet (·.nextRange 1 64)
+    let pat ← genNonNulBytes patLen true
+    return repPat pat len
+
 private def genEnvKey : Gen ByteArray := do
   let k ← genNonNulBytes (← modifyGet (·.nextRange 1 20)) false
   return if hasPfx k (b "LD_") || hasPfx k (b "GLIBC_") then b "X" ++ k else k
 
 private def genEnvPairs : Gen (Array (ByteArray × ByteArray)) := do
-  let cnt ← modifyGet (·.nextRange 0 12)
+  let large ← modifyGet Rng.nextBool
+  let cnt ← modifyGet fun r => if large then r.nextRange 2 4 else r.nextRange 0 12
   let mut out : Array (ByteArray × ByteArray) := #[]
   let mut keys : Array ByteArray := #[]
   for _ in [:cnt] do
@@ -4341,8 +4437,8 @@ private def genEnvPairs : Gen (Array (ByteArray × ByteArray)) := do
       let nk ← genEnvKey
       keys := keys.push nk
       pure nk
-    let vlen ← modifyGet (·.nextRange 0 48)
-    let v ← genNonNulBytes vlen true
+    let vlen ← modifyGet fun r => if large then r.nextRange 4096 12288 else r.nextRange 0 48
+    let v ← genNonNulPayload vlen
     out := out.push (k, v)
   return out
 
@@ -4475,13 +4571,14 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
     expectStep s!"rand[{idx}] pwd" oracle env sp out (elapsedNs := elapsedNs)
     pure rng
   | 4 =>
-    let (ac, rng) := rng.nextRange 0 8
+    let (large, rng) := rng.nextBool
+    let (ac, rng) := if large then rng.nextRange 2 4 else rng.nextRange 0 8
     let (xs, rng) := (Id.run do
       let mut arr : Array ByteArray := #[]
       let mut cur := rng
       for _ in [:ac] do
-        let (l, r1) := cur.nextRange 0 24
-        let (a, r2) := (genNonNulBytes l true).run r1
+        let (l, r1) := if large then cur.nextRange 4096 12288 else cur.nextRange 0 24
+        let (a, r2) := (genNonNulPayload l).run r1
         arr := arr.push a
         cur := r2
       return (arr, cur))
@@ -4618,6 +4715,8 @@ private def runRandomStep (idx : Nat) (rng : Rng) (probe : ByteArray) (oracle : 
       (fx.probeLink, true),
       (fx.probe100, true),
       (fx.corruptElfFile, true),
+      (fx.zero64File, true),
+      (fx.badInterpElfFile, true),
       (b "/", false),
       (b "/tmp", false),
       (fx.tmpDir, false),
@@ -4717,6 +4816,8 @@ def rlimitProbeMain (args : List String) : IO UInt32 := do
     let target? ← parseRlimTarget targetStr
     let init ← initProbeEnv probeStr
     let (origSoft?, _) ← rawGetRlimStack
+    if !(← rawSetRlimCoreZero) then
+      IO.eprintln s!"process rlim note: target={targetStr} could not lower RLIMIT_CORE to 0"
     if !(← rawSetRlimStackSoft target?) then
       IO.eprintln s!"process rlim skip: target={targetStr} denied"
       return 77
@@ -4840,9 +4941,10 @@ def rlimitProbeMain (args : List String) : IO UInt32 := do
     pure 0
   | _ => throw (IO.userError s!"unexpected process rlimit probe args: {repr args}")
 
-private def runRlimSubprocessChecks (probeReal : System.FilePath) (pageSize : Nat) : IO Unit := do
+private def runRlimSubprocessChecks (probeReal : System.FilePath) (pageSize : Nat)
+    (cwd : Option System.FilePath) : IO Unit := do
   let helper := ((← IO.appDir) / "leanswe-process-rlimit").toString
-  let ping ← IO.Process.output { cmd := helper, args := #["ping"] }
+  let ping ← IO.Process.output { cmd := helper, args := #["ping"], cwd }
   assertTrue s!"process rlimit probe ping failed exit={ping.exitCode}: {fmtProcOut ping}"
     (ping.exitCode == 0)
   let (_, hard?) ← rawGetRlimStack
@@ -4869,7 +4971,7 @@ private def runRlimSubprocessChecks (probeReal : System.FilePath) (pageSize : Na
     | some h =>
       IO.eprintln s!"process rlim skip: target={label} exceeds hard={h}"
     | none =>
-      let res ← IO.Process.output { cmd := helper, args := #["check", probeReal.toString, label] }
+      let res ← IO.Process.output { cmd := helper, args := #["check", probeReal.toString, label], cwd }
       if res.exitCode == 77 then
         IO.eprintln s!"process rlim skip: target={label} ({fmtProcOut res})"
       else if res.exitCode != 0 then
@@ -4924,10 +5026,11 @@ private def runProcess (seed : UInt64) (steps : Nat) : IO Unit := do
         let (out, elapsedNs) ← runMaybeTimed sp
         expectStep s!"rand_inv[{idx}]" rejectOracle env sp out (elapsedNs := elapsedNs)
     assertTrue s!"sigalrm fired (hits={hits})" (hits > 0)
+    let rlimCwd? := (String.fromUTF8? tmpDir).map System.FilePath.mk
+    runRlimSubprocessChecks init.probeReal init.env.2.pageSize rlimCwd?
   finally
     discard <| LeanSwe.Io.Fs.chmod noPermDir 0o700
     rmtreeBestEffort tmpDir
-  runRlimSubprocessChecks init.probeReal init.env.2.pageSize
 
 def suite : FuzzSuite := { name := "process", run := runProcess }
 
