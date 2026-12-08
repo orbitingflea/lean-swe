@@ -13,7 +13,7 @@ _Static_assert(sizeof(size_t) >= sizeof(uint64_t), "64-bit size_t");
 _Static_assert((uint64_t)SSIZE_MAX >= RANDOM_BYTES_LIMIT, "64-bit ssize_t");
 
 static inline lean_obj_res mk_errno_err(int err) {
-    return lean_io_result_mk_error(lean_decode_io_error(err, NULL));
+    return lean_io_result_mk_error(lean_decode_io_error(err != 0 ? err : EIO, NULL));
 }
 
 LEAN_EXPORT lean_obj_res leanswe_random_bytes(b_lean_obj_arg n_obj) {

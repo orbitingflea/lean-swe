@@ -2070,12 +2070,13 @@ private def checkPureModel : IO Unit := do
     wNoPerm with fs := { wNoPerm.fs with locks := wNoPerm.fs.locks.insert dPath (.exclusive 1) }
   }
   let badSpec : RunSpec := { program := b "relative" }
-  assertTrue "pure unlocked==absent fwd" <|
-    step rejectOracle wNoPerm emNoPerm badSpec (.error .invalidInput) wExplicitUnlocked
-  assertTrue "pure unlocked==absent rev" <|
-    step rejectOracle wExplicitUnlocked emNoPerm badSpec (.error .invalidInput) wNoPerm
-  assertTrue "pure unlocked==absent preExec" <|
-    step rejectOracle wNoPerm emNoPerm { program := b "/bin/missing" }
+  assertTrue "pure explicit unlocked invalid" (!wExplicitUnlocked.fs.isValid)
+  assertTrue "pure unlocked!=absent fwd" <|
+    !step rejectOracle wNoPerm emNoPerm badSpec (.error .invalidInput) wExplicitUnlocked
+  assertTrue "pure unlocked!=absent rev" <|
+    !step rejectOracle wExplicitUnlocked emNoPerm badSpec (.error .invalidInput) wNoPerm
+  assertTrue "pure unlocked!=absent preExec" <|
+    !step rejectOracle wNoPerm emNoPerm { program := b "/bin/missing" }
       (.error .notFound) wExplicitUnlocked
   assertTrue "pure exclusive!=absent" <|
     !step rejectOracle wNoPerm emNoPerm badSpec (.error .invalidInput) wLocked
@@ -2387,6 +2388,14 @@ private def checkPureModel : IO Unit := do
     procs := { psColl with table := psColl.table.insert 5 { selfProc5 with pgid := 11 } }
   }
   assertTrue "pure externalStep rejects self.pgid change" (!World.externalStep wColl wBadPgid)
+  for (lbl, closedProc) in #[
+    ("stdin", { selfProc5 with stdin := { selfProc5.stdin with closed := true } }),
+    ("stdout", { selfProc5 with stdout := { selfProc5.stdout with closed := true } }),
+    ("stderr", { selfProc5 with stderr := { selfProc5.stderr with closed := true } })
+  ] do
+    let wClosed : World := { wColl with procs := { psColl with table := psColl.table.insert 5 closedProc } }
+    assertTrue s!"pure externalStep accepts closing {lbl}" (World.externalStep wColl wClosed)
+    assertTrue s!"pure externalStep rejects reopening {lbl}" (!World.externalStep wClosed wColl)
   assertTrue "pure ok rejects self.pgid change" <|
     !step okOracle wColl emFake { program := b "/bin/p" } (.ok okRes) wBadPgid cpid
   assertTrue "pure outputTooLarge rejects self.pgid change" <|
@@ -2676,8 +2685,8 @@ private def checkPureModel : IO Unit := do
     assertTrue s!"pure pre-exec {lbl} timedOut premature elapsed rejected" <|
       !step orc wNoPerm emCase sp (.error .timedOut) wNoPerm (elapsedNs := some 49_999_999)
     let sp0 := { sp with timeoutMs := some 0 }
-    assertTrue s!"pure pre-exec {lbl} some 0 accepts unlocked eq" <|
-      step orc wNoPerm emCase sp0 (.error .timedOut) wExplicitUnlocked (elapsedNs := some 0)
+    assertTrue s!"pure pre-exec {lbl} some 0 rejects explicit unlocked" <|
+      !step orc wNoPerm emCase sp0 (.error .timedOut) wExplicitUnlocked (elapsedNs := some 0)
     assertTrue s!"pure pre-exec {lbl} some 0 rejects mutated fs" <|
       !step orc wNoPerm emCase sp0 (.error .timedOut) envRecreated.1 (elapsedNs := some 0)
     assertTrue s!"pure pre-exec {lbl} some 0 rejects mutated lock" <|

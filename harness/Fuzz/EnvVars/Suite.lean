@@ -101,6 +101,18 @@ private def buildCase (seed : UInt64) (idx : Nat) : Array ByteArray × Array Byt
     (raw, qs)
   | _ => (genRandomCase.run (Rng.seed (seed ^^^ (idx.toUInt64 * 0x9e3779b97f4a7c15)))).1
 
+private def parseRawEntry (raw : ByteArray) : Option EnvEntry :=
+  if raw.data.contains 0 then none
+  else match raw.data.findIdx? (· == 0x3d) with
+    | none | some 0 => none
+    | some eq => some { key := raw.extract 0 eq, value := raw.extract (eq + 1) raw.size }
+
+private def parseRawEnv (raw : Array ByteArray) : Array EnvEntry :=
+  raw.filterMap parseRawEntry
+
+private def worldOfRawEnv (raw : Array ByteArray) : LeanSweProofs.World :=
+  { procs := ProcsState.single 0 { env := parseRawEnv raw } }
+
 private def check (tag : String) (w : LeanSweProofs.World) (op : Op) (out : Outcome) :
     IO LeanSweProofs.World :=
   match step w op out with

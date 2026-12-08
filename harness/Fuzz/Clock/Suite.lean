@@ -65,7 +65,7 @@ private def execStep (rs : RunState) (seed : UInt64) (label : String) (op : Op) 
   match op, out, wLo?, wHi? with
   | .nowWall, .wall w, some wLo, some wHi =>
     if wLo <= wHi && wHi - wLo <= 100_000_000 then
-      if w < wLo - 1_000_000 || w > wHi + 1_000_000 then
+      if w < wLo - 100_000 || w > wHi + 100_000 then
         throw <| IO.userError s!"seed={seed} {label}: wall mismatch w={w} ref=[{wLo}, {wHi}]"
       rs' := { rs' with wallChecked := rs'.wallChecked + 1 }
     else
@@ -81,20 +81,26 @@ private def runClock (seed : UInt64) (steps : Nat) : IO Unit := do
   (rs, _) ← execStep rs seed "edge_wall" .nowWall
   for ns in invalidSleeps do
     (rs, _) ← execStep rs seed s!"invalid_{ns}" (.sleep ns)
+  (rs, _) ← execStep rs seed "edge_sleep_0" (.sleep 0)
+  (rs, _) ← execStep rs seed "edge_sleep_1" (.sleep 1)
   let r0a ← IO.monoNanosNow
   let (rs1, o0) ← execStep rs seed "edge_mono0" .nowMono
   let r0b ← IO.monoNanosNow
-  let (rs2, _) ← execStep rs1 seed "edge_sleep_1s" (.sleep 1_000_000_000)
+  let (rs2a, _) ← execStep rs1 seed "edge_sleep_half_a" (.sleep 500_000_000)
+  let (rs2b, _) ← execStep rs2a seed "edge_sleep_half_b" (.sleep 500_000_000)
+  let (rs2, _) ← execStep rs2b seed "edge_sleep_half_c" (.sleep 500_000_000)
   let r1a ← IO.monoNanosNow
   let (rs3, o1) ← execStep rs2 seed "edge_mono1" .nowMono
   let r1b ← IO.monoNanosNow
   rs := rs3
   match o0, o1 with
   | .mono m0, .mono m1 =>
+    if !(r0a <= r0b && r0b <= r1a && r1a <= r1b) then
+      throw <| IO.userError s!"seed={seed}: non-monotonic ref clock [{r0a}, {r0b}, {r1a}, {r1b}]"
     let dm := m1 - m0
     let lo := r1a - r0b
     let hi := r1b - r0a
-    if dm * 2 < lo || dm > hi * 2 then
+    if dm + 1_000_000 < lo || dm > hi + 1_000_000 then
       throw <| IO.userError s!"seed={seed}: mono delta mismatch dm={dm} ref=[{lo}, {hi}]"
   | _, _ => throw <| IO.userError s!"seed={seed}: unexpected mono outcome"
   let eintrReq : UInt64 := 20_000_000

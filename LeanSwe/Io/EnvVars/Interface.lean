@@ -7,7 +7,7 @@ private opaque rawListEnv : BaseIO (Array (ByteArray × ByteArray))
 private opaque rawGetEnv (key : @& ByteArray) : BaseIO (Option ByteArray)
 
 /--
-Return valid `(key, value)` entries in order, split at the first `'='`; skips malformed ones.
+Return valid `(key, value)` entries in order, split at the first `'='`; skips entries without `'='` or with an empty key.
 
 In-process code, such as foreign C or standard library environment setters, must not mutate POSIX
 `environ` during the run. Mutation breaks the constant-environment model, and concurrent mutation
