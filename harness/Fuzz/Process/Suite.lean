@@ -8,6 +8,7 @@ import LeanSwe.Io.Process.Interface
 import LeanSweProofs.Io.Clock.Model
 import LeanSweProofs.Io.Fs.Model
 import LeanSweProofs.Io.Process.Model
+import LeanSweProofs.Io.Stdio.Model
 
 namespace Fuzz.Process
 
@@ -865,7 +866,9 @@ private def freshCreateTarget? (call : ExecCall) (raw : ByteArray) : Option AbsP
 private def execCallValid (call : ExecCall) : Bool :=
   let wCall : World := { fs := call.fs, procs := call.procs }
   let wChild : World := { fs := call.fs, procs := { call.procs with self := call.childPid } }
-  let wantChild : Proc := { cwd := call.childCwd, env := call.env, pgid := call.childPgid }
+  let wantChild : Proc :=
+    { cwd := call.childCwd, env := call.env, pgid := call.childPgid,
+      stdin := { unread := call.stdin, eof := true } }
   call.childPgid == call.childPid && call.childPid != call.procs.self &&
     call.procs.table.get? call.childPid == some wantChild &&
     wCall.isValid && call.host.isValid wCall && wChild.isValid && call.host.isValid wChild
@@ -1886,6 +1889,105 @@ private def checkPureModelTimeoutBounds (pOracle okOracle loadNotExec alwaysTime
         (.error .timedOut) wFake (elapsedNs := t15)
   checkPureModelMinOk pOracle okRes wNoPerm wFake emNoPerm emFake
 
+private def checkPureExecCallStdin (wNoPerm : World) (emNoPerm : ExecMeta)
+    (okRes : RunResult) : IO Unit := do
+  let parentIn : InStream := { unread := b "parent-in", eof := false, closed := true }
+  let parentOut : OutStream := { written := b "parent-out", closed := true }
+  let parentErr : OutStream := { written := b "parent-err", closed := false }
+  let wParent : World :=
+    match wNoPerm.procs.selfProc? with
+    | some p =>
+      let p' : Proc := { p with stdin := parentIn, stdout := parentOut, stderr := parentErr }
+      let tbl := wNoPerm.procs.table.insert wNoPerm.procs.self p'
+      { wNoPerm with procs := { wNoPerm.procs with table := tbl } }
+    | none => wNoPerm
+  checkValid "pure execCall stdin parent world" (wParent, emNoPerm)
+  let mkChild (call : ExecCall) : World :=
+    { fs := call.fs, procs := { call.procs with self := call.childPid } }
+  let withChildStdin (call : ExecCall) (s : InStream) : ExecCall :=
+    match call.procs.table.get? call.childPid with
+    | some p =>
+      let tbl := call.procs.table.insert call.childPid { p with stdin := s }
+      { call with procs := { call.procs with table := tbl } }
+    | none => call
+  let runCheck (stdin : ByteArray) (pred : ExecCall → Bool) : Bool :=
+    let o : ChildOracle := fun call =>
+      if execCallValid call && pred call then ExecPlan.exact okRes
+      else .exec fun _ _ => false
+    step o wParent emNoPerm { program := b "/bin/p", stdin } (.ok okRes) wParent
+  assertTrue "pure empty stdin reads eof and rejects nonempty or closed" <|
+    runCheck ByteArray.empty fun call =>
+      let wChild := mkChild call
+      (Stdio.Model.step wChild (.readStdin 0) (.read ByteArray.empty)).isSome &&
+        (Stdio.Model.step wChild (.readStdin 16) (.read ByteArray.empty)).isSome &&
+        (Stdio.Model.step wChild (.readStdin 0) (.read (b "a"))).isNone &&
+        (Stdio.Model.step wChild (.readStdin 16) (.read (b "a"))).isNone &&
+        (Stdio.Model.step wChild (.readStdin 0) .closed).isNone &&
+        (Stdio.Model.step wChild (.readStdin 16) .closed).isNone
+  assertTrue "pure nonempty stdin steps chunks then eof and rejects bad reads" <|
+    runCheck (b "abcdef") fun call =>
+      let wChild := mkChild call
+      let badStart :=
+        (Stdio.Model.step wChild (.readStdin 2) (.read (b "ac"))).isNone &&
+          (Stdio.Model.step wChild (.readStdin 4) (.read ByteArray.empty)).isNone &&
+          (Stdio.Model.step wChild (.readStdin 4) .closed).isNone
+      match Stdio.Model.step wChild (.readStdin 2) (.read (b "ab")) with
+      | none => false
+      | some w1 =>
+        let badMid :=
+          (Stdio.Model.step w1 (.readStdin 4) (.read (b "cdex"))).isNone &&
+            (Stdio.Model.step w1 (.readStdin 4) (.read ByteArray.empty)).isNone
+        let remOk :=
+          w1.isValid &&
+            w1.procs.selfProc?.map (·.stdin) == some { unread := b "cdef", eof := true }
+        match Stdio.Model.step w1 (.readStdin 10) (.read (b "cdef")) with
+        | none => false
+        | some w2 =>
+          badStart && badMid && remOk &&
+            (Stdio.Model.step w2 (.readStdin 4) (.read ByteArray.empty)).isSome &&
+            (Stdio.Model.step w2 (.readStdin 4) (.read (b "x"))).isNone
+  assertTrue "pure child stdout and stderr accept writes" <|
+    runCheck (b "abcdef") fun call =>
+      let wChild := mkChild call
+      match Stdio.Model.step wChild (.writeStdout (b "out")) .written with
+      | none => false
+      | some w1 =>
+        match Stdio.Model.step w1 (.writeStderr (b "err")) .written with
+        | none => false
+        | some w2 =>
+          w2.isValid &&
+            w2.procs.selfProc?.map (fun p => (p.stdout, p.stderr)) ==
+              some ({ written := b "out", closed := false },
+                { written := b "err", closed := false })
+  assertTrue "pure execCall preserves non-default parent streams" <|
+    runCheck (b "abcdef") fun call =>
+      match call.procs.selfProc? with
+      | some p => p.stdin == parentIn && p.stdout == parentOut && p.stderr == parentErr
+      | none => false
+  assertTrue "pure execCallValid rejects eof false and mismatched stdin unread" <|
+    runCheck ByteArray.empty (fun call =>
+      !execCallValid (withChildStdin call { unread := ByteArray.empty, eof := false }) &&
+        !execCallValid (withChildStdin call { unread := b "x", eof := true })) &&
+      runCheck (b "abcdef") (fun call =>
+        !execCallValid (withChildStdin call { unread := call.stdin, eof := false }) &&
+          !execCallValid (withChildStdin call { unread := b "abc", eof := true }))
+  assertTrue "pure externalStep stdin truncation allows eof after prefix read" <|
+    runCheck (b "abcdef") fun call =>
+      let wChild := mkChild call
+      match Stdio.Model.step wChild (.readStdin 2) (.read (b "ab")) with
+      | none => false
+      | some w1 =>
+        match w1.procs.selfProc? with
+        | none => false
+        | some p =>
+          let pTrunc : Proc :=
+            { p with stdin := { p.stdin with unread := ByteArray.empty, eof := true } }
+          let tbl := w1.procs.table.insert w1.procs.self pTrunc
+          let wTrunc : World := { w1 with procs := { w1.procs with table := tbl } }
+          World.externalStep w1 wTrunc &&
+            (Stdio.Model.step wTrunc (.readStdin 4) (.read ByteArray.empty)).isSome &&
+            (Stdio.Model.step wTrunc (.readStdin 4) (.read (b "c"))).isNone
+
 private def checkPureExecCallDeadCwds (dPath : AbsPath) (wNoPerm : World) (emNoPerm : ExecMeta)
     (envRecreated : Env) (emDead : ExecMeta) (okRes : RunResult) (okOracle : ChildOracle) :
     IO Unit := do
@@ -1963,6 +2065,7 @@ private def checkPureExecCallDeadCwds (dPath : AbsPath) (wNoPerm : World) (emNoP
   assertTrue "pure gap childPid 5 rejected" <|
     !step okOracle wGap emGap
       { program := b "/bin/p", cwd := some (b "/tmp") } (.ok okRes) wGap 5
+  checkPureExecCallStdin wNoPerm emNoPerm okRes
 
 private def checkPureSharedLocks (dPath : AbsPath) (wNoPerm : World) (emNoPerm : ExecMeta)
     (badSpec : RunSpec) : IO Unit := do
