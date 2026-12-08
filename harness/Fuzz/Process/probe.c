@@ -230,6 +230,69 @@ static int cmd_close_stdin_sleep(const char *ms_s) {
   return 0;
 }
 
+static int query_sig_state(int sig, const char **disp_out, int *blk_out, int *pnd_out) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  if (sigaction(sig, NULL, &sa) != 0) return -1;
+  if ((sa.sa_flags & SA_SIGINFO) != 0) {
+    *disp_out = "oth";
+  } else if (sa.sa_handler == SIG_DFL) {
+    *disp_out = "dfl";
+  } else if (sa.sa_handler == SIG_IGN) {
+    *disp_out = "ign";
+  } else {
+    *disp_out = "oth";
+  }
+  sigset_t cur;
+  sigemptyset(&cur);
+  if (sigprocmask(SIG_BLOCK, NULL, &cur) != 0) return -1;
+  int blk = sigismember(&cur, sig);
+  if (blk < 0) return -1;
+  sigset_t pnd;
+  sigemptyset(&pnd);
+  if (sigpending(&pnd) != 0) return -1;
+  int pnd_flag = sigismember(&pnd, sig);
+  if (pnd_flag < 0) return -1;
+  *blk_out = blk ? 1 : 0;
+  *pnd_out = pnd_flag ? 1 : 0;
+  return 0;
+}
+
+static int cmd_sigstate(void) {
+  const char *pd = NULL;
+  const char *ud = NULL;
+  int pb = 0;
+  int pp = 0;
+  int ub = 0;
+  int up = 0;
+  if (query_sig_state(SIGPIPE, &pd, &pb, &pp) != 0) return 3;
+  if (query_sig_state(SIGUSR1, &ud, &ub, &up) != 0) return 3;
+  char buf[80];
+  int n = snprintf(buf, sizeof(buf), "pipe=%s,%d,%d usr1=%s,%d,%d",
+                   pd, pb, pp, ud, ub, up);
+  if (n != 25) return 3;
+  return write_all(STDOUT_FILENO, buf, (size_t)n) == 0 ? 0 : 3;
+}
+
+static int cmd_read_close_stdin(const char *n_s) {
+  uint64_t rem = 0;
+  if (!parse_u64(n_s, &rem)) return 2;
+  uint8_t buf[PROBE_BUF_SIZE];
+  while (rem > 0u) {
+    size_t chunk = rem < (uint64_t)sizeof(buf) ? (size_t)rem : sizeof(buf);
+    ssize_t got = read(STDIN_FILENO, buf, chunk);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      return 3;
+    }
+    if (got == 0) break;
+    if ((size_t)got > chunk) return 3;
+    rem -= (uint64_t)got;
+  }
+  (void)close(STDIN_FILENO);
+  return 0;
+}
+
 static int cmd_close_io_sleep(const char *ms_s) {
   uint64_t ms = 0;
   if (!parse_u64(ms_s, &ms)) return 2;
@@ -704,6 +767,10 @@ int main(int argc, char **argv) {
     return (int)code;
   }
   if (strcmp(cmd, "sig") == 0 && argc == 3) return cmd_sig(argv[2]);
+  if (strcmp(cmd, "sigstate") == 0 && argc == 2) return cmd_sigstate();
+  if (strcmp(cmd, "read_close_stdin") == 0 && argc == 3) {
+    return cmd_read_close_stdin(argv[2]);
+  }
   if (strcmp(cmd, "close_stdin_sleep") == 0 && argc == 3) {
     return cmd_close_stdin_sleep(argv[2]);
   }

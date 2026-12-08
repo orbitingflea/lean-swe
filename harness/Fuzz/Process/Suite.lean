@@ -54,6 +54,15 @@ private opaque rawChildState (pid : UInt64) : IO UInt8
 @[extern "leanswe_fuzz_process_fifo_no_writer"]
 private opaque rawFifoNoWriter (fd : UInt32) : IO Bool
 
+@[extern "leanswe_fuzz_exec_env"]
+private opaque rawExecEnv (exe seed idx : @& String) (envp : @& Array ByteArray) : IO UInt32
+
+@[extern "leanswe_fuzz_process_set_sig"]
+private opaque rawSetSig (sigKind disp blocked pending : UInt32) : IO Unit
+
+@[extern "leanswe_fuzz_process_get_sig"]
+private opaque rawGetSig (sigKind : UInt32) : IO (Prod UInt32 UInt32)
+
 private abbrev Gen := StateM Rng
 private abbrev Env := World × ExecMeta
 
@@ -850,6 +859,27 @@ private def execCallValid (call : ExecCall) : Bool :=
 private def sleepMinNs (ms : Nat) : Nat :=
   min (ms * 1000000) Clock.sleepNanosLimit
 
+private def isSigDispTok (bs : ByteArray) : Bool :=
+  bs == b "dfl" || bs == b "ign" || bs == b "oth"
+
+private def isBitByte (c : UInt8) : Bool :=
+  c == 0x30 || c == 0x31
+
+private def isSigStateOut (bs : ByteArray) : Bool :=
+  bs.size == 25 &&
+    bs.extract 0 5 == b "pipe=" &&
+    isSigDispTok (bs.extract 5 8) &&
+    bs.get! 8 == 0x2c &&
+    isBitByte (bs.get! 9) &&
+    bs.get! 10 == 0x2c &&
+    isBitByte (bs.get! 11) &&
+    bs.extract 12 18 == b " usr1=" &&
+    isSigDispTok (bs.extract 18 21) &&
+    bs.get! 21 == 0x2c &&
+    isBitByte (bs.get! 22) &&
+    bs.get! 23 == 0x2c &&
+    isBitByte (bs.get! 24)
+
 private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
   if !execCallValid call then
     .exec fun _ _ => false
@@ -917,6 +947,23 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
             ExecPlan.exact { emptyOk with status := .signaled s.toUInt32 }
           else
             .exec fun _ _ => false
+        | none => ExecPlan.exact exitTwo
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "sigstate" then
+      if call.args.size == 1 then
+        .exec
+          (fun r _ => r.status == .exited 0 && r.stderr.isEmpty && isSigStateOut r.stdout)
+          []
+          (acceptTooLarge := fun cap _ => cap < 25)
+          (acceptTimedOut := fun _ => true)
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "read_close_stdin" then
+      if call.args.size == 2 then
+        match parseU64Bytes? call.args[1]! with
+        | some _ =>
+          ExecPlan.exact emptyOk (if call.stdin.size <= 2097152 then some 0 else none)
         | none => ExecPlan.exact exitTwo
       else
         ExecPlan.exact exitTwo
@@ -4756,7 +4803,8 @@ private structure ProbeInit where
   probeBytes : ByteArray
   parentCwd : ByteArray
 
-private def initProbeEnv (probePath : System.FilePath) : IO ProbeInit := do
+private def initProbeEnv (probePath : System.FilePath)
+    (envOverride? : Option (Array EnvEntry) := none) : IO ProbeInit := do
   let (euid, egid, grpArr) ← rawGetCreds
   let groups := grpArr.foldl (init := ({} : Std.HashSet UInt32)) (·.insert ·)
   let protectedSymlinks := (← readSysctl "protected_symlinks" 1) == 1
@@ -4771,12 +4819,14 @@ private def initProbeEnv (probePath : System.FilePath) : IO ProbeInit := do
   let parentCwd ← fsOk "parent cwd" LeanSwe.Io.Fs.cwd
   let parentAbs ← requireCanonical "parent cwd" parentCwd
   let (parentPid, parentPgid) ← rawGetIds
-  let inhEnv ← LeanSwe.Io.EnvVars.listEnv
+  let selfEnv ← match envOverride? with
+    | some es => pure es
+    | none => pure <| (← LeanSwe.Io.EnvVars.listEnv).map fun (k, v) => ⟨k, v⟩
   let wInit : World := {
     fs := FsState.empty
     procs := ProcsState.single parentPid.toNat {
       cwd := parentAbs
-      env := inhEnv.map fun (k, v) => ⟨k, v⟩
+      env := selfEnv
       pgid := parentPgid.toNat
     }
   }
@@ -4808,6 +4858,138 @@ private def fmtRlimTarget : Option Nat → String
 private def fmtProcOut (out : IO.Process.Output) : String :=
   let parts := [out.stderr.trimAscii.toString, out.stdout.trimAscii.toString].filter (!·.isEmpty)
   if parts.isEmpty then "(no output)" else " ".intercalate parts
+
+private structure SigModeSpec where
+  name : String
+  pipeDisp : UInt32
+  pipeBlk : UInt32
+  pipePnd : UInt32
+  pipeState : UInt32
+  usr1Disp : UInt32
+  usr1Blk : UInt32
+  usr1Pnd : UInt32
+  usr1State : UInt32
+  wantChild : ByteArray
+
+private def sigModes : List SigModeSpec := [
+  { name := "ign",
+    pipeDisp := 1, pipeBlk := 0, pipePnd := 0, pipeState := 1,
+    usr1Disp := 0, usr1Blk := 0, usr1Pnd := 0, usr1State := 0,
+    wantChild := b "pipe=ign,0,0 usr1=dfl,0,0" },
+  { name := "ign_blk",
+    pipeDisp := 1, pipeBlk := 1, pipePnd := 0, pipeState := 5,
+    usr1Disp := 1, usr1Blk := 0, usr1Pnd := 0, usr1State := 1,
+    wantChild := b "pipe=ign,1,0 usr1=ign,0,0" },
+  { name := "dfl",
+    pipeDisp := 0, pipeBlk := 0, pipePnd := 0, pipeState := 0,
+    usr1Disp := 0, usr1Blk := 1, usr1Pnd := 0, usr1State := 4,
+    wantChild := b "pipe=dfl,0,0 usr1=dfl,1,0" },
+  { name := "caught",
+    pipeDisp := 2, pipeBlk := 0, pipePnd := 0, pipeState := 2,
+    usr1Disp := 1, usr1Blk := 1, usr1Pnd := 0, usr1State := 5,
+    wantChild := b "pipe=dfl,0,0 usr1=ign,1,0" },
+  { name := "blk_clean",
+    pipeDisp := 0, pipeBlk := 1, pipePnd := 0, pipeState := 4,
+    usr1Disp := 2, usr1Blk := 1, usr1Pnd := 1, usr1State := 14,
+    wantChild := b "pipe=dfl,1,0 usr1=dfl,1,0" },
+  { name := "blk_pending",
+    pipeDisp := 0, pipeBlk := 1, pipePnd := 1, pipeState := 12,
+    usr1Disp := 2, usr1Blk := 0, usr1Pnd := 0, usr1State := 2,
+    wantChild := b "pipe=dfl,1,0 usr1=dfl,0,0" }
+]
+
+private def assertSigMode (tag : String) (m : SigModeSpec) : IO Unit := do
+  let pipeGot ← rawGetSig 0
+  assertTrue s!"{tag}: SIGPIPE expected=({m.pipeState}, 0) got={repr pipeGot}"
+    (pipeGot == (m.pipeState, 0))
+  let usr1Got ← rawGetSig 1
+  assertTrue s!"{tag}: SIGUSR1 expected=({m.usr1State}, 0) got={repr usr1Got}"
+    (usr1Got == (m.usr1State, 0))
+
+private def runEnvInheritCheck (tag probeStr : String) (wantEnv : Array EnvEntry) : IO UInt32 := do
+  let init ← initProbeEnv probeStr (envOverride? := some wantEnv)
+  let spec : RunSpec := { program := init.probe, args := #[b "env"], env := none }
+  assertTrue s!"{tag}: not mayBeTooBig" (!mayBeTooBig init.env.2 spec wantEnv)
+  let out ← run spec
+  assertTrue s!"{tag}: ok" (out matches .ok _)
+  expectStep tag (probeOracle init.probeBytes) init.env spec out
+  pure 0
+
+private def runSigModeCheck (probeStr modeName : String) : IO UInt32 := do
+  let some m := sigModes.find? (·.name == modeName)
+    | throw (IO.userError s!"unknown process sig mode: {modeName}")
+  let init ← initProbeEnv probeStr
+  let probe := init.probe
+  let oracle := probeOracle init.probeBytes
+  let env := init.env
+  let ps := env.2.pageSize
+  let stdinSz := max 262144 (20 * ps)
+  let bigStdin := repByte 0x5a stdinSz
+  try
+    rawSetSig 0 m.pipeDisp m.pipeBlk m.pipePnd
+    try
+      rawSetSig 1 m.usr1Disp m.usr1Blk m.usr1Pnd
+      assertSigMode s!"sig {m.name} init" m
+      for (lbl, st) in [("empty", ByteArray.empty), ("4096", repByte 0x41 4096)] do
+        let sp : RunSpec := { program := probe, args := #[b "sigstate"], env := some #[], stdin := st }
+        let out ← run sp
+        assertSigMode s!"sig {m.name} sigstate {lbl}" m
+        expectStep s!"sig {m.name} sigstate {lbl}" oracle env sp out
+        match out with
+        | .ok r =>
+          assertTrue s!"sig {m.name} sigstate {lbl}: stdout={repr r.stdout.data}"
+            (r.stdout == m.wantChild)
+        | .error e =>
+          throw (IO.userError s!"sig {m.name} sigstate {lbl}: unexpected error {repr e}")
+      let closeSpec : RunSpec := {
+        program := probe
+        args := #[b "close_stdin_sleep", b "10"]
+        env := some #[]
+        stdin := bigStdin
+      }
+      let (closeOut, closeDt) ← runTimed closeSpec
+      assertSigMode s!"sig {m.name} close_stdin_sleep 10" m
+      expectStep s!"sig {m.name} close_stdin_sleep 10" oracle env closeSpec closeOut
+        (elapsedNs := some closeDt)
+      assertEmptyOk s!"sig {m.name} close_stdin_sleep 10" closeOut
+      let readSpec : RunSpec := {
+        program := probe
+        args := #[b "read_close_stdin", b (toString ps)]
+        env := some #[]
+        stdin := bigStdin
+      }
+      for idx in [:64] do
+        let out ← run readSpec
+        assertSigMode s!"sig {m.name} read_close_stdin[{idx}]" m
+        expectStep s!"sig {m.name} read_close_stdin[{idx}]" oracle env readSpec out
+        assertEmptyOk s!"sig {m.name} read_close_stdin[{idx}]" out
+      for tms in ([50, 0] : List UInt64) do
+        let toSpec : RunSpec := {
+          program := probe
+          args := #[b "close_stdin_sleep", b "30000"]
+          env := some #[]
+          stdin := bigStdin
+          timeoutMs := some tms
+        }
+        let (toOut, toDt) ← runTimed toSpec
+        assertSigMode s!"sig {m.name} timeout {tms}" m
+        expectStep s!"sig {m.name} timeout {tms}" oracle env toSpec toOut
+          (elapsedNs := some toDt)
+      let capSpec : RunSpec := {
+        program := probe
+        args := #[b "echo"]
+        env := some #[]
+        stdin := bigStdin
+        maxOutputBytes := some 16
+      }
+      let capOut ← run capSpec
+      assertSigMode s!"sig {m.name} echo cap16" m
+      expectStep s!"sig {m.name} echo cap16" oracle env capSpec capOut
+    finally
+      rawSetSig 1 0 0 0
+  finally
+    rawSetSig 0 1 0 0
+  pure 0
 
 def rlimitProbeMain (args : List String) : IO UInt32 := do
   match args with
@@ -4939,7 +5121,71 @@ def rlimitProbeMain (args : List String) : IO UInt32 := do
     finally
       discard <| rawSetRlimStackSoft origSoft?
     pure 0
+  | ["env_inherit:empty", probeStr] =>
+    runEnvInheritCheck "env_inherit:empty" probeStr #[]
+  | ["env_inherit:malformed", probeStr] =>
+    runEnvInheritCheck "env_inherit:malformed" probeStr #[]
+  | ["env_inherit:mixed", probeStr] =>
+    runEnvInheritCheck "env_inherit:mixed" probeStr #[
+      ⟨b "ALPHA", b "one"⟩,
+      ⟨b "EMPTY", ByteArray.empty⟩,
+      ⟨b "MULTI", b "a=b=c"⟩,
+      ⟨b "DUP", b "first"⟩,
+      ⟨ByteArray.mk #[0x80, 0xfe], ByteArray.mk #[0xff, 0x01, 0x7f]⟩,
+      ⟨b "DUP", b "second"⟩,
+      ⟨b "EQVAL", b "="⟩
+    ]
+  | ["sigmode", probeStr, modeName] =>
+    runSigModeCheck probeStr modeName
   | _ => throw (IO.userError s!"unexpected process rlimit probe args: {repr args}")
+
+private def runEnvInheritSubprocessChecks (helper : String) (probeReal : System.FilePath)
+    (cwd : Option System.FilePath) : IO Unit := do
+  let cases : List (String × Array ByteArray) := [
+    ("env_inherit:empty", #[]),
+    ("env_inherit:malformed", #[
+      b "",
+      b "NOEQ",
+      b "=",
+      b "=orphan",
+      b "=a=b",
+      ByteArray.mk #[0x80, 0xfe],
+      ByteArray.mk #[0x3d, 0xff, 0x01]
+    ]),
+    ("env_inherit:mixed", #[
+      b "",
+      b "ALPHA=one",
+      b "NOEQ",
+      b "EMPTY=",
+      b "=",
+      b "MULTI=a=b=c",
+      b "=leading",
+      b "DUP=first",
+      b "=x=y",
+      ByteArray.mk #[0x80, 0xfe, 0x3d, 0xff, 0x01, 0x7f],
+      ByteArray.mk #[0x80, 0xfe],
+      b "DUP=second",
+      b "EQVAL==",
+      b "=trailing"
+    ])
+  ]
+  for (tag, envp) in cases do
+    let code ← rawExecEnv helper tag probeReal.toString envp
+    assertTrue s!"process {tag} failed exit={code}" (code == 0)
+  let bad ← IO.Process.output { cmd := helper, args := #["env_inherit:unknown", probeReal.toString], cwd }
+  assertTrue s!"process env_inherit:unknown expected non-zero exit, got 0: {fmtProcOut bad}"
+    (bad.exitCode != 0)
+
+private def runSigModeSubprocessChecks (helper : String) (probeReal : System.FilePath)
+    (cwd : Option System.FilePath) : IO Unit := do
+  for m in sigModes do
+    let res ← IO.Process.output {
+      cmd := helper
+      args := #["sigmode", probeReal.toString, m.name]
+      cwd
+    }
+    if res.exitCode != 0 then
+      throw (IO.userError s!"process sigmode failed mode={m.name} exit={res.exitCode}: {fmtProcOut res}")
 
 private def runRlimSubprocessChecks (probeReal : System.FilePath) (pageSize : Nat)
     (cwd : Option System.FilePath) : IO Unit := do
@@ -4976,6 +5222,8 @@ private def runRlimSubprocessChecks (probeReal : System.FilePath) (pageSize : Na
         IO.eprintln s!"process rlim skip: target={label} ({fmtProcOut res})"
       else if res.exitCode != 0 then
         throw (IO.userError s!"process rlim probe failed target={label} exit={res.exitCode}: {fmtProcOut res}")
+  runEnvInheritSubprocessChecks helper probeReal cwd
+  runSigModeSubprocessChecks helper probeReal cwd
 
 private def runProcess (seed : UInt64) (steps : Nat) : IO Unit := do
   checkPureModel
