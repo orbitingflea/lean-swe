@@ -64,7 +64,7 @@ def k256 : Nat → UInt32
   | 60 => 0x90befffa | 61 => 0xa4506ceb | 62 => 0xbef9a3f7 | 63 => 0xc67178f2
   | _ => 0
 
-@[inline] def rotr32 (x n : UInt32) : UInt32 :=
+@[inline] private def rotr32 (x n : UInt32) : UInt32 :=
   (x >>> n) ||| (x <<< (32 - n))
 
 @[inline] def ch32 (x y z : UInt32) : UInt32 :=
@@ -178,7 +178,7 @@ def k512 : Nat → UInt64
   | 78 => 0x5fcb6fab3ad6faec | 79 => 0x6c44198c4a475817
   | _ => 0
 
-@[inline] def rotr64 (x n : UInt64) : UInt64 :=
+@[inline] private def rotr64 (x n : UInt64) : UInt64 :=
   (x >>> n) ||| (x <<< (64 - n))
 
 @[inline] def ch64 (x y z : UInt64) : UInt64 :=
@@ -254,7 +254,7 @@ def sha512State (msg : ByteArray) : State512 :=
   if rem < 112 then st2
   else compressBlockFn512 st2 (fun j => tailByte512 msg tailBase rem padLen hi lo (128 + j))
 
-def stateToDigest512 (s : State512) : Digest :=
+private def stateToDigest512 (s : State512) : Digest :=
   .sha512 s.h0 s.h1 s.h2 s.h3 s.h4 s.h5 s.h6 s.h7
 
 def sha512 (msg : ByteArray) : Digest :=
@@ -266,7 +266,7 @@ def sha512 (msg : ByteArray) : Digest :=
 @[inline] def u64Byte (w shift : UInt64) : UInt8 :=
   (w >>> shift).toUInt8
 
-def wordsToBytes32 (h0 h1 h2 h3 h4 h5 h6 h7 : UInt32) : ByteArray :=
+private def wordsToBytes32 (h0 h1 h2 h3 h4 h5 h6 h7 : UInt32) : ByteArray :=
   ByteArray.mk #[
     u32Byte h0 24, u32Byte h0 16, u32Byte h0 8, u32Byte h0 0,
     u32Byte h1 24, u32Byte h1 16, u32Byte h1 8, u32Byte h1 0,
@@ -277,7 +277,7 @@ def wordsToBytes32 (h0 h1 h2 h3 h4 h5 h6 h7 : UInt32) : ByteArray :=
     u32Byte h6 24, u32Byte h6 16, u32Byte h6 8, u32Byte h6 0,
     u32Byte h7 24, u32Byte h7 16, u32Byte h7 8, u32Byte h7 0]
 
-def wordsToBytes64 (h0 h1 h2 h3 h4 h5 h6 h7 : UInt64) : ByteArray :=
+private def wordsToBytes64 (h0 h1 h2 h3 h4 h5 h6 h7 : UInt64) : ByteArray :=
   ByteArray.mk #[
     u64Byte h0 56, u64Byte h0 48, u64Byte h0 40, u64Byte h0 32,
     u64Byte h0 24, u64Byte h0 16, u64Byte h0 8, u64Byte h0 0,
