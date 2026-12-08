@@ -40,12 +40,8 @@ private def lockEq : LockState → LockState → Bool
   | .exclusive a, .exclusive b => a == b
   | _, _ => false
 
-private def locksEq (a b : FsState) : Bool :=
-  a.locks.fold (init := true) (fun acc p _ => acc && lockEq (a.lockAt p) (b.lockAt p)) &&
-    b.locks.fold (init := true) (fun acc p _ => acc && lockEq (a.lockAt p) (b.lockAt p))
-
 private def fsEq (a b : FsState) : Bool :=
-  mapEq (· == ·) a.nodes b.nodes && locksEq a b
+  mapEq (· == ·) a.nodes b.nodes && mapEq lockEq a.locks b.locks
 
 private def worldEq (w w' : World) : Bool :=
   fsEq w.fs w'.fs && w.procs.self == w'.procs.self && mapEq (· == ·) w.procs.table w'.procs.table
@@ -254,22 +250,19 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
       if !validateSpec spec then
         acceptErr [.invalidInput]
       else
-        let chdirRes : Except (List ProcessError) (AbsPath × ExecMeta × List ProcessError) :=
+        let chdirRes : Except (List ProcessError) (AbsPath × Bool × List ProcessError) :=
           match spec.cwd with
-          | none => .ok (self.cwd, em, [])
+          | none => .ok (self.cwd, em.fs.deadCwds.contains w.procs.self, [])
           | some raw =>
             match resolveFollow w em.fs raw with
             | .fail allowed => .error allowed
             | .ok target _ may =>
               match Fs.Model.expectDir w em.fs target with
               | .err e => .error (failWith [e] may)
-              | .ok _ =>
-                .ok (target,
-                  { em with fs := { em.fs with deadCwds := em.fs.deadCwds.erase w.procs.self } },
-                  may)
+              | .ok _ => .ok (target, false, may)
         match chdirRes with
         | .error allowed => acceptErr allowed true
-        | .ok (childCwd, childHost, may1) =>
+        | .ok (childCwd, childDeadCwd, may1) =>
           let effEnv := effectiveEnv self spec
           let bigMay : List ProcessError :=
             if mayBeTooBig em spec effEnv then [.invalidInput] else []
@@ -290,9 +283,12 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                 else if data.isEmpty then
                   acceptErr (pushErr mayExec .notExecutable) true
                 else
+                  let childDeadCwds :=
+                    if childDeadCwd then em.fs.deadCwds.insert childPid else em.fs.deadCwds
+                  let childProc : Proc := { cwd := childCwd, env := effEnv, pgid := childPid }
                   let call : ExecCall := {
                     fs := w.fs
-                    host := childHost
+                    host := { em with fs := { em.fs with deadCwds := childDeadCwds } }
                     resolvedProgram := target
                     programData := data
                     childCwd
@@ -300,7 +296,7 @@ def step (oracle : ChildOracle) (w : World) (em : ExecMeta) (spec : RunSpec)
                     args := spec.args
                     env := effEnv
                     stdin := spec.stdin
-                    procs := w.procs
+                    procs := { w.procs with table := w.procs.table.insert childPid childProc }
                     childPid
                     childPgid := childPid
                   }
