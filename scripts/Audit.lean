@@ -704,8 +704,10 @@ def isAllowedCrossMod (pkgs : Array Name) (manifest : HashMap Name PkgEntry)
       let topProof :=
         let rem := t.components.drop pt.components.length
         t.getRoot == `LeanSweProofs && (rem == [`Proofs] || rem == [`Properties])
-      if forConstRef && t.getRoot == `LeanSwe && rt == .types then (transDeps.get? pm).any (·.contains pt)
-      else if !(manifest.get? pm).any (·.deps.contains pt) then false
+      let depOk :=
+        if forConstRef && (l1Pub || l2Mod) then (transDeps.get? pm).any (·.contains pt)
+        else (manifest.get? pm).any (·.deps.contains pt)
+      if !depOk then false
       else if m.getRoot == `LeanSwe then l1Pub
       else match rm with
         | .model => (t.getRoot == `LeanSwe && rt == .types) || l2Mod
@@ -758,7 +760,7 @@ def checkLayers (env : Environment) (builtin : SearchPath) (manifest : HashMap N
             if pm != pt then
               if !(manifest.getD pm {}).extBoundary && (manifest.getD pt {}).extBoundary then
                 emit s!"FORBIDDEN_PURE_TO_IO_IMPORT: {m} -> {t}"
-              else if !(transDeps.get? pm).any (·.contains pt) then
+              else if !(manifest.get? pm).any (·.deps.contains pt) then
                 emit s!"UNDECLARED_CROSS_DEP: {m} -> {t} ({pt} not in {pm} deps)"
               else emitIf (!isAllowedCrossMod pkgs manifest transDeps false m t) s!"FORBIDDEN_CROSS_IMPORT: {m} -> {t}"
           | none, _ => emitIf (!isAllowedCrossMod pkgs manifest transDeps false m t) s!"FORBIDDEN_WORLD_IMPORT: {m} -> {t}"
