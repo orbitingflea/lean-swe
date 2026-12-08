@@ -63,6 +63,12 @@ private opaque rawSetSig (sigKind disp blocked pending : UInt32) : IO Unit
 @[extern "leanswe_fuzz_process_get_sig"]
 private opaque rawGetSig (sigKind : UInt32) : IO (Prod UInt32 UInt32)
 
+@[extern "leanswe_fuzz_process_start_epipe_trap"]
+private opaque rawStartEpipeTrap : IO Unit
+
+@[extern "leanswe_fuzz_process_stop_epipe_trap"]
+private opaque rawStopEpipeTrap : IO UInt32
+
 private abbrev Gen := StateM Rng
 private abbrev Env := World × ExecMeta
 
@@ -957,14 +963,6 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
           []
           (acceptTooLarge := fun cap _ => cap < 25)
           (acceptTimedOut := fun _ => true)
-      else
-        ExecPlan.exact exitTwo
-    else if cmd == b "read_close_stdin" then
-      if call.args.size == 2 then
-        match parseU64Bytes? call.args[1]! with
-        | some _ =>
-          ExecPlan.exact emptyOk (if call.stdin.size <= 2097152 then some 0 else none)
-        | none => ExecPlan.exact exitTwo
       else
         ExecPlan.exact exitTwo
     else if cmd == b "close_stdin_sleep" then
@@ -4915,6 +4913,16 @@ private def runEnvInheritCheck (tag probeStr : String) (wantEnv : Array EnvEntry
   expectStep tag (probeOracle init.probeBytes) init.env spec out
   pure 0
 
+private def withEpipeTrap {α : Type} (act : IO α) : IO (α × UInt32) := do
+  rawStartEpipeTrap
+  try
+    let res ← act
+    let hits ← rawStopEpipeTrap
+    pure (res, hits)
+  catch e =>
+    try discard rawStopEpipeTrap catch _ => pure ()
+    throw e
+
 private def runSigModeCheck (probeStr modeName : String) : IO UInt32 := do
   let some m := sigModes.find? (·.name == modeName)
     | throw (IO.userError s!"unknown process sig mode: {modeName}")
@@ -4952,17 +4960,12 @@ private def runSigModeCheck (probeStr modeName : String) : IO UInt32 := do
       expectStep s!"sig {m.name} close_stdin_sleep 10" oracle env closeSpec closeOut
         (elapsedNs := some closeDt)
       assertEmptyOk s!"sig {m.name} close_stdin_sleep 10" closeOut
-      let readSpec : RunSpec := {
-        program := probe
-        args := #[b "read_close_stdin", b (toString ps)]
-        env := some #[]
-        stdin := bigStdin
-      }
-      for idx in [:64] do
-        let out ← run readSpec
-        assertSigMode s!"sig {m.name} read_close_stdin[{idx}]" m
-        expectStep s!"sig {m.name} read_close_stdin[{idx}]" oracle env readSpec out
-        assertEmptyOk s!"sig {m.name} read_close_stdin[{idx}]" out
+      let ((epipeOut, epipeDt), epipeHits) ← withEpipeTrap (runTimed closeSpec)
+      assertTrue s!"sig {m.name} forced epipe hits={epipeHits}" (epipeHits >= 1)
+      assertSigMode s!"sig {m.name} forced epipe" m
+      expectStep s!"sig {m.name} forced epipe" oracle env closeSpec epipeOut
+        (elapsedNs := some epipeDt)
+      assertEmptyOk s!"sig {m.name} forced epipe" epipeOut
       for tms in ([50, 0] : List UInt64) do
         let toSpec : RunSpec := {
           program := probe
