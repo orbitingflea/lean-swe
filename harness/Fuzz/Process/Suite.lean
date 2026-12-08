@@ -256,7 +256,7 @@ private def trackMkfifo (tag : String) (env : Env) (path : ByteArray) (mode : UI
     em with
     fs := {
       em.fs with
-      others := em.fs.others.insert p ⟨.fifo, actual⟩
+      others := em.fs.others.insert p actual
       owners := em.fs.owners.insert p (uid, gid)
     }
   })
@@ -501,7 +501,7 @@ private def isTrackedFifo (call : ExecCall) (raw : ByteArray) : Bool :=
   | none => false
   | some p =>
     match Fs.Model.resolvePath { fs := call.fs } call.host.fs p .followFinal with
-    | .found target false _ => (call.host.fs.others.get? target matches some ⟨.fifo, _⟩)
+    | .found target false _ => call.host.fs.others.contains target
     | _ => false
 
 private def parseFirstDec? (bs : ByteArray) : Option Nat := Id.run do
@@ -2269,7 +2269,7 @@ private def checkPureModel : IO Unit := do
     fs := {
       envProt0.2.fs with
       protectedSymlinks := true
-      others := envProt0.2.fs.others.insert fifoPath ⟨.fifo, 0o755⟩
+      others := envProt0.2.fs.others.insert fifoPath 0o755
       owners := envProt0.2.fs.owners.insert fifoPath (1000, 1000)
     }
   }
@@ -2864,7 +2864,7 @@ private def checkPureModel : IO Unit := do
     emFake with
     fs := {
       emFake.fs with
-      others := emFake.fs.others.insert fifoStopPath ⟨.fifo, 0o600⟩
+      others := emFake.fs.others.insert fifoStopPath 0o600
       owners := emFake.fs.owners.insert fifoStopPath (1000, 1000)
     }
   }

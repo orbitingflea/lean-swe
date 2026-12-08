@@ -5,16 +5,6 @@ namespace LeanSweProofs.Io.Fs.Model
 
 open LeanSwe.Io.Fs LeanSweProofs.World
 
-inductive OtherKind where
-  | fifo
-  | special
-  deriving BEq, DecidableEq, Inhabited
-
-structure OtherEntry where
-  kind : OtherKind
-  mode : UInt32
-  deriving BEq, DecidableEq, Inhabited
-
 structure HostMeta where
   umask : UInt32 := 0o022
   euid : UInt32 := 1000
@@ -26,7 +16,7 @@ structure HostMeta where
   protectedRegular : UInt8 := 2
   protectedFifos : UInt8 := 2
   mounts : Std.HashSet AbsPath := ({} : Std.HashSet AbsPath).insert .root
-  others : Std.HashMap AbsPath OtherEntry := {}
+  others : Std.HashMap AbsPath UInt32 := {}
   deadCwds : Std.HashSet Pid := {}
   deriving Inhabited
 
@@ -139,7 +129,7 @@ def modeAt? (w : World) (m : HostMeta) (p : AbsPath) : Option UInt32 :=
   match w.fs.nodes.get? p with
   | some (.file _ mode) | some (.dir mode) => some mode
   | some (.symlink _) => none
-  | none => (m.others.get? p).map (·.mode)
+  | none => m.others.get? p
 
 private def hasChild (w : World) (m : HostMeta) (p : AbsPath) : Bool :=
   let inMap {α : Type} (mp : Std.HashMap AbsPath α) :=
@@ -187,8 +177,8 @@ def HostMeta.isValid (w : World) (m : HostMeta) : Bool :=
     m.deadCwds.fold (init := true) (fun acc pid => acc && w.procs.table.contains pid) &&
     w.procs.table.fold (init := true) fun acc pid p =>
       acc && (m.deadCwds.contains pid || (w.fs.nodes.get? p.cwd matches some (.dir _)))
-  let othersOk := m.others.fold (init := true) fun acc p oe =>
-    acc && p.isValid && oe.mode <= modeBitsMask && !w.fs.nodes.contains p &&
+  let othersOk := m.others.fold (init := true) fun acc p mode =>
+    acc && p.isValid && mode <= modeBitsMask && !w.fs.nodes.contains p &&
       match p.parent? with
       | some par => (w.fs.nodes.get? par matches some (.dir _))
       | none => false
@@ -397,10 +387,10 @@ private def stepStat (w : World) (m : HostMeta) (raw : ByteArray) (follow : Bool
           if out == .info (.symlink target.size) then some (w, m) else none
       | none =>
         match m.others.get? child with
-        | some oe =>
+        | some mode =>
           if trail then failOnly w m [.notDir] may out
           else finish w m [] may out fun _ =>
-            if out == .info (.other oe.mode) then some (w, m) else none
+            if out == .info (.other mode) then some (w, m) else none
         | none => failOnly w m [.notFound] may out
 
 private def sideChecks (w : World) (m : HostMeta) (par : AbsPath) (parMode : UInt32)
@@ -552,13 +542,12 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
             some ({ w with fs := { w.fs with nodes := nodes' } }, m)
         | some (.symlink _) => failOnly w m [.symlinkLoop] may out
         | none =>
-          match m.others.get? child with
-          | some oe =>
-            let lvl := match oe.kind with | .fifo => m.protectedFifos | .special => 1
+          if m.others.contains child then
             let errs0 := .invalidInput :: if trail then [.isDir, .notDir] else []
-            let errs := pushDeny w m child 2 (pushStickyDeny w m child lvl errs0)
+            let errs := pushDeny w m child 2
+              (pushStickyDeny w m child (max 1 m.protectedFifos) errs0)
             failOnly w m errs may out
-          | none => failOnly w m [.notFound] may out
+          else failOnly w m [.notFound] may out
   | .mkdir raw =>
     match parseCanonical? raw |>.bind splitParentBase? with
     | none => failOnly w m [.invalidInput] [] out
@@ -696,11 +685,10 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
             ({ w with fs := { w.fs with nodes := w.fs.nodes.insert child (.dir actual) } }, m)
         | some (.symlink _) => failOnly w m [.symlinkLoop] may out
         | none =>
-          match m.others.get? child with
-          | some oe =>
+          if m.others.contains child then
             if trail then failOnly w m (pushErr permErrs .notDir) may out
             else finish w m permErrs may out <| applyMode fun actual =>
-              (w, { m with others := m.others.insert child { oe with mode := actual } })
-          | none => failOnly w m [.notFound] may out
+              (w, { m with others := m.others.insert child actual })
+          else failOnly w m [.notFound] may out
 
 end LeanSweProofs.Io.Fs.Model

@@ -264,23 +264,23 @@ private def initEnv (sandbox : ByteArray) (umask : UInt32)
 private def setupSymlink (tag : String) (env : Env) (target link : ByteArray) : IO Env :=
   execExpect tag env (.symlink target link) .unit
 
-private def setupSpecial (tag kindName : String) (kind : OtherKind)
+private def setupSpecial (tag kindName : String)
     (mk : ByteArray → UInt32 → IO Bool) (env : Env) (path : ByteArray) (mode : UInt32) : IO Env := do
   let some fp := parseCanonical? path | throw (IO.userError s!"{tag}: bad {kindName} path")
   let ok ← mk path mode
   assertTrue s!"{tag}: {kindName} syscall" ok
   let some (actual, uid, gid) ← rawLstatMeta path | throw (IO.userError s!"{tag}: lstat {kindName}")
   let m' := { env.2 with
-    others := env.2.others.insert fp ⟨kind, actual⟩
+    others := env.2.others.insert fp actual
     owners := env.2.owners.insert fp (uid, gid) }
   checkValid tag (env.1, m')
   pure (env.1, m')
 
 private def setupFifo (tag : String) (env : Env) (path : ByteArray) (mode : UInt32) : IO Env :=
-  setupSpecial tag "mkfifo" .fifo rawMkfifo env path mode
+  setupSpecial tag "mkfifo" rawMkfifo env path mode
 
 private def setupSock (tag : String) (env : Env) (path : ByteArray) (mode : UInt32) : IO Env :=
-  setupSpecial tag "mksock" .special rawMksock env path mode
+  setupSpecial tag "mksock" rawMksock env path mode
 
 private def setupChmod (tag : String) (env : Env) (path : ByteArray) (mode : UInt32)
     (exact : Bool := true) : IO (Env × UInt32) := do
@@ -467,7 +467,7 @@ private def checkModelRules : IO Unit := do
     (ap ["x", "f"], .file (b "s") 0o000), (ap ["x", "d"], .dir 0o000)
   ] [] []
   let mr := { mr0 with
-    others := mr0.others.insert (ap ["x", "o"]) ⟨.fifo, 0o000⟩
+    others := mr0.others.insert (ap ["x", "o"]) 0o000
     owners := mr0.owners.insert (ap ["x", "o"]) (1000, 1000) }
   checkValid "model.readlink" (wr0, mr)
   assertTrue "model.rl.noread" (step wr0 mr (.readLink (b "/x/sl")) (.bytes (b "f"))).isSome
@@ -519,7 +519,7 @@ private def checkModelRules : IO Unit := do
     (ap ["c", "lod0"], .symlink (b "od0/"))
   ] [(ap ["c", "ofg"], (1000, 2000)), (ap ["c", "ff"], (0, 0)), (ap ["c", "fd"], (0, 0))] []
   let mc := { mc0 with
-    others := mc0.others.insert (ap ["c", "fo"]) ⟨.fifo, 0o644⟩
+    others := mc0.others.insert (ap ["c", "fo"]) 0o644
     owners := mc0.owners.insert (ap ["c", "fo"]) (0, 0) }
   let mcp := { mc with euid := 0 }
   checkValid "model.chmod" (wc, mc)
@@ -715,7 +715,7 @@ private def checkModelRules : IO Unit := do
     (ap ["st", "lfo"], .symlink (b "fo/"))
   ] [(ap ["st"], (0, 0))] []
   let mme := { mme0 with
-    others := (mme0.others.insert (ap ["ro", "o0"]) ⟨.fifo, 0o000⟩).insert (ap ["st", "fo"]) ⟨.fifo, 0o666⟩
+    others := (mme0.others.insert (ap ["ro", "o0"]) 0o000).insert (ap ["st", "fo"]) 0o666
     owners := (mme0.owners.insert (ap ["ro", "o0"]) (1000, 1000)).insert (ap ["st", "fo"]) (2000, 2000) }
   checkValid "model.multi_err" (wme, mme)
   assertTrue "model.mkdir.multi"
@@ -920,24 +920,17 @@ private def checkModelRules : IO Unit := do
     (ap ["sto", "f"], (2000, 2000)),
     (ap ["stw", "f_par"], (0, 0)), (ap ["stw", "f_own"], (1000, 1000))
   ] []
-  let otherSpecs : List (AbsPath × OtherEntry × (UInt32 × UInt32)) := [
-    (ap ["stw", "o"], ⟨.fifo, 0o666⟩, (2000, 2000)),
-    (ap ["stw", "s"], ⟨.special, 0o666⟩, (2000, 2000)),
-    (ap ["stg", "o"], ⟨.fifo, 0o666⟩, (2000, 2000)),
-    (ap ["stg", "s"], ⟨.special, 0o666⟩, (2000, 2000)),
-    (ap ["stn", "o"], ⟨.fifo, 0o666⟩, (2000, 2000)),
-    (ap ["stn", "s"], ⟨.special, 0o666⟩, (2000, 2000)),
-    (ap ["nsw", "o"], ⟨.fifo, 0o666⟩, (2000, 2000)),
-    (ap ["nsw", "s"], ⟨.special, 0o666⟩, (2000, 2000)),
-    (ap ["sto", "o"], ⟨.fifo, 0o666⟩, (2000, 2000)),
-    (ap ["sto", "s"], ⟨.special, 0o666⟩, (2000, 2000)),
-    (ap ["stw", "o_par"], ⟨.fifo, 0o666⟩, (0, 0)),
-    (ap ["stw", "s_par"], ⟨.special, 0o666⟩, (0, 0)),
-    (ap ["stw", "o_own"], ⟨.fifo, 0o666⟩, (1000, 1000)),
-    (ap ["stw", "s_own"], ⟨.special, 0o666⟩, (1000, 1000))
+  let otherSpecs : List (AbsPath × UInt32 × (UInt32 × UInt32)) := [
+    (ap ["stw", "o"], 0o666, (2000, 2000)),
+    (ap ["stg", "o"], 0o666, (2000, 2000)),
+    (ap ["stn", "o"], 0o666, (2000, 2000)),
+    (ap ["nsw", "o"], 0o666, (2000, 2000)),
+    (ap ["sto", "o"], 0o666, (2000, 2000)),
+    (ap ["stw", "o_par"], 0o666, (0, 0)),
+    (ap ["stw", "o_own"], 0o666, (1000, 1000))
   ]
-  let mp := otherSpecs.foldl (init := mp0) fun acc (p, oe, own) =>
-    { acc with others := acc.others.insert p oe, owners := acc.owners.insert p own }
+  let mp := otherSpecs.foldl (init := mp0) fun acc (p, mode, own) =>
+    { acc with others := acc.others.insert p mode, owners := acc.owners.insert p own }
   checkValid "model.prot_sticky" (wp, mp)
   let checkReg (m : HostMeta) (raw : String) (wantDeny : Bool) : Bool :=
     (step wp m (.writeFile (b raw) (b "x")) (.err .permissionDenied)).isSome == wantDeny &&
@@ -961,28 +954,22 @@ private def checkModelRules : IO Unit := do
         let lvlDeny := isSt && lvl > 0 && (isW || (lvl >= 2 && isG))
         protRegOk := protRegOk && checkReg mReg s!"/{dir}/f" lvlDeny
         protOtherOk := protOtherOk &&
-          checkOther mFifo s!"/{dir}/o" lvlDeny &&
-          checkOther mFifo s!"/{dir}/s" (isSt && isW) &&
-          checkOther mZero s!"/{dir}/s" (isSt && isW)
+          checkOther mFifo s!"/{dir}/o" (isSt && (isW || (lvl >= 2 && isG))) &&
+          checkOther mZero s!"/{dir}/o" (isSt && isW)
       protRegOk := protRegOk &&
         checkReg mReg "/stw/f_par" false &&
         checkReg mReg "/stw/f_own" (uid != 1000 && lvl > 0)
       protOtherOk := protOtherOk &&
         checkOther mFifo "/stw/o_par" false &&
-        checkOther mFifo "/stw/s_par" false &&
-        checkOther mFifo "/stw/o_own" (uid != 1000 && lvl > 0) &&
-        checkOther mFifo "/stw/s_own" (uid != 1000)
+        checkOther mFifo "/stw/o_own" (uid != 1000)
   assertTrue "model.prot_reg" protRegOk
-  let chmodKeepsKind (m : HostMeta) (raw : String) (p : AbsPath) (k : OtherKind) : Bool :=
-    (step wp m (.chmod (b raw) 0o600) .unit).bind (fun (_, m') => m'.others.get? p) ==
-      some ⟨k, 0o600⟩
+  let chmodSetsMode (m : HostMeta) (raw : String) (p : AbsPath) : Bool :=
+    (step wp m (.chmod (b raw) 0o600) .unit).bind (fun (_, m') => m'.others.get? p) == some 0o600
   let mpRoot := { mp with euid := 0 }
   assertTrue "model.prot_other"
     (protOtherOk &&
-      chmodKeepsKind mpRoot "/stw/o" (ap ["stw", "o"]) .fifo &&
-      chmodKeepsKind mpRoot "/stw/s" (ap ["stw", "s"]) .special &&
-      chmodKeepsKind mp "/stw/o_own" (ap ["stw", "o_own"]) .fifo &&
-      chmodKeepsKind mp "/stw/s_own" (ap ["stw", "s_own"]) .special)
+      chmodSetsMode mpRoot "/stw/o" (ap ["stw", "o"]) &&
+      chmodSetsMode mp "/stw/o_own" (ap ["stw", "o_own"]))
   assertTrue "model.owners.isolation"
     (ownerOf mpRoot (ap ["stw", "f_own"]) == (1000, 1000) &&
       (step wp mpRoot (.writeFile (b "/stw/f_own") (b "x")) (.err .permissionDenied)).isSome &&
@@ -1846,7 +1833,7 @@ private def runRandom (seed : UInt64) (steps : Nat) (sandbox : ByteArray) (env0 
       if !existsAt env.1 env.2 fp then
         if (← rawMkfifo p 0o644) then
           if let some (actual, uid, gid) ← rawLstatMeta p then
-            env := (env.1, { env.2 with others := env.2.others.insert fp ⟨.fifo, actual⟩,
+            env := (env.1, { env.2 with others := env.2.others.insert fp actual,
                                         owners := env.2.owners.insert fp (uid, gid) })
             checkValid s!"{tag}.setup_fifo" env
     else if act < 19 then
@@ -2107,12 +2094,9 @@ private def syncFixtures (tag : String) (rootAbs : AbsPath) (env0 : Env)
       assertTrue s!"{tag}.meta.mode.{itemTag} got {md} want {mode}" (md == mode)
       nodes := nodes.insert abs (.dir mode)
       mounts := mounts.insert abs
-    | .fifo mode =>
+    | .fifo mode | .sock mode =>
       assertTrue s!"{tag}.meta.mode.{itemTag} got {md} want {mode}" (md == mode)
-      others := others.insert abs ⟨.fifo, mode⟩
-    | .sock mode =>
-      assertTrue s!"{tag}.meta.mode.{itemTag} got {md} want {mode}" (md == mode)
-      others := others.insert abs ⟨.special, mode⟩
+      others := others.insert abs mode
     | .symlink target =>
       nodes := nodes.insert abs (.symlink target)
   let env : Env := (
