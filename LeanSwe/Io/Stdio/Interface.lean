@@ -1,3 +1,5 @@
+import LeanSwe.Io.Stdio.Types
+
 /-!
 Unbuffered Linux byte-stream I/O over raw descriptors `0`, `1`, and `2`. Flush Lean's buffered
 `IO.print` and `IO.eprint` before mixing them with `writeStdout` or `writeStderr`. Do not mix
@@ -26,11 +28,6 @@ partial writes) triggers `sigtimedwait(2)`, as does an `fstat(2)` failure after 
 -/
 
 namespace LeanSwe.Io.Stdio
-
-/-- Typed error for unusable or peer-closed standard streams. -/
-inductive StdioError where
-  | closed
-  deriving BEq, DecidableEq, Repr, Inhabited
 
 @[extern "leanswe_stdio_read_stdin"]
 private opaque rawReadStdin (maxBytes : @& Nat) : IO (Except StdioError ByteArray)
