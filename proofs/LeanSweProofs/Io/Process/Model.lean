@@ -194,12 +194,12 @@ can fire before the child mutates external state (including before `execve(2)` c
 executable `acceptTimedOut` must allow unchanged `w`.
 
 `call.procs.table` inserts `childPid` with `stdin := { unread := spec.stdin, eof := true }` and
-default open empty `stdout` and `stderr`, leaving caller streams unchanged. On `.ok`, the parent
-closes `in_fd` only after writing all of `spec.stdin` or observing read-end close, so pure
-`Stdio.Model.step` reads match `spec.stdin` through EOF. On `.error .timedOut` and
-`.error .outputTooLarge`, the parent closes `in_fd`, `out_fd`, and `err_fd` before sending
-`SIGKILL`, so `acceptTimedOut` and `acceptTooLarge` must allow premature stdin EOF at any written
-prefix via `World.externalStep` and closed `stdout` and `stderr` pipes.
+default open empty `stdout` and `stderr`, leaving caller streams unchanged. On `.ok`, the direct
+child observes `spec.stdin` through EOF while `stdin` stays open, so pure `Stdio.Model.step` reads
+match `spec.stdin`. If the direct child stops reading or exits early, a connector may stop sending
+unread bytes. On `.error .timedOut` or `.error .outputTooLarge`, a connector may close child
+standard streams before termination. `acceptTimedOut` and `acceptTooLarge` must tolerate both
+premature `stdin` EOF at any written prefix and closed `stdout` and `stderr`.
 
 Boundary assumptions:
 1. Caller `pgid` stability (`World.externalStep` and `step`): no concurrent mutation of the
