@@ -861,8 +861,18 @@ private def freshCreateTarget? (call : ExecCall) (raw : ByteArray) : Option AbsP
     else none
   | _ => none
 
+private def execCallValid (call : ExecCall) : Bool :=
+  let wCall : World := { fs := call.fs, procs := call.procs }
+  let wChild : World := { fs := call.fs, procs := { call.procs with self := call.childPid } }
+  let wantChild : Proc := { cwd := call.childCwd, env := call.env, pgid := call.childPgid }
+  call.childPgid == call.childPid && call.childPid != call.procs.self &&
+    call.procs.table.get? call.childPid == some wantChild &&
+    wCall.isValid && call.host.isValid wCall && wChild.isValid && call.host.isValid wChild
+
 private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
-  if call.programData != probeBytes then
+  if !execCallValid call then
+    .exec fun _ _ => false
+  else if call.programData != probeBytes then
     .loadErr [.notExecutable]
   else if call.args.isEmpty then
     ExecPlan.exact exitTwo
@@ -881,7 +891,7 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
         (if rendered.size <= 2097152 && call.args.size <= 4096 then some 0 else none)
     else if cmd == b "pwd" then
       let rendered := Fs.Model.renderAbsPath call.childCwd
-      if !call.host.fs.deadCwds.contains call.procs.self && rendered.size < 4096 then
+      if !call.host.fs.deadCwds.contains call.childPid && rendered.size < 4096 then
         ExecPlan.exact { emptyOk with stdout := rendered }
       else
         .exec fun _ _ => false
@@ -1732,6 +1742,127 @@ private def checkPureModelTimeoutBounds (pOracle okOracle loadNotExec alwaysTime
         { program := b "/bin/p", args, maxOutputBytes := some 1048577, timeoutMs := some 15000 }
         (.error .timedOut) wFake (elapsedNs := t15)
 
+private def checkPureExecCallDeadCwds (dPath : AbsPath) (wNoPerm : World) (emNoPerm : ExecMeta)
+    (envRecreated : Env) (emDead : ExecMeta) (okRes : RunResult) (okOracle : ChildOracle) :
+    IO Unit := do
+  let cwdStateOracle (wantCwd : AbsPath) (wantParentDead wantChildDead : Bool) : ChildOracle :=
+    fun call =>
+      let wChild : World := { fs := call.fs, procs := { call.procs with self := call.childPid } }
+      let expected : Fs.Model.Outcome :=
+        if wantChildDead then .err .notFound else .bytes (Fs.Model.renderAbsPath wantCwd)
+      if execCallValid call && call.childCwd == wantCwd &&
+          call.host.fs.deadCwds.contains call.procs.self == wantParentDead &&
+          call.host.fs.deadCwds.contains call.childPid == wantChildDead &&
+          (Fs.Model.step wChild call.host.fs .cwd expected).isSome then
+        ExecPlan.exact okRes
+      else .exec fun _ _ => false
+  let assertCwdCase (tag : String) (w : World) (em : ExecMeta) (cwd : Option ByteArray)
+      (wantCwd : AbsPath) (wantParentDead wantChildDead : Bool) : IO Unit := do
+    let sp : RunSpec := { program := b "/bin/p", cwd }
+    assertTrue s!"{tag} accepts" <|
+      step (cwdStateOracle wantCwd wantParentDead wantChildDead) w em sp (.ok okRes) w
+    assertTrue s!"{tag} rejects flipped parent" <|
+      !step (cwdStateOracle wantCwd (!wantParentDead) wantChildDead) w em sp (.ok okRes) w
+    assertTrue s!"{tag} rejects flipped child" <|
+      !step (cwdStateOracle wantCwd wantParentDead (!wantChildDead)) w em sp (.ok okRes) w
+  let tmpPath : AbsPath := ⟨[b "tmp"]⟩
+  let wAbsent : World := {
+    envRecreated.1 with
+    fs := { envRecreated.1.fs with nodes := envRecreated.1.fs.nodes.erase dPath }
+  }
+  let emAbsent : ExecMeta := {
+    emDead with
+    fs := { emDead.fs with owners := emDead.fs.owners.erase dPath }
+  }
+  checkValid "pure absent dead cwd" (wAbsent, emAbsent)
+  assertCwdCase "pure live cwd=none" wNoPerm emNoPerm none dPath false false
+  assertCwdCase "pure recreated dead cwd=none" envRecreated.1 emDead none dPath true true
+  assertCwdCase "pure recreated dead cwd=some" envRecreated.1 emDead (some (b "/tmp/d")) dPath true false
+  assertCwdCase "pure absent dead cwd=none" wAbsent emAbsent none dPath true true
+  assertCwdCase "pure absent dead cwd=some" wAbsent emAbsent (some (b "/tmp")) tmpPath true false
+  let envSplitOracle : ChildOracle := fun call =>
+    if execCallValid call &&
+        call.procs.selfProc?.map (·.env) == some #[⟨b "K", b "V"⟩] &&
+        (call.procs.table.get? call.childPid).map (·.env) == some #[⟨b "X", b "1"⟩] then
+      ExecPlan.exact okRes
+    else .exec fun _ _ => false
+  assertTrue "pure env=some updates child preserves parent" <|
+    step envSplitOracle wNoPerm emNoPerm
+      { program := b "/bin/p", env := some #[(b "X", b "1")] } (.ok okRes) wNoPerm
+  assertTrue "pure env=none keeps parent env for child" <|
+    !step envSplitOracle wNoPerm emNoPerm
+      { program := b "/bin/p", env := none } (.ok okRes) wNoPerm
+  let wGap : World := {
+    wAbsent with
+    procs := { wAbsent.procs with table := wAbsent.procs.table.insert 5 { cwd := dPath, pgid := 5 } }
+  }
+  let emGap : ExecMeta := {
+    emAbsent with
+    fs := { emAbsent.fs with deadCwds := emAbsent.fs.deadCwds.insert 5 }
+  }
+  checkValid "pure gap childPid world" (wGap, emGap)
+  assertTrue "pure gap nextFreshPid is 6" (wGap.procs.nextFreshPid == 6)
+  let gapOracle (wantChildDead : Bool) : ChildOracle := fun call =>
+    if execCallValid call && call.childPid == 2 &&
+        call.procs.table.get? 5 == some { cwd := dPath, pgid := 5 } &&
+        call.host.fs.deadCwds.contains 0 &&
+        call.host.fs.deadCwds.contains 5 &&
+        call.host.fs.deadCwds.contains 2 == wantChildDead then
+      ExecPlan.exact okRes
+    else .exec fun _ _ => false
+  assertTrue "pure gap childPid 2 cwd=some preserves parent and peer" <|
+    step (gapOracle false) wGap emGap
+      { program := b "/bin/p", cwd := some (b "/tmp") } (.ok okRes) wGap 2
+  assertTrue "pure gap childPid 2 cwd=none marks child dead" <|
+    step (gapOracle true) wGap emGap
+      { program := b "/bin/p", cwd := none } (.ok okRes) wGap 2
+  assertTrue "pure gap childPid 5 rejected" <|
+    !step okOracle wGap emGap
+      { program := b "/bin/p", cwd := some (b "/tmp") } (.ok okRes) wGap 5
+
+private def checkPureSharedLocks (dPath : AbsPath) (wNoPerm : World) (emNoPerm : ExecMeta)
+    (badSpec : RunSpec) : IO Unit := do
+  let mkShared (owners : List LockOwner) : World :=
+    let s := owners.foldl (init := ({} : Std.HashSet LockOwner)) fun acc o => acc.insert o
+    { wNoPerm with fs := { wNoPerm.fs with locks := wNoPerm.fs.locks.insert dPath (.shared s) } }
+  let wShared12 := mkShared [1, 2]
+  let wShared21 := mkShared [2, 1]
+  let wShared1 := mkShared [1]
+  let wShared13 := mkShared [1, 3]
+  checkValid "pure shared 12" (wShared12, emNoPerm)
+  checkValid "pure shared 21" (wShared21, emNoPerm)
+  checkValid "pure shared 1" (wShared1, emNoPerm)
+  checkValid "pure shared 13" (wShared13, emNoPerm)
+  assertTrue "pure shared {1,2}=={2,1}" <|
+    step rejectOracle wShared12 emNoPerm badSpec (.error .invalidInput) wShared21
+  assertTrue "pure shared {1,2}!={1}" <|
+    !step rejectOracle wShared12 emNoPerm badSpec (.error .invalidInput) wShared1
+  assertTrue "pure shared {1}!={1,2}" <|
+    !step rejectOracle wShared1 emNoPerm badSpec (.error .invalidInput) wShared12
+  assertTrue "pure shared {1,2}!={1,3}" <|
+    !step rejectOracle wShared12 emNoPerm badSpec (.error .invalidInput) wShared13
+
+private def checkPureAbsentPwd (dPath : AbsPath) (pOracle : ChildOracle) (wFake : World)
+    (emFakeDead : ExecMeta) (pwdRes : RunResult) : IO Unit := do
+  let wFakeAbsent : World := {
+    wFake with
+    fs := { wFake.fs with nodes := wFake.fs.nodes.erase dPath }
+  }
+  let emFakeAbsent : ExecMeta := {
+    emFakeDead with
+    fs := { emFakeDead.fs with owners := emFakeDead.fs.owners.erase dPath }
+  }
+  checkValid "pure fake absent dead cwd" (wFakeAbsent, emFakeAbsent)
+  let tmpPwdRes : RunResult := { emptyOk with stdout := b "/tmp" }
+  assertTrue "pure probeOracle pwd accepts absent parent chdir to alive" <|
+    step pOracle wFakeAbsent emFakeAbsent
+      { program := b "/bin/p", args := #[b "pwd"], cwd := some (b "/tmp") }
+      (.ok tmpPwdRes) wFakeAbsent
+  assertTrue "pure probeOracle pwd rejects absent dead cwd" <|
+    !step pOracle wFakeAbsent emFakeAbsent
+      { program := b "/bin/p", args := #[b "pwd"], cwd := none }
+      (.ok pwdRes) wFakeAbsent
+
 private def checkPureModel : IO Unit := do
   let dPath : AbsPath := ⟨[b "tmp", b "d"]⟩
   let binPath : AbsPath := ⟨[b "bin"]⟩
@@ -1767,7 +1898,10 @@ private def checkPureModel : IO Unit := do
   let okRes : RunResult := { status := .exited 0, stdout := b "ok", stderr := ByteArray.empty }
   let okOracle : ChildOracle := fun _ => ExecPlan.exact okRes
   let cwdOracle : ChildOracle := fun call =>
-    if call.childCwd == dPath && !call.host.fs.deadCwds.contains call.procs.self then ExecPlan.exact okRes
+    if execCallValid call && call.childCwd == dPath &&
+        !call.host.fs.deadCwds.contains call.procs.self &&
+        !call.host.fs.deadCwds.contains call.childPid then
+      ExecPlan.exact okRes
     else .loadErr [.invalidInput]
   assertTrue "pure cwd=none ok" <|
     step cwdOracle wNoPerm emNoPerm { program := b "/bin/p", cwd := none } (.ok okRes) wNoPerm
@@ -1788,24 +1922,7 @@ private def checkPureModel : IO Unit := do
   let deadCwds : Std.HashSet Pid := ({} : Std.HashSet Pid).insert envRecreated.1.procs.self
   let emDead : ExecMeta := { envRecreated.2 with fs := { envRecreated.2.fs with deadCwds } }
   checkValid "pure recreated dead cwd" (envRecreated.1, emDead)
-  let deadCheckOracle : ChildOracle := fun call =>
-    if call.childCwd == dPath && call.host.fs.deadCwds.contains call.procs.self then ExecPlan.exact okRes
-    else .exec fun _ _ => false
-  let aliveCheckOracle : ChildOracle := fun call =>
-    if call.childCwd == dPath && !call.host.fs.deadCwds.contains call.procs.self then ExecPlan.exact okRes
-    else .exec fun _ _ => false
-  assertTrue "pure dead cwd preserved on cwd=none" <|
-    step deadCheckOracle envRecreated.1 emDead { program := b "/bin/p", cwd := none }
-      (.ok okRes) envRecreated.1
-  assertTrue "pure dead cwd not alive on cwd=none" <|
-    !step aliveCheckOracle envRecreated.1 emDead { program := b "/bin/p", cwd := none }
-      (.ok okRes) envRecreated.1
-  assertTrue "pure recreated cwd=some becomes alive" <|
-    step aliveCheckOracle envRecreated.1 emDead { program := b "/bin/p", cwd := some (b "/tmp/d") }
-      (.ok okRes) envRecreated.1
-  assertTrue "pure recreated cwd=some not dead" <|
-    !step deadCheckOracle envRecreated.1 emDead { program := b "/bin/p", cwd := some (b "/tmp/d") }
-      (.ok okRes) envRecreated.1
+  checkPureExecCallDeadCwds dPath wNoPerm emNoPerm envRecreated emDead okRes okOracle
 
   assertTrue "pure exec 0644 unpriv denied" <|
     step rejectOracle wNoPerm emNoPerm { program := b "/bin/noexec" }
@@ -2084,6 +2201,7 @@ private def checkPureModel : IO Unit := do
     !step rejectOracle wNoPerm emNoPerm badSpec (.error .invalidInput) wLocked
   assertTrue "pure absent!=exclusive" <|
     !step rejectOracle wLocked emNoPerm badSpec (.error .invalidInput) wNoPerm
+  checkPureSharedLocks dPath wNoPerm emNoPerm badSpec
 
   let dirA : AbsPath := ⟨[b "tmp", b "a"]⟩
   let dirB : AbsPath := ⟨[b "tmp", b "b"]⟩
@@ -2135,6 +2253,7 @@ private def checkPureModel : IO Unit := do
     step pOracle wFake emFakeDead
       { program := b "/bin/p", args := #[b "pwd"], cwd := some (b "/tmp/d") }
       (.ok pwdRes) wFake
+  checkPureAbsentPwd dPath pOracle wFake emFakeDead pwdRes
 
   let tp : AbsPath := ⟨[b "tmp", b "d", b "new"]⟩
   let touchNewSpec : RunSpec := { program := b "/bin/p", args := #[b "touch", b "/tmp/d/new"] }
