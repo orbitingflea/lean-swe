@@ -224,12 +224,20 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_rmtree(b_lean_obj_arg path_obj) {
   return rc == 0 ? lean_io_result_mk_ok(lean_box(0)) : mk_err(rc);
 }
 
-LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_mkfifo(b_lean_obj_arg path_obj, uint32_t mode) {
+static lean_obj_res make_special(b_lean_obj_arg path_obj, mode_t ftype, uint32_t mode) {
   char *path = to_cstr(path_obj);
   if (path == NULL) return mk_err(EINVAL);
-  int ok = mkfifo(path, (mode_t)(mode & 0777u)) == 0 ? 1 : 0;
+  int ok = mknod(path, (mode_t)(ftype | (mode & 0777u)), (dev_t)0) == 0 ? 1 : 0;
   free(path);
   return lean_io_result_mk_ok(lean_box((size_t)ok));
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_mkfifo(b_lean_obj_arg path_obj, uint32_t mode) {
+  return make_special(path_obj, S_IFIFO, mode);
+}
+
+LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_mksock(b_lean_obj_arg path_obj, uint32_t mode) {
+  return make_special(path_obj, S_IFSOCK, mode);
 }
 
 LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_open_path(b_lean_obj_arg path_obj) {
