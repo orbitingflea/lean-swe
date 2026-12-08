@@ -14,7 +14,13 @@ open Lake DSL
 
 package «lean-swe-harness» where
   packagesDir := "../.lake/packages"
-  moreLinkArgs := #["-Wl,-z,now", "-Wl,--wrap=getrandom"]
+  moreLinkArgs := #[
+    "-Wl,-z,now",
+    "-Wl,--wrap=getrandom",
+    "-Wl,--wrap=ppoll",
+    "-Wl,--wrap=__ppoll_chk",
+    "-Wl,--wrap=write"
+  ]
   leanOptions := #[
     ⟨`autoImplicit, false⟩,
     ⟨`relaxedAutoImplicit, false⟩,

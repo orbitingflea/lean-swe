@@ -274,25 +274,6 @@ static int cmd_sigstate(void) {
   return write_all(STDOUT_FILENO, buf, (size_t)n) == 0 ? 0 : 3;
 }
 
-static int cmd_read_close_stdin(const char *n_s) {
-  uint64_t rem = 0;
-  if (!parse_u64(n_s, &rem)) return 2;
-  uint8_t buf[PROBE_BUF_SIZE];
-  while (rem > 0u) {
-    size_t chunk = rem < (uint64_t)sizeof(buf) ? (size_t)rem : sizeof(buf);
-    ssize_t got = read(STDIN_FILENO, buf, chunk);
-    if (got < 0) {
-      if (errno == EINTR) continue;
-      return 3;
-    }
-    if (got == 0) break;
-    if ((size_t)got > chunk) return 3;
-    rem -= (uint64_t)got;
-  }
-  (void)close(STDIN_FILENO);
-  return 0;
-}
-
 static int cmd_close_io_sleep(const char *ms_s) {
   uint64_t ms = 0;
   if (!parse_u64(ms_s, &ms)) return 2;
@@ -768,9 +749,6 @@ int main(int argc, char **argv) {
   }
   if (strcmp(cmd, "sig") == 0 && argc == 3) return cmd_sig(argv[2]);
   if (strcmp(cmd, "sigstate") == 0 && argc == 2) return cmd_sigstate();
-  if (strcmp(cmd, "read_close_stdin") == 0 && argc == 3) {
-    return cmd_read_close_stdin(argv[2]);
-  }
   if (strcmp(cmd, "close_stdin_sleep") == 0 && argc == 3) {
     return cmd_close_stdin_sleep(argv[2]);
   }
