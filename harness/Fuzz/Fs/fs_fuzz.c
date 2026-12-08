@@ -50,15 +50,23 @@ static int has_prefix(const char *s, const char *pfx) {
   return strncmp(s, pfx, strlen(pfx)) == 0;
 }
 
-static int is_sandbox_root(const char *path) {
-  const char *tag = "/leanswe-fs-fuzz-";
-  if (has_prefix(path, "/tmp/leanswe-fs-fuzz-")) return 1;
+static const char *sandbox_suffix(const char *path) {
+  static const char pfx[] = "/tmp/leanswe-fs-fuzz-";
+  static const char tag[] = "/leanswe-fs-fuzz-";
+  if (has_prefix(path, pfx)) return path + (sizeof(pfx) - 1);
   char *real_tmp = realpath("/tmp", NULL);
-  if (real_tmp == NULL) return 0;
+  if (real_tmp == NULL) return NULL;
   size_t tlen = strlen(real_tmp);
-  int ok = has_prefix(path, real_tmp) && has_prefix(path + tlen, tag);
+  const char *sfx = (has_prefix(path, real_tmp) && has_prefix(path + tlen, tag))
+                        ? path + tlen + (sizeof(tag) - 1)
+                        : NULL;
   free(real_tmp);
-  return ok;
+  return sfx;
+}
+
+static int is_sandbox_root(const char *path) {
+  const char *sfx = sandbox_suffix(path);
+  return sfx != NULL && sfx[0] != '\0' && sfx[0] != '/';
 }
 
 static int no_dotdot(const char *p) {
@@ -206,7 +214,8 @@ LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_mkdtemp(void) {
 LEAN_EXPORT lean_obj_res leanswe_fuzz_fs_rmtree(b_lean_obj_arg path_obj) {
   char *path = to_cstr(path_obj);
   if (path == NULL) return mk_err(EINVAL);
-  if (!is_sandbox_root(path)) {
+  const char *sfx = sandbox_suffix(path);
+  if (sfx == NULL || sfx[0] == '\0' || strchr(sfx, '/') != NULL) {
     free(path);
     return mk_err(EPERM);
   }
