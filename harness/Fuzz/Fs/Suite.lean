@@ -16,6 +16,9 @@ private opaque rawRmtree (path : @& ByteArray) : IO Unit
 @[extern "leanswe_fuzz_fs_mkfifo"]
 private opaque rawMkfifo (path : @& ByteArray) (mode : UInt32) : IO Bool
 
+@[extern "leanswe_fuzz_fs_mksock"]
+private opaque rawMksock (path : @& ByteArray) (mode : UInt32) : IO Bool
+
 @[extern "leanswe_fuzz_fs_open_path"]
 private opaque rawOpenPath (path : @& ByteArray) : IO (Option UInt32)
 
@@ -275,16 +278,23 @@ private def initEnv (sandbox : ByteArray) (umask : UInt32)
 private def setupSymlink (tag : String) (env : Env) (target link : ByteArray) : IO Env :=
   execExpect tag env (.symlink target link) .unit
 
-private def setupFifo (tag : String) (env : Env) (path : ByteArray) (mode : UInt32) : IO Env := do
-  let some fp := parseCanonical? path | throw (IO.userError s!"{tag}: bad fifo path")
-  let ok ← rawMkfifo path mode
-  assertTrue s!"{tag}: mkfifo syscall" ok
-  let some (actual, uid, gid) ← rawLstatMeta path | throw (IO.userError s!"{tag}: lstat fifo")
+private def setupSpecial (tag kindName : String) (kind : OtherKind)
+    (mk : ByteArray → UInt32 → IO Bool) (env : Env) (path : ByteArray) (mode : UInt32) : IO Env := do
+  let some fp := parseCanonical? path | throw (IO.userError s!"{tag}: bad {kindName} path")
+  let ok ← mk path mode
+  assertTrue s!"{tag}: {kindName} syscall" ok
+  let some (actual, uid, gid) ← rawLstatMeta path | throw (IO.userError s!"{tag}: lstat {kindName}")
   let m' := { env.2 with
-    others := env.2.others.insert fp ⟨.fifo, actual⟩
+    others := env.2.others.insert fp ⟨kind, actual⟩
     owners := env.2.owners.insert fp (uid, gid) }
   checkValid tag (env.1, m')
   pure (env.1, m')
+
+private def setupFifo (tag : String) (env : Env) (path : ByteArray) (mode : UInt32) : IO Env :=
+  setupSpecial tag "mkfifo" .fifo rawMkfifo env path mode
+
+private def setupSock (tag : String) (env : Env) (path : ByteArray) (mode : UInt32) : IO Env :=
+  setupSpecial tag "mksock" .special rawMksock env path mode
 
 private def setupChmod (tag : String) (env : Env) (path : ByteArray) (mode : UInt32)
     (exact : Bool := true) : IO (Env × UInt32) := do
@@ -1012,6 +1022,71 @@ private def checkModelRules : IO Unit := do
     (createdOf (.writeFile (b "/pl/f") (b "x")) (ap ["pl", "f"]) == some (1000, 1000) &&
       createdOf (.mkdir (b "/pl/d")) (ap ["pl", "d"]) == some (1000, 1000) &&
       createdOf (.symlink (b "t") (b "/pl/l")) (ap ["pl", "l"]) == some (1000, 1000))
+  let isExcl (o : LockOwner) : Option LockState → Bool
+    | some (.exclusive x) => x == o
+    | _ => false
+  let isSharedSingle (o : LockOwner) : Option LockState → Bool
+    | some (.shared owners) => owners.size == 1 && owners.contains o
+    | _ => false
+  let (wl0, ml) := mkBase [
+    (ap ["base"], .dir 0o755),
+    (ap ["base", "a"], .dir 0o755),
+    (ap ["base", "a", "empty"], .dir 0o755),
+    (ap ["base", "d"], .dir 0o755),
+    (ap ["base", "a2"], .dir 0o755),
+    (ap ["base", "a", "f"], .file (b "x") 0o644),
+    (ap ["base", "a", "g"], .file (b "x") 0o644),
+    (ap ["base", "a", "keep"], .file (b "x") 0o644),
+    (ap ["base", "a2", "x"], .file (b "x") 0o644)
+  ] [] []
+  let lockEntries : List (AbsPath × LockState) := [
+    (ap ["base", "a"], .exclusive 1),
+    (ap ["base", "a", "f"], .exclusive 2),
+    (ap ["base", "a", "keep"], .shared (({} : Std.HashSet LockOwner).insert 3)),
+    (ap ["base", "a", "empty"], .exclusive 4),
+    (ap ["base", "a", "g"], .exclusive 5),
+    (ap ["base", "d"], .exclusive 9),
+    (ap ["base", "a2"], .exclusive 7),
+    (ap ["base", "a2", "x"], .exclusive 8)
+  ]
+  let locks0 := lockEntries.foldl (init := ({} : Std.HashMap AbsPath LockState))
+    fun acc (p, l) => acc.insert p l
+  let wl : World := { wl0 with fs := { wl0.fs with locks := locks0 } }
+  checkValid "model.locks.init" (wl, ml)
+  let stepLock (tag : String) (w : World) (op : Op) : IO World := do
+    checkValid s!"{tag}.pre" (w, ml)
+    let some (w', m') := step w ml op .unit
+      | throw (IO.userError tag)
+    checkValid s!"{tag}.post" (w', m')
+    pure w'
+  let wUl ← stepLock "model.locks.unlink" wl (.unlink (b "/base/a/f"))
+  assertTrue "model.locks.unlink"
+    ((wUl.fs.locks.get? (ap ["base", "a", "f"])).isNone &&
+      isSharedSingle 3 (wUl.fs.locks.get? (ap ["base", "a", "keep"])))
+  let wRmd ← stepLock "model.locks.rmdir" wl (.rmdir (b "/base/a/empty"))
+  assertTrue "model.locks.rmdir"
+    ((wRmd.fs.locks.get? (ap ["base", "a", "empty"])).isNone &&
+      isSharedSingle 3 (wRmd.fs.locks.get? (ap ["base", "a", "keep"])))
+  let wRenLL ← stepLock "model.locks.ren_ll" wl (.rename (b "/base/a/f") (b "/base/a/g"))
+  assertTrue "model.locks.ren_ll"
+    ((wRenLL.fs.locks.get? (ap ["base", "a", "f"])).isNone &&
+      isExcl 2 (wRenLL.fs.locks.get? (ap ["base", "a", "g"])))
+  let wlNoG : World := { wl with fs := { wl.fs with locks := wl.fs.locks.erase (ap ["base", "a", "g"]) } }
+  let wRenUL ← stepLock "model.locks.ren_ul" wlNoG (.rename (b "/base/a/g") (b "/base/a/f"))
+  assertTrue "model.locks.ren_ul"
+    ((wRenUL.fs.locks.get? (ap ["base", "a", "g"])).isNone &&
+      (wRenUL.fs.locks.get? (ap ["base", "a", "f"])).isNone)
+  let wRenDir ← stepLock "model.locks.ren_dir" wl (.rename (b "/base/a") (b "/base/d"))
+  assertTrue "model.locks.ren_dir"
+    (isExcl 1 (wRenDir.fs.locks.get? (ap ["base", "d"])) &&
+      isSharedSingle 3 (wRenDir.fs.locks.get? (ap ["base", "d", "keep"])) &&
+      (wRenDir.fs.locks.get? (ap ["base", "a"])).isNone &&
+      (wRenDir.fs.locks.get? (ap ["base", "a", "keep"])).isNone &&
+      isExcl 7 (wRenDir.fs.locks.get? (ap ["base", "a2"])) &&
+      isExcl 8 (wRenDir.fs.locks.get? (ap ["base", "a2", "x"])))
+  let wRenSelfL ← stepLock "model.locks.ren_self" wl (.rename (b "/base/a/f") (b "/base/a/f"))
+  assertTrue "model.locks.ren_self"
+    (isExcl 2 (wRenSelfL.fs.locks.get? (ap ["base", "a", "f"])))
 
 private def mkLong4096 : ByteArray := Id.run do
   let seg := repByte 0x61 255
@@ -1079,6 +1154,15 @@ private def runCoreOps (sandbox : ByteArray) (env0 : Env) : IO Env := do
   env ← execExpect "op.mkdir2" env (.mkdir d2) .unit
   env ← execExpect "op.mkdir.sub" env (.mkdir sub) .unit
   env ← execExpect "op.wf1" env (.writeFile f1 (b "hello")) .unit
+  let fTrunc := join d1 (b "f_trunc")
+  env ← execExpect "op.trunc.w1" env (.writeFile fTrunc (b "hello world")) .unit
+  env ← execExpect "op.trunc.w2" env (.writeFile fTrunc (b "hi")) .unit
+  env ← execExpect "op.trunc.r2" env (.readFile fTrunc) (.bytes (b "hi"))
+  env ← execExpect "op.trunc.s2" env (.stat fTrunc) (.info (.file 2 0o644))
+  env ← execExpect "op.trunc.w3" env (.writeFile fTrunc ByteArray.empty) .unit
+  env ← execExpect "op.trunc.r3" env (.readFile fTrunc) (.bytes ByteArray.empty)
+  env ← execExpect "op.trunc.s3" env (.stat fTrunc) (.info (.file 0 0o644))
+  env ← execExpect "op.trunc.u" env (.unlink fTrunc) .unit
   env ← execExpect "op.rdir" env (.readFile d1) (.err .isDir)
   env ← execExpect "op.wdir" env (.writeFile d1 (b "x")) (.err .isDir)
   env ← execExpect "op.ldfile" env (.listDir f1) (.err .notDir)
@@ -1415,6 +1499,27 @@ private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) : IO Env := do
     rawCloseFd rwfd
   env ← execExpect "fifo.ren" env (.rename fifo fifo2) .unit
   env ← execExpect "fifo.un" env (.unlink fifo2) .unit
+  let priv := isPrivileged env.2
+  let sock1 := join sandbox (b "sock1")
+  let sock2 := join sandbox (b "sock2")
+  env ← setupSock "sock.mk" env sock1 0o644
+  env ← execExpect "sock.s" env (.stat sock1) (.info (.other 0o644))
+  env ← execExpect "sock.ls" env (.lstat sock1) (.info (.other 0o644))
+  env ← execExpect "sock.rl" env (.readLink sock1) (.err .invalidInput)
+  env ← execExpect "sock.w" env (.writeFile sock1 (b "abc")) (.err .invalidInput)
+  env ← execExpect "sock.r" env (.readFile sock1) (.err .invalidInput)
+  env ← execExpect "sock.ld" env (.listDir sock1) (.err .notDir)
+  env ← execExpect "sock.rm" env (.rmdir sock1) (.err .notDir)
+  env ← execExpect "sock.ch600" env (.chmod sock1 0o600) .unit
+  env ← execExpect "sock.s600" env (.stat sock1) (.info (.other 0o600))
+  env ← execExpect "sock.ch000" env (.chmod sock1 0o000) .unit
+  let sock000Errs : List Outcome :=
+    if priv then [.err .invalidInput] else [.err .permissionDenied, .err .invalidInput]
+  env ← execExpectAny "sock.r000" env (.readFile sock1) sock000Errs
+  env ← execExpectAny "sock.w000" env (.writeFile sock1 (b "abc")) sock000Errs
+  env ← execExpect "sock.restore" env (.chmod sock1 0o600) .unit
+  env ← execExpect "sock.ren" env (.rename sock1 sock2) .unit
+  env ← execExpect "sock.un" env (.unlink sock2) .unit
   let ca := join sandbox (b "cwda")
   let csub := join ca (b "sub")
   let cb := join sandbox (b "cwdb")
@@ -1448,7 +1553,7 @@ private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) : IO Env := do
     discard <| rawChdir sandbox
     discard <| chmod c0 0o700
     discard <| rmdir c0
-  withDeepChain "cwd.deep" "cwd_deep" sandbox env fun env _ deepLeaf deepAbs => do
+  env ← withDeepChain "cwd.deep" "cwd_deep" sandbox env fun env _ deepLeaf deepAbs => do
     let mut env := env
     assertTrue "cwd.deep.cd" (← rawChdir deepLeaf)
     let some proc := env.1.procs.selfProc?
@@ -1461,6 +1566,43 @@ private def runFifoAndCwd (sandbox : ByteArray) (env0 : Env) : IO Env := do
     env ← execExpect "cwd.deep.rmleaf" env (.rmdir deepLeaf) .unit
     env ← execExpect "cwd.deep.dead" env .cwd (.err .notFound)
     setupChdir "cwd.deep.restore" env sandbox
+  if sandbox.size < 128 then
+    let pRoot := join sandbox (b "p4095")
+    let seg200 := repByte 0x65 200
+    let mut dirs : Array ByteArray := #[pRoot]
+    let mut cur := pRoot
+    while 4095 - cur.size > 256 do
+      cur := join cur seg200
+      dirs := dirs.push cur
+    let leafLen := 4095 - cur.size - 1
+    let dir4095 := join cur (repByte 0x64 leafLen)
+    let file4095 := join cur (repByte 0x66 leafLen)
+    assertTrue "p4095.len" (dir4095.size == 4095 && file4095.size == 4095)
+    try
+      for i in [:dirs.size] do
+        env ← execExpect s!"p4095.mk.{i}" env (.mkdir dirs[i]!) .unit
+      env ← execExpect "p4095.wf" env (.writeFile file4095 (b "max")) .unit
+      env ← execExpect "p4095.rf" env (.readFile file4095) (.bytes (b "max"))
+      env ← execExpect "p4095.sf" env (.stat file4095) (.info (.file 3 0o644))
+      env ← execExpect "p4095.lsf" env (.lstat file4095) (.info (.file 3 0o644))
+      env ← execExpect "p4095.ch" env (.chmod file4095 0o600) .unit
+      env ← execExpect "p4095.s600" env (.stat file4095) (.info (.file 3 0o600))
+      env ← execExpect "p4095.uf" env (.unlink file4095) .unit
+      env ← execExpect "p4095.mkd" env (.mkdir dir4095) .unit
+      env ← setupChdir "p4095.cd" env dir4095
+      env ← execExpect "p4095.cwd" env .cwd (.bytes dir4095)
+      env ← setupChdir "p4095.restore" env sandbox
+      env ← execExpect "p4095.rmd" env (.rmdir dir4095) .unit
+      for i in [:dirs.size] do
+        let idx := dirs.size - 1 - i
+        env ← execExpect s!"p4095.rm.{idx}" env (.rmdir dirs[idx]!) .unit
+    finally
+      discard <| rawChdir sandbox
+      discard <| unlink file4095
+      discard <| rmdir dir4095
+      for p in dirs.reverse do
+        discard <| rmdir p
+  pure env
 
 private def runChmod (sandbox : ByteArray) (env0 : Env) (priv : Bool) : IO Env := do
   let mut env := env0
@@ -1901,6 +2043,7 @@ private inductive FixtureKind where
   | dir (mode : UInt32)
   | mountDir (mode : UInt32)
   | fifo (mode : UInt32)
+  | sock (mode : UInt32)
   | symlink (target : ByteArray)
 
 private structure FixtureSpec where
@@ -1943,10 +2086,65 @@ private def mkFixture (rootAbs : AbsPath) (spec : FixtureSpec) : IO Bool := do
     assertTrue s!"ns.mu.setup.mkfifo.{tag}" (← rawMkfifo p mode)
     if !(← rawLchown p spec.uid spec.gid) then return false
     if !(← setMode mode) then return false
+  | .sock mode =>
+    assertTrue s!"ns.mu.setup.mksock.{tag}" (← rawMksock p mode)
+    if !(← rawLchown p spec.uid spec.gid) then return false
+    if !(← setMode mode) then return false
   | .symlink target =>
     if !(← expectOrDenied "symlink" (← symlink target p)) then return false
     if !(← rawLchown p spec.uid spec.gid) then return false
   pure true
+
+private def syncFixtures (tag : String) (rootAbs : AbsPath) (env0 : Env)
+    (specs : List FixtureSpec) : IO Env := do
+  let mut nodes := env0.1.fs.nodes
+  let mut others := env0.2.others
+  let mut owners := env0.2.owners
+  let mut mounts := env0.2.mounts.insert rootAbs
+  for spec in specs do
+    let abs : AbsPath := ⟨rootAbs.segments ++ spec.rel.map b⟩
+    let p := renderAbsPath abs
+    let itemTag := ".".intercalate spec.rel
+    let some (md, uid, gid) ← rawLstatMeta p
+      | throw (IO.userError s!"{tag}.meta.missing.{itemTag}")
+    assertTrue s!"{tag}.meta.owner.{itemTag} got ({uid},{gid}) want ({spec.uid},{spec.gid})"
+      (uid == spec.uid && gid == spec.gid)
+    owners := owners.insert abs (uid, gid)
+    match spec.kind with
+    | .file data mode =>
+      assertTrue s!"{tag}.meta.mode.{itemTag} got {md} want {mode}" (md == mode)
+      nodes := nodes.insert abs (.file data mode)
+    | .dir mode =>
+      assertTrue s!"{tag}.meta.mode.{itemTag} got {md} want {mode}" (md == mode)
+      nodes := nodes.insert abs (.dir mode)
+    | .mountDir mode =>
+      assertTrue s!"{tag}.meta.mode.{itemTag} got {md} want {mode}" (md == mode)
+      nodes := nodes.insert abs (.dir mode)
+      mounts := mounts.insert abs
+    | .fifo mode =>
+      assertTrue s!"{tag}.meta.mode.{itemTag} got {md} want {mode}" (md == mode)
+      others := others.insert abs ⟨.fifo, mode⟩
+    | .sock mode =>
+      assertTrue s!"{tag}.meta.mode.{itemTag} got {md} want {mode}" (md == mode)
+      others := others.insert abs ⟨.special, mode⟩
+    | .symlink target =>
+      nodes := nodes.insert abs (.symlink target)
+  let env : Env := (
+    { env0.1 with fs := { env0.1.fs with nodes } },
+    { env0.2 with others, owners, mounts }
+  )
+  checkValid s!"{tag}.init" env
+  pure env
+
+private def checkStickyFifo (tag : String) (env : Env) (p : ByteArray) (deny : Bool) : IO Env := do
+  let rfd ← rawOpenFifo p false
+  try
+    let env' ← execExpect tag env (.writeFile p (b "w"))
+      (if deny then .err .permissionDenied else .err .invalidInput)
+    assertTrue s!"{tag}.eof" ((← rawReadEof rfd) == !deny)
+    pure env'
+  finally
+    rawCloseFd rfd
 
 private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
   if !(← idMapCovers "/proc/self/uid_map" 2) then return ← nsSkip "multiuid" "uid_map_too_small"
@@ -1957,6 +2155,7 @@ private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
   discard <| rawSetUmask 0o000
   let tgtF := join nsRoot (b "tgt_f")
   let tgtD := join nsRoot (b "tgt_d")
+  let tgtFSpec : FixtureSpec := ⟨["tgt_f"], 0, 0, .file (b "hi") 0o644⟩
   let fixtures : List FixtureSpec := [
     ⟨["f_own_deny"], 1, 1, .file (b "a") 0o077⟩,
     ⟨["f_egrp_ok"], 2, 1, .file (b "b") 0o040⟩,
@@ -1974,7 +2173,7 @@ private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
     ⟨["ch_sg_f"], 1, 3, .file ByteArray.empty 0o644⟩,
     ⟨["ch_eg_f"], 1, 1, .file ByteArray.empty 0o644⟩,
     ⟨["sg_fg"], 2, 2, .dir 0o2777⟩,
-    ⟨["tgt_f"], 0, 0, .file (b "hi") 0o644⟩,
+    tgtFSpec,
     ⟨["tgt_d"], 0, 0, .dir 0o755⟩,
     ⟨["tgt_d", "c"], 0, 0, .file (b "hi") 0o644⟩,
     ⟨["st_ww"], 0, 0, .dir 0o1777⟩,
@@ -1989,6 +2188,8 @@ private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
     ⟨["st_ww", "reg_u1"], 1, 1, .file (b "r1") 0o666⟩,
     ⟨["st_ww", "fifo_u2"], 2, 2, .fifo 0o666⟩,
     ⟨["st_ww", "fifo_u0"], 0, 0, .fifo 0o666⟩,
+    ⟨["st_ww", "sock_u2"], 2, 2, .sock 0o666⟩,
+    ⟨["st_ww", "sock_u0"], 0, 0, .sock 0o666⟩,
     ⟨["st_ww", "sym_u2"], 2, 2, .symlink tgtF⟩,
     ⟨["st_ww", "sym_u0"], 0, 0, .symlink tgtF⟩,
     ⟨["st_ww", "sym_u1"], 1, 1, .symlink tgtF⟩,
@@ -1999,51 +2200,55 @@ private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
     ⟨["st_gw"], 0, 1, .dir 0o1770⟩,
     ⟨["st_gw", "reg_u2"], 2, 2, .file (b "g2") 0o666⟩,
     ⟨["st_gw", "fifo_u2"], 2, 2, .fifo 0o666⟩,
+    ⟨["st_gw", "sock_u2"], 2, 2, .sock 0o666⟩,
     ⟨["st_gw", "sym_u2"], 2, 2, .symlink tgtF⟩
   ]
-  for spec in fixtures do
+  let u0Fixtures : List FixtureSpec := [
+    ⟨["u0"], 0, 0, .dir 0o755⟩,
+    ⟨["u0", "f000"], 2, 2, .file (b "root") 0o000⟩,
+    ⟨["u0", "d000"], 2, 2, .dir 0o000⟩,
+    ⟨["u0", "d000", "c"], 2, 2, .file (b "in") 0o000⟩,
+    ⟨["u0", "st"], 2, 2, .dir 0o1777⟩,
+    ⟨["u0", "st", "reg"], 1, 1, .file (b "old") 0o666⟩,
+    ⟨["u0", "st", "sock"], 1, 1, .sock 0o666⟩,
+    ⟨["u0", "st", "fifo"], 1, 1, .fifo 0o666⟩,
+    ⟨["u0", "st", "del"], 1, 1, .file (b "bye") 0o000⟩,
+    ⟨["u0", "st", "sym"], 1, 1, .symlink tgtF⟩,
+    ⟨["u0", "st_gw"], 2, 1, .dir 0o1770⟩,
+    ⟨["u0", "st_gw", "sock"], 1, 1, .sock 0o666⟩
+  ]
+  for spec in fixtures ++ u0Fixtures do
     if !(← mkFixture rootAbs spec) then return ← nsSkip "multiuid" "fixture_setup_denied"
   discard <| rawSetUmask 0o022
+  let rel (segs : List String) : ByteArray := renderAbsPath ⟨rootAbs.segments ++ segs.map b⟩
+  let creds0 ← rawGetCreds
+  assertTrue s!"ns.mu.u0.creds got {repr creds0}" (creds0.1 == 0)
+  let mut envU0 ← syncFixtures "ns.mu.u0" rootAbs (← initEnv nsRoot 0o022 creds0)
+    (tgtFSpec :: u0Fixtures)
+  envU0 ← execExpect "ns.mu.u0.f000.r" envU0 (.readFile (rel ["u0", "f000"])) (.bytes (b "root"))
+  envU0 ← execExpect "ns.mu.u0.f000.w" envU0 (.writeFile (rel ["u0", "f000"]) (b "ok")) .unit
+  envU0 ← execExpect "ns.mu.u0.f000.ch" envU0 (.chmod (rel ["u0", "f000"]) 0o640) .unit
+  envU0 ← execExpect "ns.mu.u0.f000.s" envU0 (.stat (rel ["u0", "f000"])) (.info (.file 2 0o640))
+  envU0 ← execExpect "ns.mu.u0.d000.ld" envU0 (.listDir (rel ["u0", "d000"])) (.entries #[b "c"])
+  envU0 ← execExpect "ns.mu.u0.d000.rc" envU0 (.readFile (rel ["u0", "d000", "c"])) (.bytes (b "in"))
+  envU0 ← execExpect "ns.mu.u0.st_reg.w" envU0 (.writeFile (rel ["u0", "st", "reg"]) (b "new"))
+    (if envU0.2.protectedRegular >= 1 then .err .permissionDenied else .unit)
+  envU0 ← execExpect "ns.mu.u0.st_reg.r" envU0 (.readFile (rel ["u0", "st", "reg"]))
+    (.bytes (b (if envU0.2.protectedRegular >= 1 then "old" else "new")))
+  envU0 ← execExpect "ns.mu.u0.st_sock.w" envU0 (.writeFile (rel ["u0", "st", "sock"]) (b "x"))
+    (.err .permissionDenied)
+  envU0 ← execExpect "ns.mu.u0.st_gw_sock.w" envU0 (.writeFile (rel ["u0", "st_gw", "sock"]) (b "x"))
+    (.err .invalidInput)
+  envU0 ← checkStickyFifo "ns.mu.u0.st_fifo" envU0 (rel ["u0", "st", "fifo"])
+    (decide (envU0.2.protectedFifos >= 1))
+  envU0 ← execExpect "ns.mu.u0.st_del" envU0 (.unlink (rel ["u0", "st", "del"])) .unit
+  discard <| execExpect "ns.mu.u0.st_sym" envU0 (.stat (rel ["u0", "st", "sym"]))
+    (if envU0.2.protectedSymlinks then .err .permissionDenied else .info (.file 2 0o644))
   if !(← rawDropCreds 1 1 #[3]) then return ← nsSkip "multiuid" "drop_creds_denied"
   if (← rawLstatMeta nsRoot).isNone then return ← nsSkip "multiuid" "root_unsearchable_after_drop"
   let creds ← rawGetCreds
   assertTrue s!"ns.mu.creds got {repr creds}" (creds == (1, 1, #[3]))
-  let env0 ← initEnv nsRoot 0o022 creds
-  let mut nodes := env0.1.fs.nodes
-  let mut others := env0.2.others
-  let mut owners := env0.2.owners
-  let mut mounts := env0.2.mounts.insert rootAbs
-  for spec in fixtures do
-    let abs : AbsPath := ⟨rootAbs.segments ++ spec.rel.map b⟩
-    let p := renderAbsPath abs
-    let tag := ".".intercalate spec.rel
-    let some (md, uid, gid) ← rawLstatMeta p
-      | throw (IO.userError s!"ns.mu.meta.missing.{tag}")
-    assertTrue s!"ns.mu.meta.owner.{tag} got ({uid},{gid}) want ({spec.uid},{spec.gid})"
-      (uid == spec.uid && gid == spec.gid)
-    owners := owners.insert abs (uid, gid)
-    match spec.kind with
-    | .file data mode =>
-      assertTrue s!"ns.mu.meta.mode.{tag} got {md} want {mode}" (md == mode)
-      nodes := nodes.insert abs (.file data mode)
-    | .dir mode =>
-      assertTrue s!"ns.mu.meta.mode.{tag} got {md} want {mode}" (md == mode)
-      nodes := nodes.insert abs (.dir mode)
-    | .mountDir mode =>
-      assertTrue s!"ns.mu.meta.mode.{tag} got {md} want {mode}" (md == mode)
-      nodes := nodes.insert abs (.dir mode)
-      mounts := mounts.insert abs
-    | .fifo mode =>
-      assertTrue s!"ns.mu.meta.mode.{tag} got {md} want {mode}" (md == mode)
-      others := others.insert abs ⟨.fifo, mode⟩
-    | .symlink target =>
-      nodes := nodes.insert abs (.symlink target)
-  let mut env : Env := (
-    { env0.1 with fs := { env0.1.fs with nodes } },
-    { env0.2 with others, owners, mounts }
-  )
-  checkValid "ns.mu.init" env
-  let rel (segs : List String) : ByteArray := renderAbsPath ⟨rootAbs.segments ++ segs.map b⟩
+  let mut env ← syncFixtures "ns.mu" rootAbs (← initEnv nsRoot 0o022 creds) fixtures
   env ← execExpect "ns.mu.dac.own_deny" env (.readFile (rel ["f_own_deny"])) (.err .permissionDenied)
   env ← execExpect "ns.mu.dac.egrp_ok" env (.readFile (rel ["f_egrp_ok"])) (.bytes (b "b"))
   env ← execExpect "ns.mu.dac.egrp_deny" env (.readFile (rel ["f_egrp_deny"])) (.err .permissionDenied)
@@ -2097,14 +2302,13 @@ private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
     ("fifo_gw_u2", rel ["st_gw", "fifo_u2"], decide (env.2.protectedFifos >= 2)),
     ("fifo_ww_u0", rel ["st_ww", "fifo_u0"], false)
   ] do
-    let rfd ← rawOpenFifo p false
-    env ← try
-      let env' ← execExpect s!"ns.mu.prot.{tag}" env (.writeFile p (b "w"))
-        (if deny then .err .permissionDenied else .err .invalidInput)
-      assertTrue s!"ns.mu.prot.{tag}.eof" ((← rawReadEof rfd) == !deny)
-      pure env'
-    finally
-      rawCloseFd rfd
+    env ← checkStickyFifo s!"ns.mu.prot.{tag}" env p deny
+  env ← execExpect "ns.mu.prot.sock_ww_u2" env (.writeFile (rel ["st_ww", "sock_u2"]) (b "w"))
+    (.err .permissionDenied)
+  env ← execExpect "ns.mu.prot.sock_gw_u2" env (.writeFile (rel ["st_gw", "sock_u2"]) (b "w"))
+    (.err .invalidInput)
+  env ← execExpect "ns.mu.prot.sock_ww_u0" env (.writeFile (rel ["st_ww", "sock_u0"]) (b "w"))
+    (.err .invalidInput)
   env ← execExpect "ns.mu.prot.sym_lstat" env (.lstat (rel ["st_ww", "sym_u2"])) (.info (.symlink tgtF.size))
   env ← execExpect "ns.mu.prot.sym_rlink" env (.readLink (rel ["st_ww", "sym_u2"])) (.bytes tgtF)
   env ← execExpect "ns.mu.prot.sym_stat_u2" env (.stat (rel ["st_ww", "sym_u2"]))
