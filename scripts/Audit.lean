@@ -6,7 +6,6 @@ open Std (HashMap HashSet)
 inductive Role where | types | model | impl | iface | proofs | umbrella | other deriving BEq, Inhabited
 inductive SourceScope where | layer1 | proofs | fuzz | fuzzCommon deriving BEq
 inductive DeclKind where | proof | typeFormer | runtime deriving BEq
-inductive TraceMode where | ir | term deriving BEq, Hashable
 
 structure PkgEntry where
   deps : Array Name := #[]
@@ -80,8 +79,8 @@ def reachSet [BEq K] [Hashable K] (fuel : Nat) (next : K → Array K) (roots : A
   | (none, s) => some s
   | (some (), _) => none
 
-def checkReach [BEq K] [Hashable K] (cache : HashSet K) (step : K → Except E (Array K)) (roots : Array K)
-    (fuelErr : E) (fmt : E → String) : ErrM (HashSet K) := do
+def checkReach (cache : HashSet Name) (step : Name → Except E (Array Name)) (roots : Array Name)
+    (fuelErr : E) (fmt : E → String) : ErrM (HashSet Name) := do
   let (hit?, cache') := dfsReach 500000 cache step roots fuelErr
   if let some h := hit? then emit (fmt h)
   return cache'
@@ -102,13 +101,13 @@ def constRefs (ci : ConstantInfo) : Array Name :=
     | _ => #[]
   ci.type.getUsedConstants ++ val ++ extra
 
-def whnfPeel (env : Environment) : Nat → LocalContext → Nat → Expr → Option (LocalContext × Expr)
-  | 0, _, _, _ => none
-  | f + 1, lctx, k, e =>
+def whnfPeel (env : Environment) : Nat → LocalContext → Expr → Option (LocalContext × Expr)
+  | 0, _, _ => none
+  | f + 1, lctx, e =>
     match Kernel.whnf env lctx e with
     | .ok (.forallE n d b bi) =>
-      let fv : FVarId := { name := .num `_aud k }
-      whnfPeel env f (lctx.mkLocalDecl fv n d bi .default) (k + 1) (b.instantiate1 (.fvar fv))
+      let fv : FVarId := { name := .num `_aud lctx.decls.size }
+      whnfPeel env f (lctx.mkLocalDecl fv n d bi .default) (b.instantiate1 (.fvar fv))
     | .ok w => some (lctx, w)
     | .error _ => none
 
@@ -127,27 +126,22 @@ def zeroLevelParams : Level → Level
   | .param _ => .zero
   | l => l
 
-def classifyType (env : Environment) (onErr : DeclKind) (ty : Expr) : DeclKind :=
-  match whnfPeel env 1024 {} 0 ty with
-  | some (_, .sort l) => if l.normalize == .zero then .proof else .typeFormer
-  | some (lctx, w) =>
-    let isProp? : Option Bool := do
-      return isSortZero (← (Kernel.whnf env lctx (← (Kernel.check env lctx w).toOption)).toOption)
-    match isProp? with
-    | some true => .proof
-    | some false => .runtime
-    | none => onErr
-  | none => onErr
+def classifyType (env : Environment) (ty : Expr) : Option DeclKind :=
+  match whnfPeel env 1024 {} ty with
+  | some (_, .sort l) => some (if l.normalize == .zero then .proof else .typeFormer)
+  | some (lctx, w) => do
+    let s ← (Kernel.whnf env lctx (← (Kernel.check env lctx w).toOption)).toOption
+    return if isSortZero s then .proof else .runtime
+  | none => none
 
-def carriesType (env : Environment) (ty : Expr) : Bool :=
+def carriesType (env : Environment) (ty : Expr) (lctx0 : LocalContext := {}) : Bool :=
   let sortOf (lctx : LocalContext) (e : Expr) : Option Level := do
-    let t ← (Kernel.check env lctx e).toOption
-    match ← (Kernel.whnf env lctx t).toOption with
+    match ← (Kernel.whnf env lctx (← (Kernel.check env lctx e).toOption)).toOption with
     | .sort l => return l.normalize
     | _ => none
   let badSort (l : Level) : Bool :=
     l == .zero || hasImax l || (zeroLevelParams l).normalize != .succ .zero
-  match whnfPeel env 1024 {} 0 ty with
+  match whnfPeel env 1024 lctx0 ty with
   | none | some (_, .sort _) => true
   | some (lctx, ret) =>
     match sortOf lctx ret with
@@ -156,10 +150,11 @@ def carriesType (env : Environment) (ty : Expr) : Bool :=
       badSort rl || lctx.decls.any fun
         | none => false
         | some d =>
-          match whnfPeel env 1024 lctx 0 d.type with
-          | none => true
-          | some (_, .sort l) => badSort l.normalize
-          | some _ => (sortOf lctx d.type).map badSort |>.getD true
+          if lctx0.contains d.fvarId then false
+          else match whnfPeel env 1024 lctx d.type with
+            | none => true
+            | some (_, .sort l) => badSort l.normalize
+            | some _ => (sortOf lctx d.type).map badSort |>.getD true
 
 def pkgOf (pkgs : Array Name) (m : Name) : Option Name :=
   if !isProjectMod m || isRootUmbrella m || isSharedWorldMod m then none
@@ -439,7 +434,7 @@ def checkSourceFile (envStd : Environment) (path : System.FilePath) (scope : Sou
   return loop (src.utf8ByteSize + 1) ps0 ml0 errs
 
 def isIoOrBaseIoRet (env : Environment) (ty : Expr) : Bool :=
-  match whnfPeel env 1024 {} 0 ty with
+  match whnfPeel env 1024 {} ty with
   | none => false
   | some (lctx, ret) =>
     let world := Expr.const ``IO.RealWorld []
@@ -589,45 +584,39 @@ def checkExternAndIr (env : Environment) (manifest : HashMap Name PkgEntry)
             emit s!"SHADOWED_IR_DECL: {d.name} in {m} (declared in {env.header.moduleNames[declIdx]!})"
   let matchesExtern (name : Name) (ed : ExternAttrData) :=
     match externs.get? name, ed.entries with | some sym, [.standard `all sym'] => sym == sym' | _, _ => false
-  let traceStep (allowProjExt : Bool) : TraceMode × Name → Except (String × Name) (Array (TraceMode × Name))
-    | (.term, cur) =>
-      if cur == ``IO.RealWorld then .error ("FORBIDDEN_PURE_IO", cur)
-      else match env.find? cur with
-        | none => .error ("FORBIDDEN_PURE_IO", cur)
-        | some ci =>
-          let base := constRefs ci
-          .ok (((Compiler.getImplementedBy? env cur).elim base base.push).map (.term, ·))
-    | (.ir, cur) =>
-      let ioTag := if allowProjExt then "FORBIDDEN_STDLIB_IO" else "FORBIDDEN_PURE_IO"
-      if panicTargets.contains cur then .error ("FORBIDDEN_PANIC", cur)
-      else if impurePrims.contains cur then .error (ioTag, cur)
-      else if dupIr.contains cur then .error ("DUPLICATE_IR_DECL", cur)
-      else if shadowIr.contains cur then .error ("SHADOWED_IR_DECL", cur)
-      else
-        let entry? := irOwner.get? cur
-        let isProj := isProjectDecl env cur || entry?.any fun (oi, _) => isProjectMod env.header.moduleNames[oi]!
-        let implNext := if isProj then #[] else (Compiler.getImplementedBy? env cur).toArray.map (.ir, ·)
-        if Lean.isExtern env cur || (entry? matches some (_, .extern ..)) then
-          if isProj then
-            let okExt := match entry? with
-              | some (oi, .extern _ _ _ ed) => env.getModuleIdxFor? cur == some oi && matchesExtern cur ed
-              | _ => false
-            if !okExt then .error ("INVALID_EXTERN", cur)
-            else if !allowProjExt then .error ("FORBIDDEN_PURE_IO", cur) else .ok #[]
-          else if isNonProjIoExt cur then .error (ioTag, cur) else .ok implNext
-        else match entry? with
-          | some (_, .fdecl _ _ _ body _) =>
-            (collectIrCalls 10000 body).elim (.error ("IR_FUEL_EXHAUSTED", cur)) fun cs =>
-              .ok (cs.map (.ir, ·) ++ implNext)
-          | some (_, .extern ..) => .error ("INVALID_EXTERN", cur)
-          | none => if implNext.isEmpty then .error ("UNRESOLVED_IR_CALLEE", cur) else .ok implNext
-  let mut (safePure, safeIo) : HashSet (TraceMode × Name) × HashSet (TraceMode × Name) := ({}, {})
+  let rwStep (cur : Name) : Except Name (Array Name) :=
+    if cur == ``IO.RealWorld then .error cur
+    else match env.find? cur with
+      | none => .error cur
+      | some ci =>
+        let base := constRefs ci
+        .ok ((Compiler.getImplementedBy? env cur).elim base base.push)
+  let irStep (allowProjExt : Bool) (cur : Name) : Except (String × Name) (Array Name) :=
+    let ioTag := if allowProjExt then "FORBIDDEN_STDLIB_IO" else "FORBIDDEN_PURE_IO"
+    if panicTargets.contains cur then .error ("FORBIDDEN_PANIC", cur)
+    else if impurePrims.contains cur then .error (ioTag, cur)
+    else if dupIr.contains cur then .error ("DUPLICATE_IR_DECL", cur)
+    else if shadowIr.contains cur then .error ("SHADOWED_IR_DECL", cur)
+    else
+      let entry? := irOwner.get? cur
+      let isProj := isProjectDecl env cur || entry?.any fun (oi, _) => isProjectMod env.header.moduleNames[oi]!
+      let implNext := if isProj then #[] else (Compiler.getImplementedBy? env cur).toArray
+      if Lean.isExtern env cur || (entry? matches some (_, .extern ..)) then
+        if isProj then
+          let okExt := match entry? with
+            | some (oi, .extern _ _ _ ed) => env.getModuleIdxFor? cur == some oi && matchesExtern cur ed
+            | _ => false
+          if !okExt then .error ("INVALID_EXTERN", cur)
+          else if !allowProjExt then .error ("FORBIDDEN_PURE_IO", cur) else .ok #[]
+        else if isNonProjIoExt cur then .error (ioTag, cur) else .ok implNext
+      else match entry? with
+        | some (_, .fdecl _ _ _ body _) =>
+          (collectIrCalls 10000 body).elim (.error ("IR_FUEL_EXHAUSTED", cur)) (.ok <| · ++ implNext)
+        | _ => if implNext.isEmpty then .error ("UNRESOLVED_IR_CALLEE", cur) else .ok implNext
+  let mut (safeRw, safeIrPure, safeIrIo) : HashSet Name × HashSet Name × HashSet Name := ({}, {}, {})
   let mut totalSeeds := 0
   for mi in projMods do
     emitIf mi.data.isModule s!"FORBIDDEN_MODULE_ARTIFACT: {mi.name}"
-    for c in mi.data.constants do
-      if let some (oi, _) := irOwner.get? c.name then
-        emitIf (oi != mi.idx && !shadowIr.contains c.name) s!"SHADOWED_IR_DECL: {c.name} in {mi.name} (IR owned by {env.header.moduleNames[oi]!})"
     let allIr := sortStr (toString ·.name) (IR.declMapExt.getModuleIREntries env mi.idx)
     let mut (badIrExt, seenIrExt, localIr) : HashSet Name × HashSet Name × HashSet Name := ({}, {}, {})
     for d in allIr do
@@ -655,23 +644,26 @@ def checkExternAndIr (env : Environment) (manifest : HashMap Name PkgEntry)
       (manifest.get? p).map (·.extBoundary) == some true && mi.name == .str p "Interface"
     for c in mi.data.constants do
       if !isIoIface then
-        safePure ← checkReach safePure (traceStep false) #[(.term, c.name)] ("FORBIDDEN_PURE_IO", c.name) fun (t, h) =>
-          s!"{t}: {c.name} in {mi.name} (uses {h})"
+        safeRw ← checkReach safeRw rwStep #[c.name] c.name fun h =>
+          s!"FORBIDDEN_PURE_IO: {c.name} in {mi.name} (uses {h})"
       if (declRangeExt.find? env c.name).isSome && !externs.contains c.name && !Lean.isExtern env c.name then
         -- Structure projections are lowered inline without standalone IR entries.
-        let isRuntimeDef := (c matches .defnInfo _) && !isNoncomputable env c.name && !c.isUnsafe &&
-          (env.getProjectionFnInfo? c.name).isNone &&
-          classifyType env .runtime (instLevel (.succ .zero) c c.type) == .runtime
-        emitIf (isRuntimeDef && !localIr.contains c.name) s!"MISSING_IR_DECL: {c.name} in {mi.name}"
-        emitIf (!isRuntimeDef && localIr.contains c.name) s!"SHADOWED_IR_DECL: {c.name} in {mi.name} (collides with local IR)"
+        let kind? :=
+          if (c matches .defnInfo _) && !isNoncomputable env c.name && !c.isUnsafe && (env.getProjectionFnInfo? c.name).isNone then
+            classifyType env (instLevel (.succ .zero) c c.type)
+          else some .proof
+        match kind?, localIr.contains c.name with
+        | some .runtime, true | some .proof, false | some .typeFormer, false => pure ()
+        | _, false => emit s!"MISSING_IR_DECL: {c.name} in {mi.name}"
+        | _, true => emit s!"SHADOWED_IR_DECL: {c.name} in {mi.name} (collides with local IR)"
     let seeds := dedupBy (·.name) allIr
     totalSeeds := totalSeeds + seeds.size
     for d in seeds do
       if !badIrExt.contains d.name && !dupIr.contains d.name && !shadowIr.contains d.name then
-        let cache := if isIoIface then safeIo else safePure
-        let cache' ← checkReach cache (traceStep isIoIface) #[(.ir, d.name)] ("IR_FUEL_EXHAUSTED", d.name) fun (t, h) =>
+        let cache := if isIoIface then safeIrIo else safeIrPure
+        let cache' ← checkReach cache (irStep isIoIface) #[d.name] ("IR_FUEL_EXHAUSTED", d.name) fun (t, h) =>
           s!"{t}: {d.name} in {mi.name} (IR calls {h})"
-        if isIoIface then safeIo := cache' else safePure := cache'
+        if isIoIface then safeIrIo := cache' else safeIrPure := cache'
   return totalSeeds
 
 def isAllowedCrossMod (pkgs : Array Name) (manifest : HashMap Name PkgEntry)
@@ -749,44 +741,46 @@ def hasPropSig (env : Environment) (root : Expr) : Option String :=
     | .mdata _ b, args => peel b args
     | .app f a, args => peel f (a :: args)
     | fn, args => (fn, args)
-  let rec go : Nat → Array (LocalContext × Expr) → Nat → Option String
-    | 0, w, _ => if w.isEmpty then none else some "FORBIDDEN_LAYER1_PROOF_TYPE"
-    | f + 1, w, k =>
-      if h : w.size = 0 then none
+  let rec go : Nat → Array (LocalContext × Expr) → Bool → Option String
+    | 0, w, sawProp => if w.isEmpty && !sawProp then none else some "FORBIDDEN_LAYER1_PROOF_TYPE"
+    | f + 1, w, sawProp =>
+      if h : w.size = 0 then if sawProp then some "FORBIDDEN_LAYER1_PROOF_TYPE" else none
       else
         let (lctx, e) := w[w.size - 1]
         let w := w.pop
         match peel e [] with
         | (.const ``autoParam _, _) => some "FORBIDDEN_LAYER1_AUTOPARAM"
         | (.const ``optParam _, [ty, dv]) =>
-          match whnfPeel env 1024 lctx 0 ty with
-          | none => some "FORBIDDEN_LAYER1_PROOF_TYPE"
-          | some (_, .sort _) => go f ((w.push (lctx, dv)).push (lctx, ty)) k
-          | some _ => go f (w.push (lctx, ty)) k
-        | (.letE _ _ v b _, args) => go f (w.push (lctx, args.foldl .app (b.instantiate1 v))) k
-        | (.lam _ _ b _, a :: rest) => go f (w.push (lctx, rest.foldl .app (b.instantiate1 a))) k
+          go f (if carriesType env ty lctx then (w.push (lctx, dv)).push (lctx, ty) else w.push (lctx, ty)) sawProp
+        | (.letE _ _ v b _, args) => go f (w.push (lctx, args.foldl .app (b.instantiate1 v))) sawProp
+        | (.lam _ _ b _, a :: rest) => go f (w.push (lctx, rest.foldl .app (b.instantiate1 a))) sawProp
         | _ =>
           match Kernel.whnf env lctx e with
-          | .error _ => some "FORBIDDEN_LAYER1_PROOF_TYPE"
-          | .ok (.sort l) => if l.normalize == .zero then some "FORBIDDEN_LAYER1_PROOF_TYPE" else go f w k
+          | .error _ => go f w true
+          | .ok (.sort l) => go f w (sawProp || l.normalize == .zero)
           | .ok r =>
             let badTy : Option Bool := do
               let ty ← (Kernel.check env lctx r).toOption
               if isSortZero (← (Kernel.whnf env lctx ty).toOption) then return true
               let s ← (Kernel.check env lctx ty).toOption
               return isSortZero (← (Kernel.whnf env lctx s).toOption)
-            if badTy.getD true then some "FORBIDDEN_LAYER1_PROOF_TYPE"
-            else match r with
+            let sawProp := sawProp || badTy.getD true
+            match r with
               | .forallE n d b bi | .lam n d b bi =>
-                let fv : FVarId := { name := .num `_l1 k }
-                go f ((w.push (lctx.mkLocalDecl fv n d bi .default, b.instantiate1 (.fvar fv))).push (lctx, d)) (k + 1)
-              | .app fn a => match peel r [] with
-                | (.const ``Decidable _, [p]) => match peel p [] with
-                  | (.const ``Eq _, [α, x, y]) => go f (((w.push (lctx, α)).push (lctx, x)).push (lctx, y)) k
-                  | _ => go f ((w.push (lctx, fn)).push (lctx, a)) k
-                | _ => go f ((w.push (lctx, fn)).push (lctx, a)) k
-              | _ => go f w k
-  go 4096 #[({}, root)] 0
+                let fv : FVarId := { name := .num `_l1 lctx.decls.size }
+                go f ((w.push (lctx.mkLocalDecl fv n d bi .default, b.instantiate1 (.fvar fv))).push (lctx, d)) sawProp
+              | .app fn a =>
+                let decEq? := match peel r [] with
+                  | (.const ``Decidable _, [p]) => match peel p [] with
+                    | (.const ``Eq _, [α, x, y]) => if x.isFVar && y.isFVar && x != y then some α else none
+                    | _ => none
+                  | _ => none
+                if let some α := decEq? then go f (w.push (lctx, α)) sawProp
+                else
+                  let keepA := (Kernel.check env lctx a).toOption.map (carriesType env · lctx) |>.getD true
+                  go f (if keepA then (w.push (lctx, fn)).push (lctx, a) else w.push (lctx, fn)) sawProp
+              | _ => go f w sawProp
+  go 4096 #[({}, root)] false
 
 def checkLayer1NoProofs (env : Environment) (projMods : Array ModInfo) : (Nat × Nat) × Array String := runErrM do
   let mut (modN, constN) := (0, 0)
@@ -821,10 +815,11 @@ def checkLayer1NoProofs (env : Environment) (projMods : Array ModInfo) : (Nat ×
         else
           let priv := isEffPrivate c
           let ty0 := instLevel .zero c c.type
-          let kind := classifyType env .proof ty0
+          let kind := (classifyType env ty0).getD .proof
+          let carries := (c matches .defnInfo _) && carriesType env c.type
           let sigTag? := hasPropSig env ty0
           let bodyTag? := match c with
-            | .defnInfo dv => if kind == .typeFormer then hasPropSig env (instLevel .zero c dv.value) else none
+            | .defnInfo dv => if kind == .typeFormer || carries then hasPropSig env (instLevel .zero c dv.value) else none
             | _ => none
           let ctorErrs := match c with
             | .inductInfo iv => iv.ctors.toArray.filterMap fun cn =>
@@ -851,13 +846,13 @@ def checkLayer1NoProofs (env : Environment) (projMods : Array ModInfo) : (Nat ×
             for (cn, tag) in ctorErrs do
               emit s!"{tag}: {cn} in {m}"
             let sRoots := c.type.getUsedConstants ++ match c with
-              | .defnInfo dv => if carriesType env c.type then dv.value.getUsedConstants else #[]
+              | .defnInfo dv => if carries then dv.value.getUsedConstants else #[]
               | .inductInfo iv => iv.ctors.foldl (init := #[]) fun acc cn =>
                 acc ++ ((env.find? cn).map (·.type.getUsedConstants) |>.getD #[])
               | _ => #[]
             pubSigChecks := pubSigChecks.push (c.name, sRoots)
             if let .defnInfo dv := c then
-              if kind == .runtime && !carriesType env c.type then
+              if kind == .runtime && !carries then
                 liveRoots := liveRoots ++ dv.value.getUsedConstants
     if !privProofs.isEmpty then
       let sigLeakStep (n : Name) : Except Name (Array Name) :=
