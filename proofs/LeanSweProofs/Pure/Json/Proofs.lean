@@ -4,33 +4,33 @@ namespace LeanSweProofs.Pure.Json
 
 open LeanSwe.Pure.Json
 
-private abbrev IsWs (c : Char) : Prop :=
+abbrev IsWs (c : Char) : Prop :=
   c = ' ' ∨ c = '\t' ∨ c = '\n' ∨ c = '\r'
 
-private def AllWs (cs : List Char) : Prop :=
+def AllWs (cs : List Char) : Prop :=
   ∀ c ∈ cs, IsWs c
 
-private abbrev IsDigit (c : Char) : Prop :=
+abbrev IsDigit (c : Char) : Prop :=
   '0' ≤ c ∧ c ≤ '9'
 
-private abbrev IsDigit19 (c : Char) : Prop :=
+abbrev IsDigit19 (c : Char) : Prop :=
   '1' ≤ c ∧ c ≤ '9'
 
-private def HexVal (c : Char) (v : Nat) : Prop :=
+def HexVal (c : Char) (v : Nat) : Prop :=
   ('0' ≤ c ∧ c ≤ '9' ∧ v = c.toNat - 0x30) ∨
   ('a' ≤ c ∧ c ≤ 'f' ∧ v = c.toNat - 0x61 + 10) ∨
   ('A' ≤ c ∧ c ≤ 'F' ∧ v = c.toNat - 0x41 + 10)
 
-private def Hex4 (cs : List Char) (u : Nat) : Prop :=
+def Hex4 (cs : List Char) (u : Nat) : Prop :=
   ∃ c0 c1 c2 c3 d0 d1 d2 d3,
     cs = [c0, c1, c2, c3] ∧
     HexVal c0 d0 ∧ HexVal c1 d1 ∧ HexVal c2 d2 ∧ HexVal c3 d3 ∧
     u = d0 * 4096 + d1 * 256 + d2 * 16 + d3
 
-private def digitsVal (init : Nat) (ds : List Char) : Nat :=
+def digitsVal (init : Nat) (ds : List Char) : Nat :=
   ds.foldl (fun a c => a * 10 + (c.toNat - 0x30)) init
 
-private inductive JsonChar : List Char → Char → Prop where
+inductive JsonChar : List Char → Char → Prop where
   | unescaped (c : Char) (hlo : 0x20 ≤ c.toNat) (hq : c ≠ '"') (hb : c ≠ '\\') :
       JsonChar [c] c
   | quote : JsonChar ['\\', '"'] '"'
@@ -50,23 +50,23 @@ private inductive JsonChar : List Char → Char → Prop where
       (hlo1 : 0xDC00 ≤ u2) (hlo2 : u2 ≤ 0xDFFF) :
       JsonChar ('\\' :: 'u' :: hs1 ++ '\\' :: 'u' :: hs2) (Char.ofNatAux _ h)
 
-private inductive JsonChars : List Char → List Char → Prop where
+inductive JsonChars : List Char → List Char → Prop where
   | nil : JsonChars [] []
   | cons {tok rest : List Char} {c : Char} {cs : List Char} :
       JsonChar tok c → JsonChars rest cs → JsonChars (tok ++ rest) (c :: cs)
 
-private def JsonStr (cs : List Char) (s : String) : Prop :=
+def JsonStr (cs : List Char) (s : String) : Prop :=
   ∃ body, cs = '"' :: body ++ ['"'] ∧ JsonChars body s.toList
 
-private def JsonInt (cs ds : List Char) : Prop :=
+def JsonInt (cs ds : List Char) : Prop :=
   (cs = ['0'] ∧ ds = ['0']) ∨
   (∃ d rest, cs = d :: rest ∧ IsDigit19 d ∧ (∀ c ∈ rest, IsDigit c) ∧ ds = d :: rest)
 
-private def JsonFrac (cs ds : List Char) : Prop :=
+def JsonFrac (cs ds : List Char) : Prop :=
   (cs = [] ∧ ds = []) ∨
   (∃ d rest, cs = '.' :: d :: rest ∧ IsDigit d ∧ (∀ c ∈ rest, IsDigit c) ∧ ds = d :: rest)
 
-private def JsonExp (cs : List Char) (e : Int) : Prop :=
+def JsonExp (cs : List Char) (e : Int) : Prop :=
   (cs = [] ∧ e = 0) ∨
   (∃ ec sign neg d rest,
     (ec = 'e' ∨ ec = 'E') ∧
@@ -75,7 +75,7 @@ private def JsonExp (cs : List Char) (e : Int) : Prop :=
     IsDigit d ∧ (∀ c ∈ rest, IsDigit c) ∧
     e = if neg then -(Int.ofNat (digitsVal 0 (d :: rest))) else Int.ofNat (digitsVal 0 (d :: rest)))
 
-private def JsonNum (cs : List Char) (num : JsonNumber) : Prop :=
+def JsonNum (cs : List Char) (num : JsonNumber) : Prop :=
   ∃ sign neg ic id fc fd ec e,
     ((sign = [] ∧ neg = false) ∨ (sign = ['-'] ∧ neg = true)) ∧
     JsonInt ic id ∧ JsonFrac fc fd ∧ JsonExp ec e ∧
@@ -85,17 +85,17 @@ private def JsonNum (cs : List Char) (num : JsonNumber) : Prop :=
       exponent := e - Int.ofNat fd.length
     }
 
-private inductive SyntaxKind where
+inductive SyntaxKind where
   | val
   | arrElems
   | objFields
 
-private def SyntaxOut : SyntaxKind → Type
+def SyntaxOut : SyntaxKind → Type
   | .val => Json
   | .arrElems => List Json
   | .objFields => List (String × Json)
 
-private inductive JsonSyntax : (k : SyntaxKind) → List Char → SyntaxOut k → Prop where
+inductive JsonSyntax : (k : SyntaxKind) → List Char → SyntaxOut k → Prop where
   | null : JsonSyntax .val ['n', 'u', 'l', 'l'] .null
   | trueLit : JsonSyntax .val ['t', 'r', 'u', 'e'] (.bool true)
   | falseLit : JsonSyntax .val ['f', 'a', 'l', 's', 'e'] (.bool false)
@@ -1989,25 +1989,46 @@ private theorem appendString_append (acc s : String) :
   apply String.toList_inj.mp
   simp [List.append_assoc]
 
-private theorem taskWeight_pos (t : Impl.RenderTask) : 0 < Impl.taskWeight t := by
+private def jsonWeight : Json → Nat
+  | .arr items => 1 + goArr items.toList
+  | .obj fields => 1 + goObj fields.toList
+  | _ => 1
+where
+  goArr : List Json → Nat
+    | [] => 1
+    | x :: xs => jsonWeight x + 1 + goArr xs
+  goObj : List (String × Json) → Nat
+    | [] => 1
+    | kv :: xs => jsonWeight kv.2 + 1 + goObj xs
+
+private def taskWeight : Impl.RenderTask → Nat
+  | .val v => jsonWeight v
+  | .arrRest items idx => jsonWeight.goArr (items.toList.drop idx)
+  | .objRest fields idx => jsonWeight.goObj (fields.toList.drop idx)
+
+private def tasksWeight : List Impl.RenderTask → Nat
+  | [] => 0
+  | t :: ts => taskWeight t + tasksWeight ts
+
+private theorem taskWeight_pos (t : Impl.RenderTask) : 0 < taskWeight t := by
   cases t with
-  | val v => cases v <;> simp only [Impl.taskWeight, Impl.jsonWeight] <;> omega
+  | val v => cases v <;> simp only [taskWeight, jsonWeight] <;> omega
   | arrRest items idx =>
-    dsimp only [Impl.taskWeight]
-    cases items.toList.drop idx <;> simp only [Impl.jsonWeight.goArr] <;> omega
+    dsimp only [taskWeight]
+    cases items.toList.drop idx <;> simp only [jsonWeight.goArr] <;> omega
   | objRest fields idx =>
-    dsimp only [Impl.taskWeight]
-    cases fields.toList.drop idx <;> simp only [Impl.jsonWeight.goObj] <;> omega
+    dsimp only [taskWeight]
+    cases fields.toList.drop idx <;> simp only [jsonWeight.goObj] <;> omega
 
 private theorem renderGo_append (n : Nat) :
-    ∀ tasks acc, Impl.tasksWeight tasks ≤ n →
+    ∀ tasks acc, tasksWeight tasks ≤ n →
       Impl.renderGo tasks acc = acc ++ Impl.renderGo tasks "" := by
   induction n with
   | zero =>
     intro tasks acc hw
     cases tasks with
     | nil => simp [Impl.renderGo]
-    | cons t _ => have := taskWeight_pos t; simp [Impl.tasksWeight] at hw; omega
+    | cons t _ => have := taskWeight_pos t; simp [tasksWeight] at hw; omega
   | succ k ih =>
     intro tasks acc hw
     rw [Impl.renderGo.eq_def tasks acc, Impl.renderGo.eq_def tasks ""]
@@ -2020,41 +2041,41 @@ private theorem renderGo_append (n : Nat) :
         cases v with
         | null =>
           dsimp only
-          have hlt : Impl.tasksWeight ts ≤ k := by simp [Impl.tasksWeight, Impl.taskWeight, Impl.jsonWeight] at hw; omega
+          have hlt : tasksWeight ts ≤ k := by simp [tasksWeight, taskWeight, jsonWeight] at hw; omega
           rw [ih ts (acc ++ "null") hlt, ih ts ("" ++ "null") hlt, String.append_assoc]
           simp
         | bool b =>
           cases b <;> {
             dsimp only
-            have hlt : Impl.tasksWeight ts ≤ k := by simp [Impl.tasksWeight, Impl.taskWeight, Impl.jsonWeight] at hw; omega
+            have hlt : tasksWeight ts ≤ k := by simp [tasksWeight, taskWeight, jsonWeight] at hw; omega
             rw [ih ts _ hlt, ih ts ("" ++ _) hlt, String.append_assoc]
             simp
           }
         | num num =>
           dsimp only
-          have hlt : Impl.tasksWeight ts ≤ k := by simp [Impl.tasksWeight, Impl.taskWeight, Impl.jsonWeight] at hw; omega
+          have hlt : tasksWeight ts ≤ k := by simp [tasksWeight, taskWeight, jsonWeight] at hw; omega
           rw [appendNumber_append acc num, ih ts _ hlt, ih ts (Impl.appendNumber "" num) hlt, String.append_assoc]
         | str s =>
           dsimp only
-          have hlt : Impl.tasksWeight ts ≤ k := by simp [Impl.tasksWeight, Impl.taskWeight, Impl.jsonWeight] at hw; omega
+          have hlt : tasksWeight ts ≤ k := by simp [tasksWeight, taskWeight, jsonWeight] at hw; omega
           rw [appendString_append acc s, ih ts _ hlt, ih ts (Impl.appendString "" s) hlt, String.append_assoc]
         | arr items =>
           dsimp only
-          have hlt : Impl.tasksWeight (.arrRest items 0 :: ts) ≤ k := by
-            simp only [Impl.tasksWeight, Impl.taskWeight, Impl.jsonWeight, List.drop_zero] at hw ⊢; omega
+          have hlt : tasksWeight (.arrRest items 0 :: ts) ≤ k := by
+            simp only [tasksWeight, taskWeight, jsonWeight, List.drop_zero] at hw ⊢; omega
           rw [ih _ (acc.push '[') hlt, ih _ ("".push '[') hlt, push_as_append acc '[', String.append_assoc]
         | obj fields =>
           dsimp only
-          have hlt : Impl.tasksWeight (.objRest fields 0 :: ts) ≤ k := by
-            simp only [Impl.tasksWeight, Impl.taskWeight, Impl.jsonWeight, List.drop_zero] at hw ⊢; omega
+          have hlt : tasksWeight (.objRest fields 0 :: ts) ≤ k := by
+            simp only [tasksWeight, taskWeight, jsonWeight, List.drop_zero] at hw ⊢; omega
           rw [ih _ (acc.push '{') hlt, ih _ ("".push '{') hlt, push_as_append acc '{', String.append_assoc]
       | arrRest items idx =>
         by_cases hi : idx < items.size
-        · have hdrop : Impl.jsonWeight.goArr (items.toList.drop idx) =
-              Impl.jsonWeight items[idx] + 1 + Impl.jsonWeight.goArr (items.toList.drop (idx + 1)) := by
-            rw [List.drop_eq_getElem_cons (by simpa using hi), Impl.jsonWeight.goArr]; rfl
-          have hlt : Impl.tasksWeight (.val items[idx] :: .arrRest items (idx + 1) :: ts) ≤ k := by
-            simp only [Impl.tasksWeight, Impl.taskWeight, hdrop] at hw ⊢; omega
+        · have hdrop : jsonWeight.goArr (items.toList.drop idx) =
+              jsonWeight items[idx] + 1 + jsonWeight.goArr (items.toList.drop (idx + 1)) := by
+            rw [List.drop_eq_getElem_cons (by simpa using hi), jsonWeight.goArr]; rfl
+          have hlt : tasksWeight (.val items[idx] :: .arrRest items (idx + 1) :: ts) ≤ k := by
+            simp only [tasksWeight, taskWeight, hdrop] at hw ⊢; omega
           simp only [hi, dite_true]
           rw [ih _ _ hlt, ih _ (if (idx == 0) = true then "" else "".push ',') hlt]
           by_cases hz : idx = 0
@@ -2062,16 +2083,16 @@ private theorem renderGo_append (n : Nat) :
           · simp only [beq_false_of_ne hz, Bool.false_eq_true, ite_false]
             rw [push_as_append acc ',', String.append_assoc]
         · have hpos := taskWeight_pos (.arrRest items idx)
-          have hlt : Impl.tasksWeight ts ≤ k := by simp only [Impl.tasksWeight] at hw; omega
+          have hlt : tasksWeight ts ≤ k := by simp only [tasksWeight] at hw; omega
           simp only [hi, dite_false]
           rw [ih _ (acc.push ']') hlt, ih _ ("".push ']') hlt, push_as_append acc ']', String.append_assoc]
       | objRest fields idx =>
         by_cases hi : idx < fields.size
-        · have hdrop : Impl.jsonWeight.goObj (fields.toList.drop idx) =
-              Impl.jsonWeight fields[idx].2 + 1 + Impl.jsonWeight.goObj (fields.toList.drop (idx + 1)) := by
-            rw [List.drop_eq_getElem_cons (by simpa using hi), Impl.jsonWeight.goObj]; rfl
-          have hlt : Impl.tasksWeight (.val fields[idx].2 :: .objRest fields (idx + 1) :: ts) ≤ k := by
-            simp only [Impl.tasksWeight, Impl.taskWeight, hdrop] at hw ⊢; omega
+        · have hdrop : jsonWeight.goObj (fields.toList.drop idx) =
+              jsonWeight fields[idx].2 + 1 + jsonWeight.goObj (fields.toList.drop (idx + 1)) := by
+            rw [List.drop_eq_getElem_cons (by simpa using hi), jsonWeight.goObj]; rfl
+          have hlt : tasksWeight (.val fields[idx].2 :: .objRest fields (idx + 1) :: ts) ≤ k := by
+            simp only [tasksWeight, taskWeight, hdrop] at hw ⊢; omega
           simp only [hi, dite_true]
           rw [ih _ _ hlt, ih _ ((Impl.appendString (if (idx == 0) = true then "" else "".push ',') fields[idx].1).push ':') hlt]
           apply String.toList_inj.mp
@@ -2084,12 +2105,12 @@ private theorem renderGo_append (n : Nat) :
             rw [appendString_append (acc.push ','), appendString_append ("".push ',')]
             simp [List.append_assoc]
         · have hpos := taskWeight_pos (.objRest fields idx)
-          have hlt : Impl.tasksWeight ts ≤ k := by simp only [Impl.tasksWeight] at hw; omega
+          have hlt : tasksWeight ts ≤ k := by simp only [tasksWeight] at hw; omega
           simp only [hi, dite_false]
           rw [ih _ (acc.push '}') hlt, ih _ ("".push '}') hlt, push_as_append acc '}', String.append_assoc]
 
 private theorem renderGo_cons_aux (n : Nat) :
-    ∀ t ts, Impl.taskWeight t ≤ n →
+    ∀ t ts, taskWeight t ≤ n →
       Impl.renderGo (t :: ts) "" = Impl.renderGo [t] "" ++ Impl.renderGo ts "" := by
   induction n with
   | zero => intro t _ hw; have := taskWeight_pos t; omega
@@ -2111,25 +2132,25 @@ private theorem renderGo_cons_aux (n : Nat) :
         simp [Impl.renderGo]
       | arr items =>
         dsimp only
-        have hlt : Impl.taskWeight (.arrRest items 0) ≤ k := by
-          simp only [Impl.taskWeight, Impl.jsonWeight, List.drop_zero] at hw ⊢; omega
+        have hlt : taskWeight (.arrRest items 0) ≤ k := by
+          simp only [taskWeight, jsonWeight, List.drop_zero] at hw ⊢; omega
         rw [renderGo_append _ (_ :: ts) _ (Nat.le_refl _), renderGo_append _ [_] _ (Nat.le_refl _),
           ih _ ts hlt, String.append_assoc]
       | obj fields =>
         dsimp only
-        have hlt : Impl.taskWeight (.objRest fields 0) ≤ k := by
-          simp only [Impl.taskWeight, Impl.jsonWeight, List.drop_zero] at hw ⊢; omega
+        have hlt : taskWeight (.objRest fields 0) ≤ k := by
+          simp only [taskWeight, jsonWeight, List.drop_zero] at hw ⊢; omega
         rw [renderGo_append _ (_ :: ts) _ (Nat.le_refl _), renderGo_append _ [_] _ (Nat.le_refl _),
           ih _ ts hlt, String.append_assoc]
     | arrRest items idx =>
       by_cases hi : idx < items.size
-      · have hdrop : Impl.jsonWeight.goArr (items.toList.drop idx) =
-            Impl.jsonWeight items[idx] + 1 + Impl.jsonWeight.goArr (items.toList.drop (idx + 1)) := by
-          rw [List.drop_eq_getElem_cons (by simpa using hi), Impl.jsonWeight.goArr]; rfl
-        have hlt1 : Impl.taskWeight (.val items[idx]) ≤ k := by
-          simp only [Impl.taskWeight, hdrop] at hw ⊢; omega
-        have hlt2 : Impl.taskWeight (.arrRest items (idx + 1)) ≤ k := by
-          simp only [Impl.taskWeight, hdrop] at hw ⊢; omega
+      · have hdrop : jsonWeight.goArr (items.toList.drop idx) =
+            jsonWeight items[idx] + 1 + jsonWeight.goArr (items.toList.drop (idx + 1)) := by
+          rw [List.drop_eq_getElem_cons (by simpa using hi), jsonWeight.goArr]; rfl
+        have hlt1 : taskWeight (.val items[idx]) ≤ k := by
+          simp only [taskWeight, hdrop] at hw ⊢; omega
+        have hlt2 : taskWeight (.arrRest items (idx + 1)) ≤ k := by
+          simp only [taskWeight, hdrop] at hw ⊢; omega
         simp only [hi, dite_true]
         rw [renderGo_append _ (_ :: _ :: ts) _ (Nat.le_refl _),
           renderGo_append _ [_, _] _ (Nat.le_refl _),
@@ -2139,13 +2160,13 @@ private theorem renderGo_cons_aux (n : Nat) :
         simp [Impl.renderGo]
     | objRest fields idx =>
       by_cases hi : idx < fields.size
-      · have hdrop : Impl.jsonWeight.goObj (fields.toList.drop idx) =
-            Impl.jsonWeight fields[idx].2 + 1 + Impl.jsonWeight.goObj (fields.toList.drop (idx + 1)) := by
-          rw [List.drop_eq_getElem_cons (by simpa using hi), Impl.jsonWeight.goObj]; rfl
-        have hlt1 : Impl.taskWeight (.val fields[idx].2) ≤ k := by
-          simp only [Impl.taskWeight, hdrop] at hw ⊢; omega
-        have hlt2 : Impl.taskWeight (.objRest fields (idx + 1)) ≤ k := by
-          simp only [Impl.taskWeight, hdrop] at hw ⊢; omega
+      · have hdrop : jsonWeight.goObj (fields.toList.drop idx) =
+            jsonWeight fields[idx].2 + 1 + jsonWeight.goObj (fields.toList.drop (idx + 1)) := by
+          rw [List.drop_eq_getElem_cons (by simpa using hi), jsonWeight.goObj]; rfl
+        have hlt1 : taskWeight (.val fields[idx].2) ≤ k := by
+          simp only [taskWeight, hdrop] at hw ⊢; omega
+        have hlt2 : taskWeight (.objRest fields (idx + 1)) ≤ k := by
+          simp only [taskWeight, hdrop] at hw ⊢; omega
         simp only [hi, dite_true]
         rw [renderGo_append _ (_ :: _ :: ts) _ (Nat.le_refl _),
           renderGo_append _ [_, _] _ (Nat.le_refl _),
@@ -2155,7 +2176,7 @@ private theorem renderGo_cons_aux (n : Nat) :
         simp [Impl.renderGo]
 
 private theorem renderTask_valid (n : Nat) :
-    ∀ t, Impl.taskWeight t ≤ n →
+    ∀ t, taskWeight t ≤ n →
       match t with
       | .val v => JsonSyntax .val (Impl.renderGo [.val v] "").toList v
       | .arrRest items idx =>
@@ -2193,8 +2214,8 @@ private theorem renderTask_valid (n : Nat) :
         simpa [Impl.renderGo, htok] using JsonSyntax.str hstr
       | arr items =>
         dsimp only
-        have hlt : Impl.taskWeight (.arrRest items 0) ≤ k := by
-          simp only [Impl.taskWeight, Impl.jsonWeight, List.drop_zero] at hw ⊢; omega
+        have hlt : taskWeight (.arrRest items 0) ≤ k := by
+          simp only [taskWeight, jsonWeight, List.drop_zero] at hw ⊢; omega
         have hsub := ih (.arrRest items 0) hlt
         dsimp only at hsub
         rw [renderGo_append _ _ _ (Nat.le_refl _)]
@@ -2214,8 +2235,8 @@ private theorem renderTask_valid (n : Nat) :
           simpa [List.append_assoc] using JsonSyntax.arrNonEmpty allWs_nil helems allWs_nil
       | obj fields =>
         dsimp only
-        have hlt : Impl.taskWeight (.objRest fields 0) ≤ k := by
-          simp only [Impl.taskWeight, Impl.jsonWeight, List.drop_zero] at hw ⊢; omega
+        have hlt : taskWeight (.objRest fields 0) ≤ k := by
+          simp only [taskWeight, jsonWeight, List.drop_zero] at hw ⊢; omega
         have hsub := ih (.objRest fields 0) hlt
         dsimp only at hsub
         rw [renderGo_append _ _ _ (Nat.le_refl _)]
@@ -2237,11 +2258,11 @@ private theorem renderTask_valid (n : Nat) :
       by_cases hi : idx < items.size
       · have hdCons : items.toList.drop idx = items[idx] :: items.toList.drop (idx + 1) :=
           List.drop_eq_getElem_cons (by simpa using hi)
-        have hdrop : Impl.jsonWeight.goArr (items.toList.drop idx) =
-            Impl.jsonWeight items[idx] + 1 + Impl.jsonWeight.goArr (items.toList.drop (idx + 1)) := by
-          rw [hdCons, Impl.jsonWeight.goArr]
-        have hv := ih (.val items[idx]) (by simp only [Impl.taskWeight, hdrop] at hw ⊢; omega)
-        have hr := ih (.arrRest items (idx + 1)) (by simp only [Impl.taskWeight, hdrop] at hw ⊢; omega)
+        have hdrop : jsonWeight.goArr (items.toList.drop idx) =
+            jsonWeight items[idx] + 1 + jsonWeight.goArr (items.toList.drop (idx + 1)) := by
+          rw [hdCons, jsonWeight.goArr]
+        have hv := ih (.val items[idx]) (by simp only [taskWeight, hdrop] at hw ⊢; omega)
+        have hr := ih (.arrRest items (idx + 1)) (by simp only [taskWeight, hdrop] at hw ⊢; omega)
         dsimp only at hv hr
         have hstep : (Impl.renderGo [.arrRest items idx] "").toList =
             (if idx = 0 then [] else [',']) ++
@@ -2277,11 +2298,11 @@ private theorem renderTask_valid (n : Nat) :
       by_cases hi : idx < fields.size
       · have hdCons : fields.toList.drop idx = fields[idx] :: fields.toList.drop (idx + 1) :=
           List.drop_eq_getElem_cons (by simpa using hi)
-        have hdrop : Impl.jsonWeight.goObj (fields.toList.drop idx) =
-            Impl.jsonWeight fields[idx].2 + 1 + Impl.jsonWeight.goObj (fields.toList.drop (idx + 1)) := by
-          rw [hdCons, Impl.jsonWeight.goObj]
-        have hv := ih (.val fields[idx].2) (by simp only [Impl.taskWeight, hdrop] at hw ⊢; omega)
-        have hr := ih (.objRest fields (idx + 1)) (by simp only [Impl.taskWeight, hdrop] at hw ⊢; omega)
+        have hdrop : jsonWeight.goObj (fields.toList.drop idx) =
+            jsonWeight fields[idx].2 + 1 + jsonWeight.goObj (fields.toList.drop (idx + 1)) := by
+          rw [hdCons, jsonWeight.goObj]
+        have hv := ih (.val fields[idx].2) (by simp only [taskWeight, hdrop] at hw ⊢; omega)
+        have hr := ih (.objRest fields (idx + 1)) (by simp only [taskWeight, hdrop] at hw ⊢; omega)
         dsimp only at hv hr
         obtain ⟨ks, hks, hstrK⟩ := appendString_spec (if (idx == 0) = true then "" else "".push ',') fields[idx].1
         have hstep : (Impl.renderGo [.objRest fields idx] "").toList =

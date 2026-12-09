@@ -310,7 +310,7 @@ inductive RenderTask where
   | arrRest (items : Array Json) (idx : Nat)
   | objRest (fields : Array (String × Json)) (idx : Nat)
 
-def jsonWeight : Json → Nat
+private def jsonWeight : Json → Nat
   | .arr items => 1 + goArr items.toList
   | .obj fields => 1 + goObj fields.toList
   | _ => 1
@@ -322,12 +322,12 @@ where
     | [] => 1
     | kv :: xs => jsonWeight kv.2 + 1 + goObj xs
 
-def taskWeight : RenderTask → Nat
+private def taskWeight : RenderTask → Nat
   | .val v => jsonWeight v
   | .arrRest items idx => jsonWeight.goArr (items.toList.drop idx)
   | .objRest fields idx => jsonWeight.goObj (fields.toList.drop idx)
 
-def tasksWeight : List RenderTask → Nat
+private def tasksWeight : List RenderTask → Nat
   | [] => 0
   | t :: ts => taskWeight t + tasksWeight ts
 
