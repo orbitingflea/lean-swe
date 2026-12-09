@@ -13,7 +13,8 @@ syntax error precedes `/`. Supports `*`, `?`, `[...]` / `[!...]` character class
 ranges and literal leading or trailing `-`, `\` escapes, and whole-segment `**` wildcards.
 Whole-segment `**` matches zero or more segments, except a trailing `/**` after a prefix and a
 leading `**/` before `/` or end-of-pattern each require at least one segment so the adjacent `/`
-stays anchored.
+stays anchored. Consecutive whole-segment `**` wildcards collapse, except a multi-segment pattern
+made solely of `**` matches only paths containing at least one `/`.
 -/
 def validate (pattern : String) : Except GlobError Unit :=
   Impl.validate pattern

@@ -432,15 +432,18 @@ private theorem seqMatches_map_iff {α β : Type} {isStar : α → Bool} {matchO
   exact ⟨fun ⟨hsz, hall⟩ => Array.ext (by omega) (fun i h1 h2 => by simpa using hall i (by omega) (by omega)),
     fun h => by subst h; exact ⟨rfl, fun _ _ _ => rfl⟩⟩
 
-private theorem anchorGlobStars_of_noGlobStar (ps : List Impl.SegmentPat)
-    (h : ∀ p ∈ ps, p ≠ .globStar) : Impl.anchorGlobStars ps = ps := by
+private theorem anchorGlobStars_of_noGlobStar (multiSeg : Bool) (ps : List Impl.SegmentPat)
+    (h : ∀ p ∈ ps, p ≠ .globStar) : Impl.anchorGlobStars multiSeg ps = ps := by
   unfold Impl.anchorGlobStars
   cases ps with
-  | nil => rfl
+  | nil => cases multiSeg <;> rfl
   | cons p rest =>
     cases p with
     | globStar => exact absurd rfl (h _ List.mem_cons_self)
     | atoms xs =>
+      have hne : (multiSeg && (Impl.SegmentPat.atoms xs :: rest == [.globStar])) = false := by
+        cases multiSeg <;> rfl
+      rw [hne]
       dsimp only
       cases hrev : (Impl.SegmentPat.atoms xs :: rest).reverse with
       | nil => rfl
@@ -456,10 +459,11 @@ theorem isMatch_escape (s t : String) : isMatch (escape s) t = .ok (s == t) := b
   rw [String.toList_ofList]
   have hsplit := splitOnCharGo_escapeChars s.toList [] []
   simp only [List.reverse_nil, Impl.escapeChars, List.map_nil] at hsplit
-  rw [hsplit, parseSegList_escapeChars]
+  rw [hsplit]
   have hnoGS : ∀ p ∈ (Impl.splitOnCharGo '/' s.toList [] []).map
       (fun seg => Impl.SegmentPat.atoms (seg.map .lit).toArray), p ≠ .globStar := by simp
-  simp only [Except.map, Function.comp_apply, anchorGlobStars_of_noGlobStar _ hnoGS,
+  simp only [parseSegList_escapeChars, Except.map, Function.comp_apply,
+    anchorGlobStars_of_noGlobStar _ _ hnoGS,
     bind, Except.bind, pure, Except.pure, Except.ok.injEq, Impl.matchSegPats]
   apply Bool.eq_iff_iff.mpr
   have hseg : ∀ (a b : Array Char),
@@ -547,6 +551,22 @@ theorem edge_cases_match :
     isMatch "a/**" "a/" = .ok true ∧
     isMatch "a/**" "a/b" = .ok true ∧
     isMatch "a\\\\/b" "a\\/b" = .ok true := by decide +kernel
+
+theorem edge_cases_multi_globStar :
+    isMatch "**" "" = .ok true ∧
+    isMatch "**" "a" = .ok true ∧
+    isMatch "**/**" "" = .ok false ∧
+    isMatch "**/**" "a" = .ok false ∧
+    isMatch "**/**" "/" = .ok true ∧
+    isMatch "**/**" "/a" = .ok true ∧
+    isMatch "**/**" "a/" = .ok true ∧
+    isMatch "**/**" "a/b" = .ok true ∧
+    isMatch "**/**/**" "" = .ok false ∧
+    isMatch "**/**/**" "a" = .ok false ∧
+    isMatch "**/**/**" "/" = .ok true ∧
+    isMatch "**/**/**" "/a" = .ok true ∧
+    isMatch "**/**/**" "a/" = .ok true ∧
+    isMatch "**/**/**" "a/b" = .ok true := by decide +kernel
 
 theorem edge_cases_errors_and_filter :
     isMatch "[abc" "a" = .error .unclosedClass ∧
