@@ -198,14 +198,19 @@ default open empty `stdout` and `stderr`, leaving caller streams unchanged. On `
 delivers `spec.stdin` sequentially once to the shared standard input stream on descriptor `0` of the
 direct child. If either a descendant that inherits descriptor `0` or another holder of the shared
 read end consumes bytes from that stream, the connector does not deliver those bytes again to the
-direct child. Delivery continues even after the direct child exits until either the connector
-delivers all bytes of `spec.stdin` to that stream or every holder of the shared read end closes it.
-Once all bytes are delivered to that stream, the connector signals EOF. When no descendant or other
-holder consumes from that stream, the direct child observes `spec.stdin` through EOF under pure
-`Stdio.Model.step` reads while its own `stdin` stays open. On `.error .timedOut` or
-`.error .outputTooLarge`, a connector may close child standard streams before termination.
-`acceptTimedOut` and `acceptTooLarge` must tolerate both premature `stdin` EOF at any written
-prefix and closed `stdout` and `stderr`.
+direct child. While the direct child has not exited, delivery continues across temporary read pauses
+until either the connector delivers all bytes of `spec.stdin` to that stream or every holder of the
+shared read end closes it. Once the connector delivers all bytes of `spec.stdin` to that stream,
+including when `spec.stdin` is empty, the connector signals EOF. After the direct child exits with
+undelivered bytes remaining, the connector may continue delivering until either it delivers all
+bytes to that stream or every holder closes the shared read end. The connector may instead stop
+sending undelivered bytes and signal EOF by closing the write end. An `.ok` `accept` predicate must
+tolerate EOF at any delivered prefix for any surviving holder once the direct child exits. When no
+descendant or other holder consumes from that stream, the direct child observes `spec.stdin` through
+EOF under pure `Stdio.Model.step` reads while its own `stdin` stays open before it exits. On
+`.error .timedOut` or `.error .outputTooLarge`, a connector may close child standard streams before
+termination. `acceptTimedOut` and `acceptTooLarge` must tolerate both premature `stdin` EOF at any
+written prefix and closed `stdout` and `stderr`.
 
 Boundary assumptions:
 1. Caller `pgid` stability (`World.externalStep` and `step`): no concurrent mutation of the

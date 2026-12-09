@@ -900,6 +900,42 @@ private def probeOracle (probeBytes : ByteArray) : ChildOracle := fun call =>
         (fun cap _ => call.stdin.size > cap)
         (fun _ => true)
         (fun cap? => if call.stdin.size <= 2097152 || cap?.any (· <= 1048576) then some 0 else none)
+    else if cmd == b "dup_stdin" then
+      if call.args.size == 2 then
+        match parseU64Bytes? call.args[1]! with
+        | some chunk =>
+          if 0 < chunk && chunk <= 8192 then
+            .exec (fun r _ => r == { emptyOk with stdout := call.stdin }) []
+              (fun cap _ => call.stdin.size > cap)
+              (fun _ => true)
+              (fun cap? =>
+                if (call.stdin.size <= 65536 || chunk >= 256) &&
+                    (call.stdin.size <= 2097152 || cap?.any (· <= 1048576)) then
+                  some 0
+                else none)
+          else
+            ExecPlan.exact exitTwo
+        | none => ExecPlan.exact exitTwo
+      else
+        ExecPlan.exact exitTwo
+    else if cmd == b "fork_stdin" then
+      if call.args.size == 3 then
+        match parseU64Bytes? call.args[1]!, parseU64Bytes? call.args[2]! with
+        | some pfx, some ms =>
+          if pfx < USize.size then
+            .exec (fun r _ => r == { emptyOk with stdout := call.stdin }) []
+              (fun cap _ => call.stdin.size > cap)
+              (fun _ => true)
+              (fun cap? =>
+                if call.stdin.size <= 2097152 || cap?.any (· <= 1048576) then
+                  some (ms * 1000000)
+                else none)
+              (fun _ => sleepMinNs ms)
+          else
+            ExecPlan.exact exitTwo
+        | _, _ => ExecPlan.exact exitTwo
+      else
+        ExecPlan.exact exitTwo
     else if cmd == b "argv0" then
       ExecPlan.exact { emptyOk with stdout := call.argv0 }
     else if cmd == b "args" then
@@ -2593,6 +2629,13 @@ private def checkPureModel : IO Unit := do
     ("close_out wrong arity", #[b "close_out_read_stdin"]),
     ("close_stdin wrong arity", #[b "close_stdin_sleep"]),
     ("close_stdin u64 overflow", #[b "close_stdin_sleep", b "18446744073709551616"]),
+    ("dup_stdin wrong arity", #[b "dup_stdin"]),
+    ("dup_stdin zero chunk", #[b "dup_stdin", b "0"]),
+    ("dup_stdin over chunk", #[b "dup_stdin", b "8193"]),
+    ("dup_stdin non-numeric", #[b "dup_stdin", b "x"]),
+    ("fork_stdin wrong arity", #[b "fork_stdin", b "1"]),
+    ("fork_stdin prefix overflow", #[b "fork_stdin", b "18446744073709551616", b "0"]),
+    ("fork_stdin pause overflow", #[b "fork_stdin", b "0", b "18446744073709551616"]),
     ("sig wrong arity", #[b "sig"]),
     ("unknown cmd", #[b "unknown_cmd"])
   ] do
@@ -3946,6 +3989,46 @@ private def checkDirectedExecFormats (probeBytes : ByteArray) (oracle : ChildOra
     assertTrue "sh_miss rejectOracle" (!step rejectOracle env.1 env.2 shMissSpec shMissOut env.1)
   pure (env, corruptElfFile, zero64File, badInterpElfFile)
 
+private def checkDirectedSharedStdin (probe : ByteArray) (oracle : ChildOracle) (env : Env)
+    (binStdin pat : ByteArray) : IO Unit := do
+  let sharedBig := repPat pat (max 262144 (20 * env.2.pageSize))
+  let sharedCap := some (sharedBig.size + 64).toUInt64
+  for (lbl, chunk, st, cap) in #[
+    ("dup_stdin empty", "13", ByteArray.empty, none),
+    ("dup_stdin binary NUL", "13", binStdin, none),
+    ("dup_stdin big", "4097", sharedBig, sharedCap)
+  ] do
+    let sp : RunSpec := {
+      program := probe
+      args := #[b "dup_stdin", b chunk]
+      stdin := st
+      maxOutputBytes := cap
+    }
+    expectStep lbl oracle env sp (← run sp)
+  for (lbl, pfx, pauseMs, st, cap) in #[
+    ("fork_stdin empty", "17", "0", ByteArray.empty, none),
+    ("fork_stdin binary NUL", "137", "0", binStdin, none),
+    ("fork_stdin big pause", "4097", "20", sharedBig, sharedCap)
+  ] do
+    let sp : RunSpec := {
+      program := probe
+      args := #[b "fork_stdin", b pfx, b pauseMs]
+      stdin := st
+      maxOutputBytes := cap
+    }
+    let (out, dt) ← runTimed sp
+    expectStep lbl oracle env sp out (elapsedNs := some dt)
+  for (lbl, args) in #[
+    ("live dup_stdin arity", #[b "dup_stdin"]),
+    ("live dup_stdin zero", #[b "dup_stdin", b "0"]),
+    ("live dup_stdin over", #[b "dup_stdin", b "8193"]),
+    ("live fork_stdin arity", #[b "fork_stdin", b "0"]),
+    ("live fork_stdin prefix overflow", #[b "fork_stdin", b "18446744073709551616", b "0"]),
+    ("live fork_stdin pause overflow", #[b "fork_stdin", b "0", b "18446744073709551616"])
+  ] do
+    let sp : RunSpec := { program := probe, args }
+    expectStep lbl oracle env sp (← run sp)
+
 private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle : ChildOracle)
     (tmpDir noPermDir parentCwd : ByteArray) (env0 : Env) (dacMatch : Bool) :
     IO (Env × RandFixtures) := do
@@ -4350,6 +4433,7 @@ private def checkDirected (seed : UInt64) (probe probeBytes : ByteArray) (oracle
 
   let (pat, _) := (Rng.seed (seed ^^^ 0x50524f43)).nextBytes 251
   let twoMiB := repPat pat 2097152
+  checkDirectedSharedStdin probe oracle env binStdin pat
 
   let earlyCloseSpec : RunSpec := {
     program := probe
