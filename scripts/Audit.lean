@@ -8,7 +8,7 @@ inductive Role where
   deriving BEq, Inhabited
 
 inductive SourceScope where
-  | layer1 | proofs | harness
+  | layer1 | proofs | fuzz | fuzzCommon
   deriving BEq
 
 structure PkgEntry where
@@ -306,10 +306,13 @@ def checkImportsAndDiscover (env : Environment) (projPath : SearchPath) (rootLib
   for m in env.header.moduleNames do
     if isProjectMod m && !isRootUmbrella m && !walked.contains m then
       errs := errs.push s!"ORPHAN_OLEAN: {m}"
-  if ← System.FilePath.pathExists "harness/Fuzz.lean" then
-    errs := errs.push "FORBIDDEN_HARNESS_ROOT: harness/Fuzz.lean"
-  let (_, fuzzFiles) ← walkLeanFiles "harness/Fuzz"
-  for e in fuzzFiles do sources := sources.push (e, .harness)
+  for rootFile in #[("fuzz/Fuzz.lean" : System.FilePath), "scripts/fuzz/Fuzz.lean"] do
+    if ← rootFile.pathExists then
+      errs := errs.push s!"FORBIDDEN_FUZZ_ROOT: {rootFile}"
+  let (_, fuzzFiles) ← walkLeanFiles "fuzz/Fuzz"
+  for e in fuzzFiles do sources := sources.push (e, .fuzz)
+  let (_, fuzzCommonFiles) ← walkLeanFiles "scripts/fuzz"
+  for e in fuzzCommonFiles do sources := sources.push (e, .fuzzCommon)
   return (checked, sources, sortStr id errs)
 
 def isAllowedAttr (scope : SourceScope) (stx : Syntax) : Bool :=
@@ -325,7 +328,7 @@ def isAllowedAttr (scope : SourceScope) (stx : Syntax) : Bool :=
       | `Lean.Parser.Attr.extern =>
         scope != .proofs && body.getNumArgs == 2 && (body.getArg 1).getNumArgs == 1 &&
           let ent := (body.getArg 1).getArg 0
-          let pfx := if scope == .harness then "leanswe_fuzz_" else "leanswe_"
+          let pfx := if scope == .fuzz || scope == .fuzzCommon then "leanswe_fuzz_" else "leanswe_"
           ent.getKind == `Lean.Parser.Attr.externEntry && ent.getNumArgs == 3 &&
             (ent.getArg 0).isNone && (ent.getArg 1).isNone && ((ent.getArg 2).isStrLit?.any (isValidExternSym pfx))
       | _ => false
@@ -359,7 +362,7 @@ def checkSourceFile (envStd : Environment) (path : System.FilePath) (scope : Sou
         else match s with
           | .atom _ v =>
             let bad := (v.startsWith "#" && v != "#" && v != "#[") || v == "meta" || badToks.contains v ||
-              (scope != .harness && v == "partial") || (scope == .layer1 && v == "noncomputable")
+              (scope != .fuzz && scope != .fuzzCommon && v == "partial") || (scope == .layer1 && v == "noncomputable")
             walkStx f st (if bad then es.push s!"FORBIDDEN_SOURCE_SYNTAX: {path}: '{v}'" else es)
           | .ident _ _ val _ =>
             walkStx f st (if hasBadSeg val then es.push s!"FORBIDDEN_SOURCE_SYNTAX: {path}: '{val}'" else es)
@@ -386,7 +389,10 @@ def checkSourceFile (envStd : Environment) (path : System.FilePath) (scope : Sou
     match imp with
     | .node _ `Lean.Parser.Module.import #[a0, a1, .atom _ "import", a3, .ident _ _ m _, a5] =>
       let r := m.getRoot
-      let okR := r == `Init || r == `Std || isProjectMod m || (scope == .harness && r == `Fuzz && m != `Fuzz)
+      let okR := match scope with
+        | .fuzzCommon => r == `Init || r == `Std || (r == `Fuzz && m.components.take 2 == [`Fuzz, `Common] && m != `Fuzz.Common)
+        | .fuzz => r == `Init || r == `Std || isProjectMod m || (r == `Fuzz && m != `Fuzz)
+        | .layer1 | .proofs => r == `Init || r == `Std || isProjectMod m
       if !(a0.isNone && a1.isNone && a3.isNone && a5.isNone && okR) then
         errs := errs.push s!"FORBIDDEN_SOURCE_IMPORT: {path}: {m}"
     | _ => errs := errs.push s!"FORBIDDEN_SOURCE_IMPORT: {path}: non-canonical import"
@@ -935,8 +941,8 @@ def runAudit (proj : LoadedProject) : IO UInt32 := do
   let envStd ← importModules #[{ module := `Init }, { module := `Std }] {} (loadExts := true)
   requireFile "scripts/package_manifest.json"
   let manifest ← IO.ofExcept (parseManifest (← IO.FS.readFile "scripts/package_manifest.json"))
-  requireFile "harness/Fuzz/suites.json"
-  let suites ← IO.ofExcept (parseSuites (← IO.FS.readFile "harness/Fuzz/suites.json"))
+  requireFile "fuzz/Fuzz/suites.json"
+  let suites ← IO.ofExcept (parseSuites (← IO.FS.readFile "fuzz/Fuzz/suites.json"))
   let pkgs := sortStr toString manifest.keysArray
   let (mMods, mErrs) := checkManifest proj.env manifest suites pkgs
   let (impFiles, sources, impErrs) ← checkImportsAndDiscover proj.env proj.projPath proj.rootLib proj.proofsLib

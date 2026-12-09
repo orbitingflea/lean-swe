@@ -9,10 +9,10 @@ open Lake DSL
       ((t.splitOn "-linux-").length > 1 || t.endsWith "-linux") &&
       (t.splitOn "-android").length == 1
   if !ok then
-    Lean.throwError s!"LeanSwe harness requires Linux (x86_64 or aarch64), got target '{t}'"
+    Lean.throwError s!"LeanSwe fuzz requires Linux (x86_64 or aarch64), got target '{t}'"
   : Lean.Elab.Command.CommandElabM Unit)
 
-package «lean-swe-harness» where
+package «lean-swe-fuzz» where
   packagesDir := "../.lake/packages"
   moreLinkArgs := #["-Wl,-z,now", "-Wl,--wrap=getrandom"]
   leanOptions := #[
@@ -29,6 +29,12 @@ require «lean-swe» from ".."
 lean_lib Fuzz where
   globs := #[.submodules `Fuzz]
 
+@[default_target]
+lean_lib FuzzCommon where
+  srcDir := "../scripts/fuzz"
+  roots := #[`Fuzz.Common]
+  globs := #[.submodules `Fuzz.Common]
+
 private def buildCObj (pkg : Package) (obj : String) (src : System.FilePath) :
     FetchM (Job System.FilePath) := do
   let oFile := pkg.buildDir / "c" / obj
@@ -38,7 +44,7 @@ private def buildCObj (pkg : Package) (obj : String) (src : System.FilePath) :
   buildO oFile srcJob weakArgs flags "cc" getLeanTrace
 
 target sig_pump.o pkg : System.FilePath :=
-  buildCObj pkg "sig_pump.o" (pkg.dir / "Fuzz" / "Common" / "sig_pump.c")
+  buildCObj pkg "sig_pump.o" (pkg.dir / ".." / "scripts" / "fuzz" / "Fuzz" / "Common" / "sig_pump.c")
 
 @[default_target]
 extern_lib libleanswe_fuzz_sig pkg := do
