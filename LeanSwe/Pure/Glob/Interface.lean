@@ -6,10 +6,14 @@ namespace LeanSwe.Pure.Glob
 /--
 Validate glob `pattern` syntax without matching against a path.
 
-Patterns are split on `/` before parsing segments, so a `\` immediately preceding `/` fails with
+Patterns are split on `/` before parsing segments, so an unescaped `\` (an odd run of trailing
+backslashes immediately before `/`, since an even run escapes the backslash itself) fails with
 `.trailingEscape` and a `[...]` class spanning `/` fails with `.unclosedClass`, unless an earlier
 syntax error precedes `/`. Supports `*`, `?`, `[...]` / `[!...]` character classes with inclusive
 ranges and literal leading or trailing `-`, `\` escapes, and whole-segment `**` wildcards.
+Whole-segment `**` matches zero or more segments, except a trailing `/**` after a prefix and a
+leading `**/` before `/` or end-of-pattern each require at least one segment so the adjacent `/`
+stays anchored.
 -/
 def validate (pattern : String) : Except GlobError Unit :=
   Impl.validate pattern

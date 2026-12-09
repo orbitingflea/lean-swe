@@ -5,7 +5,7 @@ namespace LeanSweProofs.Pure.Glob
 open LeanSwe.Pure.Glob
 
 /-- Declarative wildcard sequence relation matching `pat[px:]` against `input[nx:]`. -/
-inductive SeqMatches {α β : Type} (isStar : α → Bool) (matchOne : α → β → Bool)
+private inductive SeqMatches {α β : Type} (isStar : α → Bool) (matchOne : α → β → Bool)
     (pat : Array α) (input : Array β) : Nat → Nat → Prop where
   | done : SeqMatches isStar matchOne pat input pat.size input.size
   | starZero {px nx : Nat} (hpx : px < pat.size) (hs : isStar pat[px] = true)
@@ -243,7 +243,7 @@ private theorem matchSeqGo_iff {α β : Type} [Inhabited α] [Inhabited β]
         exact .done
 
 /-- Soundness and completeness of `Impl.matchSeq` against `SeqMatches`. -/
-theorem matchSeq_iff_seqMatches {α β : Type} [Inhabited α] [Inhabited β]
+private theorem matchSeq_iff_seqMatches {α β : Type} [Inhabited α] [Inhabited β]
     (isStar : α → Bool) (matchOne : α → β → Bool) (pat : Array α) (input : Array β) :
     Impl.matchSeq isStar matchOne pat input = true ↔
       SeqMatches isStar matchOne pat input 0 0 := by
@@ -432,6 +432,24 @@ private theorem seqMatches_map_iff {α β : Type} {isStar : α → Bool} {matchO
   exact ⟨fun ⟨hsz, hall⟩ => Array.ext (by omega) (fun i h1 h2 => by simpa using hall i (by omega) (by omega)),
     fun h => by subst h; exact ⟨rfl, fun _ _ _ => rfl⟩⟩
 
+private theorem anchorGlobStars_of_noGlobStar (ps : List Impl.SegmentPat)
+    (h : ∀ p ∈ ps, p ≠ .globStar) : Impl.anchorGlobStars ps = ps := by
+  unfold Impl.anchorGlobStars
+  cases ps with
+  | nil => rfl
+  | cons p rest =>
+    cases p with
+    | globStar => exact absurd rfl (h _ List.mem_cons_self)
+    | atoms xs =>
+      dsimp only
+      cases hrev : (Impl.SegmentPat.atoms xs :: rest).reverse with
+      | nil => rfl
+      | cons q _ =>
+        cases q with
+        | globStar =>
+          exact absurd rfl (h _ (List.mem_reverse.mp (by rw [hrev]; exact List.mem_cons_self)))
+        | atoms _ => rfl
+
 /-- Escaping `s` yields a valid pattern that matches `t` iff `s == t`. -/
 theorem isMatch_escape (s t : String) : isMatch (escape s) t = .ok (s == t) := by
   unfold isMatch escape Impl.isMatch Impl.escape Impl.compilePattern Impl.splitPath Impl.splitOnChar
@@ -439,7 +457,10 @@ theorem isMatch_escape (s t : String) : isMatch (escape s) t = .ok (s == t) := b
   have hsplit := splitOnCharGo_escapeChars s.toList [] []
   simp only [List.reverse_nil, Impl.escapeChars, List.map_nil] at hsplit
   rw [hsplit, parseSegList_escapeChars]
-  simp only [Except.map, bind, Except.bind, pure, Except.pure, Except.ok.injEq, Impl.matchSegPats]
+  have hnoGS : ∀ p ∈ (Impl.splitOnCharGo '/' s.toList [] []).map
+      (fun seg => Impl.SegmentPat.atoms (seg.map .lit).toArray), p ≠ .globStar := by simp
+  simp only [Except.map, Function.comp_apply, anchorGlobStars_of_noGlobStar _ hnoGS,
+    bind, Except.bind, pure, Except.pure, Except.ok.injEq, Impl.matchSegPats]
   apply Bool.eq_iff_iff.mpr
   have hseg : ∀ (a b : Array Char),
       Impl.matchSegPat (.atoms (a.map .lit)) b = true ↔ a = b := by
@@ -504,12 +525,33 @@ theorem edge_cases_match :
     isMatch "**/*.lean" "src/Main.lean" = .ok true ∧
     isMatch "a*b" "a/b" = .ok false ∧
     isMatch "a?b" "a/b" = .ok false ∧
-    isMatch (escape "**") "**" = .ok true ∧
-    isMatch (escape "**") "a/b" = .ok false := by decide +kernel
+    isMatch "/**" "" = .ok false ∧
+    isMatch "/**/**" "" = .ok false ∧
+    isMatch "**/" "" = .ok false ∧
+    isMatch "**/**/" "" = .ok false ∧
+    isMatch "//**" "/" = .ok false ∧
+    isMatch "**//" "/" = .ok false ∧
+    isMatch "a//**" "a/" = .ok false ∧
+    isMatch "**//a" "/a" = .ok false ∧
+    isMatch "a/**" "a" = .ok false ∧
+    isMatch "/**" "/" = .ok true ∧
+    isMatch "/**" "/a" = .ok true ∧
+    isMatch "**/" "/" = .ok true ∧
+    isMatch "**/" "a/" = .ok true ∧
+    isMatch "/**/" "/" = .ok true ∧
+    isMatch "/**/" "/a/" = .ok true ∧
+    isMatch "//**" "//" = .ok true ∧
+    isMatch "**//" "//" = .ok true ∧
+    isMatch "a//**" "a//" = .ok true ∧
+    isMatch "**//a" "//a" = .ok true ∧
+    isMatch "a/**" "a/" = .ok true ∧
+    isMatch "a/**" "a/b" = .ok true ∧
+    isMatch "a\\\\/b" "a\\/b" = .ok true := by decide +kernel
 
 theorem edge_cases_errors_and_filter :
     isMatch "[abc" "a" = .error .unclosedClass ∧
     isMatch "a[/-0]b" "a/b" = .error .unclosedClass ∧
+    isMatch "a[\\\\/b]" "a/b" = .error .unclosedClass ∧
     isMatch "[]" "a" = .error .emptyClass ∧
     isMatch "[!]" "a" = .error .emptyClass ∧
     isMatch "[z-a]" "m" = .error .invalidRange ∧

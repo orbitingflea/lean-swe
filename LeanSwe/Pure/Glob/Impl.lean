@@ -114,8 +114,18 @@ def parseSegList : List (List Char) → Except GlobError (List SegmentPat)
     | .globStar, .globStar :: _ => return ps
     | _, _ => return p :: ps
 
+def anchorGlobStars (ps : List SegmentPat) : List SegmentPat :=
+  let anySeg : SegmentPat := .atoms #[.star]
+  let ps : List SegmentPat :=
+    match ps with
+    | .globStar :: .atoms #[] :: rest => .globStar :: anySeg :: .atoms #[] :: rest
+    | _ => ps
+  match ps.reverse with
+  | .globStar :: prev :: revRest => revRest.reverse ++ [prev, anySeg, .globStar]
+  | _ => ps
+
 def compilePattern (pattern : String) : Except GlobError (Array SegmentPat) :=
-  (parseSegList (splitOnChar '/' pattern.toList)).map List.toArray
+  (parseSegList (splitOnChar '/' pattern.toList)).map (List.toArray ∘ anchorGlobStars)
 
 def matchClassItems (c : Char) : List CharClassItem → Bool
   | [] => false
