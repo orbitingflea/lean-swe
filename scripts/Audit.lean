@@ -108,8 +108,8 @@ def reachSet [BEq K] [Hashable K] (fuel : Nat) (next : K → Array K) (roots : A
   | (none, s) => some s
   | (some (), _) => none
 
-def instZero (ci : ConstantInfo) (e : Expr) : Expr :=
-  e.instantiateLevelParams ci.levelParams (ci.levelParams.map fun _ => .zero)
+def instOne (ci : ConstantInfo) (e : Expr) : Expr :=
+  e.instantiateLevelParams ci.levelParams (ci.levelParams.map fun _ => .succ .zero)
 
 def constRefs (ci : ConstantInfo) : Array Name :=
   let val := match ci with
@@ -337,10 +337,10 @@ def checkSourceFile (envStd : Environment) (path : System.FilePath) (scope : Sou
   let baseDecls := #["abbrev", "definition", "inductive", "instance", "structure"].map cmd
   let badToks := HashSet.ofList [
     "set_option", "unsafe", "sorry", "admit", "sorryAx", "native_decide", "bv_decide",
-    "bv_decide?", "bv_check", "partial_fixpoint", "run_tac", "run_cmd", "run_meta", "run_elab", "by_elab"]
+    "bv_decide?", "bv_check", "partial_fixpoint", "run_tac", "run_cmd", "run_meta", "run_elab", "by_elab", "autoParam"]
   let skipKinds := HashSet.ofList [
     strLitKind, charLitKind, interpolatedStrLitKind, cmd "docComment", cmd "moduleDoc"]
-  let hasBadSeg (n : Name) := match n.eraseMacroScopes with | .str _ s => badToks.contains s | _ => false
+  let hasBadSeg (n : Name) := n.eraseMacroScopes.components.any fun | .str _ s => badToks.contains s | _ => false
   let okDecide (s : Syntax) :=
     s.getNumArgs == 2 && (s.getArg 1).getNumArgs == 1 &&
       let it := (s.getArg 1).getArg 0
@@ -621,7 +621,7 @@ def checkExternAndIr (env : Environment) (manifest : HashMap Name PkgEntry)
               (isTyExpr lctx' k' arg).elim true fun isTy =>
                 if isTy then exprMentionsRealWorld f lctx' k' arg else hasIoConst arg
   let isNonProjIoExt (n : Name) : Bool :=
-    (env.find? n).elim true fun ci => exprMentionsRealWorld 32 {} 0 (instZero ci ci.type)
+    (env.find? n).elim true fun ci => exprMentionsRealWorld 32 {} 0 (instOne ci ci.type)
   let rwStep (n : Name) : Except Name (Array Name) :=
     if n == ``IO.RealWorld then .error n
     else
@@ -795,129 +795,57 @@ def checkLayers (env : Environment) (builtin : SearchPath) (manifest : HashMap N
               s!"CROSS_PKG_INTERNAL_REF: {c.name} in {m} -> {r} in {t}"
   return nonBuiltin ++ layerErrs
 
-def primitiveRuntimeTypes := HashSet.ofList [
-  ``Char, ``String, ``UInt8, ``UInt16, ``UInt32, ``UInt64, ``USize,
-  ``Int8, ``Int16, ``Int32, ``Int64, ``ISize, ``BitVec, ``Float, ``Float32]
-
 def isSortZero : Expr → Bool | .sort l => l.normalize == .zero | _ => false
 
-def isPropOrProof (env : Environment) (c : ConstantInfo) : Bool :=
-  match whnfPeel env 1024 {} 0 (instZero c c.type) with
-  | some (_, .sort l) => l.normalize == .zero
-  | some (lctx, w) =>
-    let res : Option Bool := do
-      let s ← (Kernel.check env lctx w).toOption
-      return isSortZero (← (Kernel.whnf env lctx s).toOption)
-    res.getD true
-  | none => true
-
-def collectDropped : Expr → Bool × Array Expr × Option Expr
-  | .const n _ => (n == ``autoParam, #[], none)
-  | .app f a => let (isAuto, args, b?) := collectDropped f; (isAuto, args.push a, b?)
-  | .mdata _ b | .proj _ _ b => collectDropped b
-  | x@(.letE ..) | x@(.lam ..) => (false, #[], some x)
-  | _ => (false, #[], none)
-
-def hasForbiddenProofType (env : Environment) (safeInds : HashSet (Name × List Level)) (root : Expr) :
-    Bool × HashSet (Name × List Level) :=
-  let rec go (fuel : Nat) (lctx : LocalContext) (k : Nat) (e : Expr) :
-      ExceptT Unit (StateM (HashSet (Name × List Level))) Unit := do
-    match fuel with
-    | 0 => throw ()
-    | f + 1 =>
-      if e.consumeMData.isConstOf ``autoParam then throw ()
-      let .ok w := Kernel.whnf env lctx e | throw ()
-      let checkBinder : Expr → ExceptT Unit (StateM (HashSet (Name × List Level))) Unit
-        | .letE nm t v b _ => do
-          go f lctx k t
-          go f lctx k v
-          let fv : FVarId := { name := .num `_l1 k }
-          go f (lctx.mkLetDecl fv nm t v) (k + 1) (b.instantiate1 (.fvar fv))
-        | .lam nm d b bi | .forallE nm d b bi => do
-          go f lctx k d
-          let fv : FVarId := { name := .num `_l1 k }
-          go f (lctx.mkLocalDecl fv nm d bi .default) (k + 1) (b.instantiate1 (.fvar fv))
-        | _ => pure ()
-      if w != e then
-        let (isAuto, args, b?) := collectDropped e
-        if isAuto then throw ()
-        for a in args do go f lctx k a
-        if let some bx := b? then checkBinder bx
-      if let .sort l := w then if l.normalize == .zero then throw () else return
-      let .ok ty := Kernel.check env lctx w | throw ()
-      let .ok tyW := Kernel.whnf env lctx ty | throw ()
-      if isSortZero tyW then throw ()
-      let .ok s := Kernel.check env lctx ty | throw ()
-      let .ok sW := Kernel.whnf env lctx s | throw ()
-      if isSortZero sW then throw ()
-      let checkInd (indName : Name) (us : List Level) := do
-        if primitiveRuntimeTypes.contains indName then return
-        let key := (indName, us.map Level.normalize)
-        if safeInds.contains key || (← get).contains key then return
-        let some (.inductInfo iv) := env.find? indName | throw ()
-        if us.length != iv.levelParams.length then throw ()
-        modify (·.insert key)
-        go f {} 0 (iv.type.instantiateLevelParams iv.levelParams us)
-        for cn in iv.ctors do
-          let some (.ctorInfo cv) := env.find? cn | throw ()
-          go f {} 0 (cv.type.instantiateLevelParams cv.levelParams us)
-      match w with
-      | .const n us => match env.find? n with
-        | none | some (.quotInfo _) => throw ()
-        | some (.inductInfo _) => checkInd n us
-        | some (.ctorInfo cv) => checkInd cv.induct us
-        | some (.recInfo rv) =>
-          for indName in rv.all do
-            let some (.inductInfo iv) := env.find? indName | throw ()
-            if rv.levelParams.length < iv.levelParams.length || us.length != rv.levelParams.length then throw ()
-            checkInd indName (us.drop (rv.levelParams.length - iv.levelParams.length))
-        | _ => pure ()
-      | .forallE .. | .lam .. | .letE .. => checkBinder w
-      | .app fn arg => do go f lctx k fn; go f lctx k arg
-      | .mdata _ b | .proj _ _ b => go f lctx k b
-      | .fvar _ | .lit _ | .sort _ => pure ()
-      | .bvar _ | .mvar _ => throw ()
-  termination_by fuel
-  match ((go 64 {} 0 root).run).run {} with
-  | (.error (), _) => (true, safeInds)
-  | (.ok (), vis) => (false, vis.fold (·.insert ·) safeInds)
-
-def isDerivedDecidableEq (env : Environment) (modIdx : Nat) (modInsts : HashSet Name) (c : ConstantInfo) : Bool :=
-  let posLe (a b : Position) := a.line < b.line || (a.line == b.line && a.column ≤ b.column)
-  let checkTarget (instName ind : Name) (us : List Level) : Bool :=
-    let ok? : Option Unit := do
-      guard (modInsts.contains instName && env.getModuleIdxFor? ind == some modIdx)
-      let (.str ns iseg, .str ns' tseg) := (instName, ind) | failure
-      guard (ns == ns' && iseg == "instDecidableEq" ++ tseg)
-      let some ci@(.inductInfo iv) := env.find? ind | failure
-      let (some ir, some cr) := (declRangeExt.find? env ind, declRangeExt.find? env c.name) | failure
-      guard (c.levelParams == iv.levelParams && us == iv.levelParams.map Level.param &&
-        !isPropOrProof env ci && posLe ir.range.pos cr.range.pos && posLe cr.range.endPos ir.range.endPos)
-    ok?.isSome
-  match c.type with
-  | .app (.const ``DecidableEq [_]) (.const ind us) => checkTarget c.name ind us
-  | .forallE _ (.const i1 u1) (.forallE _ (.const i2 u2)
-      (.app (.const ``Decidable []) (.app (.app (.app (.const ``Eq [_]) (.const i3 u3)) (.bvar 1)) (.bvar 0))) _) _ =>
-    i1 == i2 && i2 == i3 && u1 == u2 && u2 == u3 &&
-      match c.name with | .str inst "decEq" => checkTarget inst i1 u1 | _ => false
-  | _ => false
+def hasPropSig (env : Environment) (root : Expr) : Option String :=
+  let rec peel : Expr -> List Expr -> Prod Expr (List Expr)
+    | .mdata _ b, args => peel b args
+    | .app f a, args => peel f (a :: args)
+    | fn, args => (fn, args)
+  let rec go : Nat -> Array (Prod LocalContext Expr) -> Nat -> Option String
+    | 0, w, _ => if w.isEmpty then none else some "FORBIDDEN_LAYER1_PROOF_TYPE"
+    | f + 1, w, k =>
+      if h : w.size = 0 then none
+      else
+        let (lctx, e) := w[w.size - 1]
+        let w := w.pop
+        match peel e [] with
+        | (.const ``autoParam _, _) => some "FORBIDDEN_LAYER1_AUTOPARAM"
+        | (.const ``optParam _, [ty, dv]) =>
+          match whnfPeel env 1024 lctx 0 ty with
+          | none => some "FORBIDDEN_LAYER1_PROOF_TYPE"
+          | some (_, .sort _) => go f ((w.push (lctx, dv)).push (lctx, ty)) k
+          | some _ => go f (w.push (lctx, ty)) k
+        | (.letE _ _ v b _, args) =>
+          go f (w.push (lctx, args.foldl .app (b.instantiate1 v))) k
+        | (.lam _ _ b _, a :: rest) =>
+          go f (w.push (lctx, rest.foldl .app (b.instantiate1 a))) k
+        | _ =>
+          match Kernel.whnf env lctx e with
+          | .error _ => some "FORBIDDEN_LAYER1_PROOF_TYPE"
+          | .ok (.sort l) =>
+            if l.normalize == .zero then some "FORBIDDEN_LAYER1_PROOF_TYPE" else go f w k
+          | .ok r =>
+            let badTy : Option Bool := do
+              let ty <- (Kernel.check env lctx r).toOption
+              if isSortZero (<- (Kernel.whnf env lctx ty).toOption) then return true
+              let s <- (Kernel.check env lctx ty).toOption
+              return isSortZero (<- (Kernel.whnf env lctx s).toOption)
+            if badTy.getD true then some "FORBIDDEN_LAYER1_PROOF_TYPE"
+            else match r with
+              | .forallE n d b bi | .lam n d b bi =>
+                let fv : FVarId := { name := .num `_l1 k }
+                let w := (w.push (lctx.mkLocalDecl fv n d bi .default, b.instantiate1 (.fvar fv))).push (lctx, d)
+                go f w (k + 1)
+              | _ => go f w k
+  go 4096 #[({}, root)] 0
 
 def checkLayer1NoProofs (env : Environment) (projMods : Array ModInfo) : (Nat × Nat) × Array String := runErrM do
-  let isTypeLevel (ty0 : Expr) : Bool :=
-    let res : Option Bool := do
-      let s ← (Kernel.check env {} ty0).toOption
-      let .sort l ← (Kernel.whnf env {} s).toOption | return true
-      let ln : Level := l.normalize
-      return ln != Level.zero && ln != Level.succ Level.zero
-    res.getD true
-  let mut safeInds : HashSet (Name × List Level) := {}
   let mut (modN, constN) := (0, 0)
   for mi in projMods do
     let m := mi.name
     if m.getRoot != `LeanSwe then continue
     modN := modN + 1
-    let modInsts := (Meta.instanceExtension.ext.getModuleEntries env mi.idx).foldl (init := ({} : HashSet Name))
-      fun s e => (match e with | .global x | .scoped _ x => x).globalName?.elim s s.insert
     let mut seenMacro : HashSet Name := {}
     for c in mi.data.constants do
       constN := constN + 1
@@ -925,26 +853,35 @@ def checkLayer1NoProofs (env : Environment) (projMods : Array ModInfo) : (Nat ×
         seenMacro := seenMacro.insert c.name
         emit s!"FORBIDDEN_LAYER1_MACRO: {c.name} in {m}"
       let finalSeg := match c.name with | .str _ s => s | _ => ""
-      if finalSeg == "_autoParam" then emit s!"FORBIDDEN_LAYER1_AUTOPARAM: {c.name} in {m}"
-      else if (declRangeExt.find? env c.name).isSome ||
-          finalSeg == "_default" || finalSeg == "_inherited_default" then
+      let hasRange := (declRangeExt.find? env c.name).isSome
+      if finalSeg == "_autoParam" || (!hasRange && finalSeg.startsWith "_auto_" && c.type.consumeMData.isConstOf ``Lean.Syntax) then
+        emit s!"FORBIDDEN_LAYER1_AUTOPARAM: {c.name} in {m}"
+      else if hasRange || finalSeg == "_default" || finalSeg == "_inherited_default" then
         if isNoncomputable env c.name then emit s!"FORBIDDEN_LAYER1_NONCOMPUTABLE: {c.name} in {m}"
-        else if (c matches .thmInfo _) || isPropOrProof env c then emit s!"FORBIDDEN_LAYER1_THEOREM: {c.name} in {m}"
-        else if !isDerivedDecidableEq env mi.idx modInsts c then
-          let ty0 := instZero c c.type
-          let (hitTy, s1) := hasForbiddenProofType env safeInds ty0
-          safeInds := s1
-          if hitTy then emit s!"FORBIDDEN_LAYER1_PROOF_TYPE: {c.name} in {m}"
+        else
+          let ty1 := instOne c c.type
+          let ret? := whnfPeel env 1024 {} 0 ty1
+          let isProof := match ret? with
+            | some (_, .sort l) => l.normalize == .zero
+            | some (lctx, w) =>
+              let res : Option Bool := do
+                let s ← (Kernel.check env lctx w).toOption
+                return isSortZero (← (Kernel.whnf env lctx s).toOption)
+              res.getD true
+            | none => true
+          if (c matches .thmInfo _) || isProof then emit s!"FORBIDDEN_LAYER1_THEOREM: {c.name} in {m}"
+          else if let some tag := hasPropSig env ty1 then emit s!"{tag}: {c.name} in {m}"
           else match c with
             | .defnInfo dv =>
-              if isTypeLevel ty0 then
-                let (hv, s2) := hasForbiddenProofType env safeInds (instZero c dv.value)
-                safeInds := s2
-                emitIf hv s!"FORBIDDEN_LAYER1_PROOF_TYPE: {c.name} in {m}"
+              if ret? matches some (_, .sort _) then
+                if let some tag := hasPropSig env (instOne c dv.value) then emit s!"{tag}: {c.name} in {m}"
             | .inductInfo iv =>
-              let (hi, s2) := hasForbiddenProofType env safeInds (.const iv.name (iv.levelParams.map fun _ => .zero))
-              safeInds := s2
-              emitIf hi s!"FORBIDDEN_LAYER1_PROOF_TYPE: {c.name} in {m}"
+              for cn in iv.ctors do
+                match env.find? cn with
+                | some ci@(.ctorInfo _) =>
+                  if let some tag := hasPropSig env (instOne ci ci.type) then
+                    emit s!"{tag}: {cn} in {m}"
+                | _ => emit s!"FORBIDDEN_LAYER1_PROOF_TYPE: {cn} in {m}"
             | _ => pure ()
     for decl in dedupBy id ((modExtEntries Elab.macroAttribute.ext.ext env mi.idx).map fun
         | .global e | .scoped _ e => e.declName) do
