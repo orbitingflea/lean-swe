@@ -1,6 +1,7 @@
 import Fuzz.Common.Rng
 import Fuzz.Common.SigPump
 import Fuzz.Common.Suite
+import Fuzz.Fs.Sysctl
 import LeanSwe.Io.Clock.Interface
 import LeanSwe.Io.EnvVars.Interface
 import LeanSwe.Io.Fs.Interface
@@ -4842,7 +4843,7 @@ private def initProbeEnv (probePath : System.FilePath)
     (envOverride? : Option (Array EnvEntry) := none) : IO ProbeInit := do
   let (euid, egid, grpArr) ← rawGetCreds
   let groups := grpArr.foldl (init := ({} : Std.HashSet UInt32)) (·.insert ·)
-  let protectedSymlinks := (← readSysctl "protected_symlinks" 1) == 1
+  let protectedSymlinks := (← Fuzz.Fs.readSysctl "protected_symlinks" 1) == 1
   let pageSize ← readPageSize
   let rlimStack := (← rawGetRlimStack).1.map UInt64.toNat
   let probeReal ← IO.FS.realPath probePath

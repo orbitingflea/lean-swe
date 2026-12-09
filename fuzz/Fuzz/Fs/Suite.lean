@@ -1,5 +1,6 @@
 import Fuzz.Common.Rng
 import Fuzz.Common.Suite
+import Fuzz.Fs.Sysctl
 import LeanSwe.Io.Fs.Interface
 import LeanSweProofs.Io.Fs.Model
 

@@ -14,7 +14,7 @@ open Lake DSL
 
 package «lean-swe-fuzz» where
   packagesDir := "../.lake/packages"
-  moreLinkArgs := #["-Wl,-z,now", "-Wl,--wrap=getrandom"]
+  moreLinkArgs := #["-Wl,-z,now"]
   leanOptions := #[
     ⟨`autoImplicit, false⟩,
     ⟨`relaxedAutoImplicit, false⟩,
@@ -99,6 +99,13 @@ lean_exe «leanswe-process-rlimit» where
   root := `Fuzz.Process.RlimitProbe
   moreLinkArgs := rlimitWrapLinkArgs
 
+target random_fuzz.o pkg : System.FilePath :=
+  buildCObj pkg "random_fuzz.o" (pkg.dir / "Fuzz" / "Random" / "random_fuzz.c")
+
+@[default_target]
+extern_lib libleanswe_fuzz_random pkg := do
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_fuzz_random") #[← random_fuzz.o.fetch]
+
 target stdio_fuzz.o pkg : System.FilePath :=
   buildCObj pkg "stdio_fuzz.o" (pkg.dir / "Fuzz" / "Stdio" / "stdio_fuzz.c")
 
@@ -113,5 +120,5 @@ lean_exe «leanswe-stdio-probe» where
 @[default_target]
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
-  moreLinkArgs := rlimitWrapLinkArgs
+  moreLinkArgs := rlimitWrapLinkArgs ++ #["-Wl,--wrap=getrandom"]
   needs := #[«leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-stdio-probe», «leanswe-fs-probe»]
