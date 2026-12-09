@@ -30,7 +30,7 @@ jobs:
       - name: Verify Lean toolchain parity
         run: |
           set -euo pipefail
-          for f in proofs/lean-toolchain harness/lean-toolchain; do
+          for f in proofs/lean-toolchain fuzz/lean-toolchain; do
             cmp -s lean-toolchain "$f" || { echo "TOOLCHAIN_MISMATCH: $f" >&2; exit 1; }
           done
 
@@ -43,15 +43,15 @@ jobs:
             ./.lake/build/ir
             ./proofs/.lake/build/lib/lean
             ./proofs/.lake/build/ir
-            ./harness/.lake/build/lib/lean
-            ./harness/.lake/build/ir
+            ./fuzz/.lake/build/lib/lean
+            ./fuzz/.lake/build/ir
           key: >-
             lake-build-v3-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('./lean-toolchain', './proofs/lean-toolchain', './harness/lean-toolchain')
+            hashFiles('./lean-toolchain', './proofs/lean-toolchain', './fuzz/lean-toolchain')
             }}-${{ github.sha }}
           restore-keys: >-
             lake-build-v3-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('./lean-toolchain', './proofs/lean-toolchain', './harness/lean-toolchain')
+            hashFiles('./lean-toolchain', './proofs/lean-toolchain', './fuzz/lean-toolchain')
             }}-
 
       - name: Prune orphaned Lean build artifacts
@@ -59,10 +59,10 @@ jobs:
           python3 -c '
           from pathlib import Path
 
-          for base, root in (
-              (Path("."), "LeanSwe"),
-              (Path("proofs"), "LeanSweProofs"),
-              (Path("harness"), "Fuzz"),
+          for base, root, src_roots in (
+              (Path("."), "LeanSwe", (Path("."),)),
+              (Path("proofs"), "LeanSweProofs", (Path("proofs"),)),
+              (Path("fuzz"), "Fuzz", (Path("fuzz"), Path("scripts/fuzz"))),
           ):
               build = base / ".lake" / "build"
               if not build.is_dir():
@@ -79,9 +79,10 @@ jobs:
                       in_root = rel.parts[0] == root or (
                           len(rel.parts) == 1 and stem == root
                       )
-                      src = base / rel.with_name(f"{stem}.lean")
+                      src_rel = rel.with_name(f"{stem}.lean")
+                      has_src = any((sr / src_rel).is_file() for sr in src_roots)
                       olean = lean_lib / rel.with_name(f"{stem}.olean")
-                      if not (in_root and src.is_file() and olean.is_file()):
+                      if not (in_root and has_src and olean.is_file()):
                           f.unlink(missing_ok=True)
                   dirs = (
                       p for p in tree.rglob("*")
@@ -103,7 +104,7 @@ jobs:
           if (( LEAN_JOBS < 1 )); then LEAN_JOBS=1; fi
           LAKE_NO_CACHE=true LEAN_NUM_THREADS="$LEAN_JOBS" lake build --wfail
           LAKE_NO_CACHE=true LEAN_NUM_THREADS="$LEAN_JOBS" lake -d proofs build --wfail
-          LAKE_NO_CACHE=true LEAN_NUM_THREADS="$LEAN_JOBS" lake -d harness build --wfail
+          LAKE_NO_CACHE=true LEAN_NUM_THREADS="$LEAN_JOBS" lake -d fuzz build --wfail
 
       - name: Run audit scripts
         run: bash scripts/run_all.sh
@@ -164,21 +165,21 @@ jobs:
             esac
           fi
 
-      - name: Run fuzz harness check
+      - name: Run fuzz suite check
         run: |
           set -euo pipefail
-          harness/.lake/build/bin/leanswe-fuzz --list-suites | python3 -c '
+          fuzz/.lake/build/bin/leanswe-fuzz --list-suites | python3 -c '
           import json, sys
           raw = sys.stdin.read().splitlines()
           if len(raw) != len(set(raw)):
               raise SystemExit(f"DUPLICATE_LISTED_SUITES: {raw}")
-          with open("harness/Fuzz/suites.json", encoding="utf-8") as f:
+          with open("fuzz/Fuzz/suites.json", encoding="utf-8") as f:
               expected = sorted(json.load(f)["suites"].keys())
           if sorted(raw) != expected:
               raise SystemExit(f"SUITE_PARITY_MISMATCH: binary={sorted(raw)} json={expected}")
           print(f"FUZZ_SUITES_PARITY: ok count={len(raw)}")
           '
-          LEANSWE_FS_REQUIRE_NS=1 harness/.lake/build/bin/leanswe-fuzz --all --steps 500
+          LEANSWE_FS_REQUIRE_NS=1 fuzz/.lake/build/bin/leanswe-fuzz --all --steps 500
 
       - name: Save build folder cache
         if: >-
@@ -193,9 +194,9 @@ jobs:
             ./.lake/build/ir
             ./proofs/.lake/build/lib/lean
             ./proofs/.lake/build/ir
-            ./harness/.lake/build/lib/lean
-            ./harness/.lake/build/ir
+            ./fuzz/.lake/build/lib/lean
+            ./fuzz/.lake/build/ir
           key: >-
             lake-build-v3-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('./lean-toolchain', './proofs/lean-toolchain', './harness/lean-toolchain')
+            hashFiles('./lean-toolchain', './proofs/lean-toolchain', './fuzz/lean-toolchain')
             }}-${{ github.sha }}

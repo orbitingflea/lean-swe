@@ -1,16 +1,7 @@
-import Fuzz.Clock.Suite
 import Fuzz.Common.Suite
-import Fuzz.EnvVars.Suite
-import Fuzz.Fs.Suite
-import Fuzz.Process.Suite
-import Fuzz.Random.Suite
-import Fuzz.Stdio.Suite
 
-open Fuzz.Common
+namespace Fuzz.Common
 
-private def suites : List FuzzSuite :=
-  [Fuzz.Clock.suite, Fuzz.EnvVars.suite, Fuzz.Fs.suite, Fuzz.Process.suite, Fuzz.Random.suite,
-    Fuzz.Stdio.suite]
 private def usage : String :=
   "Usage:\n" ++
   "  leanswe-fuzz (-h | --help)\n" ++
@@ -104,6 +95,7 @@ private def parseCli (reg : List FuzzSuite) (args : List String) (c : Cli := {})
 private def writeLine (h : IO.FS.Stream) (msg : String) : IO Unit := do
   h.putStrLn msg
   h.flush
+
 private def exitMsg (h : IO.FS.Stream) (code : UInt32) (msg : String) : IO UInt32 := do
   writeLine h msg
   return code
@@ -131,4 +123,4 @@ def runWithSuites (reg : List FuzzSuite) (args : List String) : IO UInt32 := do
     let names := ", ".intercalate failed
     exitMsg err 1 s!"FUZZ_RUN_FAILED failed={failed.length}/{sel.length}: {names}"
 
-def main (args : List String) : IO UInt32 := runWithSuites suites args
+end Fuzz.Common

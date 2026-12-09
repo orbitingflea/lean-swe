@@ -17,6 +17,6 @@
    "dir": "..",
    "copy": false,
    "configFile": "lakefile.lean"}],
- "name": "«lean-swe-harness»",
+ "name": "«lean-swe-fuzz»",
  "lakeDir": ".lake",
  "fixedToolchain": false}
