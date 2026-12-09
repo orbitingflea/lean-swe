@@ -27,15 +27,7 @@ require «lean-swe» from ".."
 
 @[default_target]
 lean_lib Fuzz where
-  globs := #[
-    .submodules `Fuzz.Common,
-    .one `Fuzz.Clock.Suite,
-    .one `Fuzz.EnvVars.Suite,
-    .one `Fuzz.Fs.Suite,
-    .one `Fuzz.Process.Suite,
-    .one `Fuzz.Random.Suite,
-    .one `Fuzz.Stdio.Suite
-  ]
+  globs := #[.submodules `Fuzz]
 
 private def buildCObj (pkg : Package) (obj : String) (src : System.FilePath) :
     FetchM (Job System.FilePath) := do
@@ -93,14 +85,13 @@ target rlimit.o pkg : System.FilePath :=
 extern_lib libleanswe_process_rlimit pkg := do
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_process_rlimit") #[← rlimit.o.fetch]
 
-target epipe_wrap.o pkg : System.FilePath :=
-  buildCObj pkg "epipe_wrap.o" (pkg.dir / "Fuzz" / "Process" / "epipe_wrap.c")
+private def rlimitWrapLinkArgs : Array String :=
+  #["-Wl,--wrap=ppoll", "-Wl,--wrap=__ppoll_chk", "-Wl,--wrap=write"]
 
 @[default_target]
 lean_exe «leanswe-process-rlimit» where
   root := `Fuzz.Process.RlimitProbe
-  moreLinkObjs := #[epipe_wrap.o]
-  moreLinkArgs := #["-Wl,--wrap=ppoll", "-Wl,--wrap=__ppoll_chk", "-Wl,--wrap=write"]
+  moreLinkArgs := rlimitWrapLinkArgs
 
 target stdio_fuzz.o pkg : System.FilePath :=
   buildCObj pkg "stdio_fuzz.o" (pkg.dir / "Fuzz" / "Stdio" / "stdio_fuzz.c")
@@ -116,4 +107,5 @@ lean_exe «leanswe-stdio-probe» where
 @[default_target]
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
+  moreLinkArgs := rlimitWrapLinkArgs
   needs := #[«leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-stdio-probe», «leanswe-fs-probe»]
