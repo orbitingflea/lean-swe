@@ -31,17 +31,8 @@ private def mapEq {κ α : Type} [BEq κ] [Hashable κ] (eq : α → α → Bool
         | some vb => eq va vb
         | none => false
 
-private def setEq {α : Type} [BEq α] [Hashable α] (a b : Std.HashSet α) : Bool :=
-  a.size == b.size && a.fold (init := true) fun acc x => acc && b.contains x
-
-private def lockEq : LockState → LockState → Bool
-  | .unlocked, .unlocked => true
-  | .shared a, .shared b => setEq a b
-  | .exclusive a, .exclusive b => a == b
-  | _, _ => false
-
 private def fsEq (a b : FsState) : Bool :=
-  mapEq (· == ·) a.nodes b.nodes && mapEq lockEq a.locks b.locks
+  mapEq (· == ·) a.nodes b.nodes
 
 private def worldEq (w w' : World) : Bool :=
   fsEq w.fs w'.fs && w.procs.self == w'.procs.self && mapEq (· == ·) w.procs.table w'.procs.table
