@@ -63,12 +63,6 @@ private opaque rawSetSig (sigKind disp blocked pending : UInt32) : IO Unit
 @[extern "leanswe_fuzz_process_get_sig"]
 private opaque rawGetSig (sigKind : UInt32) : IO (Prod UInt32 UInt32)
 
-@[extern "leanswe_fuzz_process_start_epipe_trap"]
-private opaque rawStartEpipeTrap : IO Unit
-
-@[extern "leanswe_fuzz_process_stop_epipe_trap"]
-private opaque rawStopEpipeTrap : IO UInt32
-
 private abbrev Gen := StateM Rng
 private abbrev Env := World × ExecMeta
 
@@ -4997,17 +4991,19 @@ private def runEnvInheritCheck (tag probeStr : String) (wantEnv : Array EnvEntry
   expectStep tag (probeOracle init.probeBytes) init.env spec out
   pure 0
 
-private def withEpipeTrap {α : Type} (act : IO α) : IO (α × UInt32) := do
-  rawStartEpipeTrap
+private def withEpipeTrap {α : Type} (startTrap : IO Unit) (stopTrap : IO UInt32) (act : IO α) :
+    IO (α × UInt32) := do
+  startTrap
   try
     let res ← act
-    let hits ← rawStopEpipeTrap
+    let hits ← stopTrap
     pure (res, hits)
   catch e =>
-    try discard rawStopEpipeTrap catch _ => pure ()
+    try discard stopTrap catch _ => pure ()
     throw e
 
-private def runSigModeCheck (probeStr modeName : String) : IO UInt32 := do
+private def runSigModeCheck (startTrap : IO Unit) (stopTrap : IO UInt32)
+    (probeStr modeName : String) : IO UInt32 := do
   let some m := sigModes.find? (·.name == modeName)
     | throw (IO.userError s!"unknown process sig mode: {modeName}")
   let init ← initProbeEnv probeStr
@@ -5044,7 +5040,7 @@ private def runSigModeCheck (probeStr modeName : String) : IO UInt32 := do
       expectStep s!"sig {m.name} close_stdin_sleep 10" oracle env closeSpec closeOut
         (elapsedNs := some closeDt)
       assertEmptyOk s!"sig {m.name} close_stdin_sleep 10" closeOut
-      let ((epipeOut, epipeDt), epipeHits) ← withEpipeTrap (runTimed closeSpec)
+      let ((epipeOut, epipeDt), epipeHits) ← withEpipeTrap startTrap stopTrap (runTimed closeSpec)
       assertTrue s!"sig {m.name} forced epipe hits={epipeHits}" (epipeHits >= 1)
       assertSigMode s!"sig {m.name} forced epipe" m
       expectStep s!"sig {m.name} forced epipe" oracle env closeSpec epipeOut
@@ -5078,7 +5074,8 @@ private def runSigModeCheck (probeStr modeName : String) : IO UInt32 := do
     rawSetSig 0 1 0 0
   pure 0
 
-def rlimitProbeMain (args : List String) : IO UInt32 := do
+def rlimitProbeMain (startTrap : IO Unit) (stopTrap : IO UInt32) (args : List String) :
+    IO UInt32 := do
   match args with
   | ["ping"] => pure 0
   | ["check", probeStr, targetStr] =>
@@ -5223,7 +5220,7 @@ def rlimitProbeMain (args : List String) : IO UInt32 := do
       ⟨b "EQVAL", b "="⟩
     ]
   | ["sigmode", probeStr, modeName] =>
-    runSigModeCheck probeStr modeName
+    runSigModeCheck startTrap stopTrap probeStr modeName
   | _ => throw (IO.userError s!"unexpected process rlimit probe args: {repr args}")
 
 private def runEnvInheritSubprocessChecks (helper : String) (probeReal : System.FilePath)
