@@ -10,6 +10,38 @@ open Fuzz.Common
 open LeanSwe.Io.Random
 open LeanSweProofs.Io.Random.Model
 
+@[extern "leanswe_fuzz_random_start_raw"]
+private opaque rawRandomStartRaw : IO Unit
+
+@[extern "leanswe_fuzz_random_stop_raw"]
+private opaque rawRandomStopRaw : IO Unit
+
+@[extern "leanswe_fuzz_random_start_eintr"]
+private opaque rawRandomStartEintr (count : UInt32) : IO Unit
+
+@[extern "leanswe_fuzz_random_stop_eintr"]
+private opaque rawRandomStopEintr : IO UInt32
+
+private def withRawGetrandom {α : Type} (act : IO α) : IO α := do
+  rawRandomStartRaw
+  try
+    let res ← act
+    rawRandomStopRaw
+    pure res
+  catch e =>
+    try rawRandomStopRaw catch _ => pure ()
+    throw e
+
+private def withGetrandomEintr {α : Type} (count : UInt32) (act : IO α) : IO (α × UInt32) := do
+  rawRandomStartEintr count
+  try
+    let res ← act
+    let rem ← rawRandomStopEintr
+    pure (res, count - rem)
+  catch e =>
+    try discard rawRandomStopEintr catch _ => pure ()
+    throw e
+
 private def einvalCode : UInt32 := 22
 private def ebusyCode : UInt32 := 16
 
@@ -131,7 +163,7 @@ private def runSuite (seed : UInt64) (steps : Nat) : IO Unit := do
   let mut sawSig := false
   for attempt in [:4] do
     let lbl := s!"multi_chunk[{attempt}]"
-    let ((out, errMsg), hits) ← withSigalrm 50_000 (rawGetrandom := true) do
+    let ((out, errMsg), hits) ← withRawGetrandom <| withSigalrm 50_000 do
       callRandom lbl seed multiChunkLen
     let (nextBig, big?) ← stepRandom lbl seed state multiChunkLen out errMsg
     let big := big?.getD ByteArray.empty
