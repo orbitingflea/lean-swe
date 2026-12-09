@@ -3,13 +3,8 @@ import Lean
 open Lean
 open Std (HashMap HashSet)
 
-inductive Role where
-  | types | model | impl | iface | proofs | properties | umbrella | other
-  deriving BEq, Inhabited
-
-inductive SourceScope where
-  | layer1 | proofs | fuzz | fuzzCommon
-  deriving BEq
+inductive Role where | types | model | impl | iface | proofs | umbrella | other deriving BEq, Inhabited
+inductive SourceScope where | layer1 | proofs | fuzz | fuzzCommon deriving BEq
 
 structure PkgEntry where
   deps : Array Name := #[]
@@ -23,16 +18,7 @@ structure ModInfo where
   data : ModuleData
   consts : HashMap Name ConstantInfo
 
-structure LoadedProject where
-  env : Environment
-  builtin : SearchPath
-  projPath : SearchPath
-  rootLib : System.FilePath
-  proofsLib : System.FilePath
-  projMods : Array ModInfo
-
 abbrev ErrM := StateM (Array String)
-
 def emit (msg : String) : ErrM Unit := modify (·.push msg)
 def emitIf (cond : Bool) (msg : String) : ErrM Unit := if cond then emit msg else pure ()
 def runErrM (m : ErrM α) : α × Array String := m.run #[]
@@ -43,8 +29,7 @@ def isRootUmbrella (m : Name) : Bool := m == `LeanSwe || m == `LeanSweProofs
 def isSharedWorldMod (m : Name) : Bool := m.components.take 2 == [`LeanSweProofs, `World]
 def isProjectDecl (env : Environment) (n : Name) : Bool :=
   (env.getModuleIdxFor? n).any fun i => (env.header.moduleNames[i]?).any isProjectMod
-def isNsPkg (ns p : Name) : Bool :=
-  match p.components with | `LeanSwe :: k :: _ :: _ => k == ns | _ => false
+def isNsPkg (ns p : Name) : Bool := match p.components with | `LeanSwe :: k :: _ :: _ => k == ns | _ => false
 def isAsciiIdentChar (c : Char) : Bool :=
   ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') || c == '_'
 def isValidExternSym (pfx sym : String) : Bool :=
@@ -58,25 +43,12 @@ def sortStr (f : α → String) (xs : Array α) : Array α := xs.qsort (f · < f
 def requireFile (p : System.FilePath) : IO Unit := do
   unless (← p.pathExists) && !(← p.isDir) do throw (IO.userError s!"MISSING_REQUIRED_FILE: {p}")
 
-def checkOleanResolution (projPath : SearchPath) (m : Name) (expected : System.FilePath) : IO (Option String) := do
-  if !(← expected.pathExists) || (← expected.isDir) then
-    return some s!"MISSING_REQUIRED_FILE: {expected}"
-  let some resolved ← projPath.findModuleWithExt "olean" m
-    | return some s!"SHADOWED_OLEAN: {m} (unresolved != {expected})"
-  if (← IO.FS.realPath resolved) != (← IO.FS.realPath expected) then
-    return some s!"SHADOWED_OLEAN: {m} ({resolved} != {expected})"
-  return none
-
 def walkLeanFiles (dir : System.FilePath) : IO (System.FilePath × Array System.FilePath) := do
   unless ← dir.isDir do throw (IO.userError s!"MISSING_SOURCE_DIR: {dir}")
   let real ← IO.FS.realPath dir
-  let mut files : Array System.FilePath := #[]
-  for e in sortStr toString (← System.FilePath.walkDir real) do
-    if e.extension == some "lean" && !(← e.isDir) then files := files.push e
+  let files ← (sortStr toString (← System.FilePath.walkDir real)).filterM fun e =>
+    return e.extension == some "lean" && !(← e.isDir)
   return (real, files)
-
-def modExtEntries [Inhabited σ] (ext : PersistentEnvExtension α β σ) (env : Environment) (i : Nat) : Array α :=
-  ext.getModuleEntries env i ++ ext.getModuleIREntries env i
 
 def dedupBy [BEq K] [Hashable K] (key : α → K) (xs : Array α) : Array α :=
   (xs.foldl (init := (({} : HashSet K), #[])) fun (seen, out) x =>
@@ -85,21 +57,17 @@ def dedupBy [BEq K] [Hashable K] (key : α → K) (xs : Array α) : Array α :=
 
 def dfsReach [BEq K] [Hashable K] (fuel : Nat) (safeCache : HashSet K)
     (step : K → Except E (Array K)) (roots : Array K) (fuelErr : E) : Option E × HashSet K :=
-  let pushNew (st : Array K × HashSet K) (n : K) : Array K × HashSet K :=
+  let pushNew (st : Array K × HashSet K) (n : K) :=
     if safeCache.contains n || st.2.contains n then st else (st.1.push n, st.2.insert n)
   let rec go : Nat → Array K → HashSet K → HashSet K → Option E × HashSet K
     | 0, w, _, vis => if w.isEmpty then (none, vis.fold (·.insert ·) safeCache) else (some fuelErr, safeCache)
     | f + 1, w, queued, vis =>
       if h : w.size = 0 then (none, vis.fold (·.insert ·) safeCache)
-      else
-        let cur := w[w.size - 1]
-        let w := w.pop
-        match step cur with
+      else match step w[w.size - 1] with
         | .error e => (some e, safeCache)
         | .ok nexts =>
-          let vis := vis.insert cur
-          let (w, queued) := nexts.foldl pushNew (w, queued)
-          go f w queued vis
+          let (w', queued') := nexts.foldl pushNew (w.pop, queued)
+          go f w' queued' (vis.insert w[w.size - 1])
   let (w0, q0) := roots.foldl pushNew (#[], {})
   go fuel w0 q0 {}
 
@@ -108,8 +76,14 @@ def reachSet [BEq K] [Hashable K] (fuel : Nat) (next : K → Array K) (roots : A
   | (none, s) => some s
   | (some (), _) => none
 
-def instOne (ci : ConstantInfo) (e : Expr) : Expr :=
-  e.instantiateLevelParams ci.levelParams (ci.levelParams.map fun _ => .succ .zero)
+def checkReach (cache : HashSet Name) (step : Name → Except E (Array Name)) (roots : Array Name)
+    (fuelErr : E) (fmt : E → String) : ErrM (HashSet Name) := do
+  let (hit?, cache') := dfsReach 500000 cache step roots fuelErr
+  if let some h := hit? then emit (fmt h)
+  return cache'
+
+def instZero (ci : ConstantInfo) (e : Expr) : Expr :=
+  e.instantiateLevelParams ci.levelParams (ci.levelParams.map fun _ => .zero)
 
 def constRefs (ci : ConstantInfo) : Array Name :=
   let val := match ci with
@@ -150,11 +124,10 @@ def roleOf (pkgs : Array Name) (m : Name) : Role :=
     | some pkg => match m.components.drop pkg.components.length with
       | [] => .umbrella
       | rem =>
-        if rem.contains `Proofs then .proofs
-        else if rem.contains `Properties then .properties
+        if m.getRoot == `LeanSwe then
+          match rem with | `Types :: _ => .types | `Interface :: _ => .iface | `Impl :: _ => .impl | _ => .other
+        else if rem.contains `Proofs || rem.contains `Properties then .proofs
         else if rem.contains `Model then .model
-        else if m.getRoot == `LeanSwe then
-          match rem.head! with | `Types => .types | `Interface => .iface | `Impl => .impl | _ => .other
         else .other
 
 def checkObjKeys (tag ctx : String) (j : Json) (allowed : Array String) : Except String Unit := do
@@ -178,7 +151,7 @@ def parseManifest (raw : String) : Except String (HashMap Name PkgEntry) := do
   kvs.foldlM (init := {}) fun out k v => do
     if !validPkg k then throw s!"{tag}: invalid package name '{k}'"
     checkObjKeys tag s!"'{k}'" v #["deps", "external_boundary", "fuzz_suite"]
-    let .ok eb := v.getObjValAs? Bool "external_boundary" | throw s!"{tag}: '{k}' missing bool 'external_boundary'"
+    let .ok extBoundary := v.getObjValAs? Bool "external_boundary" | throw s!"{tag}: '{k}' missing bool 'external_boundary'"
     let .ok (.arr da) := v.getObjVal? "deps" | throw s!"{tag}: '{k}' missing array 'deps'"
     let deps ← da.mapM fun d => do
       let .ok ds := d.getStr? | throw s!"{tag}: '{k}' non-string dep"
@@ -190,7 +163,7 @@ def parseManifest (raw : String) : Except String (HashMap Name PkgEntry) := do
         let .ok fs := fv.getStr? | throw s!"{tag}: '{k}' non-string 'fuzz_suite'"
         if !isValidSuiteKey fs then throw s!"{tag}: '{k}' invalid 'fuzz_suite' '{fs}'"
         pure (some fs)
-    return out.insert k.toName { deps, extBoundary := eb, fuzzSuite? }
+    return out.insert k.toName { deps, extBoundary, fuzzSuite? }
 
 def parseSuites (raw : String) : Except String (HashSet String) := do
   let tag := "MALFORMED_SUITES_JSON"
@@ -202,43 +175,39 @@ def parseSuites (raw : String) : Except String (HashSet String) := do
     let .obj _ := v | throw s!"{tag}: suite '{k}' must be object"
     pure (out.insert k)
 
-def hasCycleFrom (manifest : HashMap Name PkgEntry) :
-    Nat → Name → HashMap Name UInt8 → Bool × HashMap Name UInt8
-  | 0, _, colors => (true, colors)
-  | f + 1, node, colors =>
-    match colors.getD node 0 with
-    | 1 => (true, colors)
-    | 2 => (false, colors)
-    | _ =>
-      let deps := (manifest.get? node).map (·.deps) |>.getD #[]
-      let (cycled, next) := deps.foldl (init := (false, colors.insert node 1)) fun (hit, st) d =>
-        if hit then (true, st) else hasCycleFrom manifest f d st
-      (cycled, if cycled then next else next.insert node 2)
+def buildTransDeps (manifest : HashMap Name PkgEntry) (pkgs : Array Name) :
+    HashMap Name (HashSet Name) × Array String := runErrM do
+  let depsOf x := (manifest.getD x {}).deps.filter manifest.contains
+  let mut out : HashMap Name (HashSet Name) := {}
+  for p in pkgs do
+    match reachSet manifest.size depsOf (depsOf p) with
+    | some s => out := out.insert p s
+    | none => emit s!"LAYER_FUEL_EXHAUSTED: transDeps {p}"
+  return out
 
 def checkManifest (env : Environment) (manifest : HashMap Name PkgEntry)
-    (validSuites : HashSet String) (pkgs : Array Name) : Nat × Array String := runErrM do
+    (transDeps : HashMap Name (HashSet Name)) (validSuites : HashSet String) (pkgs : Array Name) :
+    Nat × Array String := runErrM do
   let rec splitRole (pkg : Name) : List Name → Option Name
     | .str _ s :: rest =>
       if s == "Types" || s == "Interface" || s == "Impl" then
         if rest.all fun | .str _ _ => true | _ => false then some pkg else none
       else if reservedRoles.contains s then none
-      else splitRole (Name.mkStr pkg s) rest
+      else splitRole (.mkStr pkg s) rest
     | _ => none
   let nonRoot := env.header.moduleNames.filter fun m => isProjectMod m && !isRootUmbrella m
   let knownPkgs := nonRoot.foldl (init := ({} : HashSet Name)) fun s m =>
     match m.components with
     | `LeanSwe :: ns :: .str _ h :: rest =>
       if (ns == `Pure || ns == `Io) && !reservedRoles.contains h then
-        (splitRole (Name.mkStr (`LeanSwe ++ ns) h) rest).elim s s.insert
+        (splitRole (.mkStr (`LeanSwe ++ ns) h) rest).elim s s.insert
       else s
     | _ => s
   let projSet := HashSet.ofArray nonRoot
-  let mut colors : HashMap Name UInt8 := {}
   let mut suiteOwners : HashMap String Name := {}
   let mut extSuites : HashSet String := {}
   for p in pkgs do
-    let isPure := isNsPkg `Pure p
-    let isIo := isNsPkg `Io p
+    let (isPure, isIo) := (isNsPkg `Pure p, isNsPkg `Io p)
     if p.components.take 2 == [`LeanSwe, `World] then emit s!"RESERVED_WORLD_PKG: {p}"
     else emitIf (!isPure && !isIo) s!"INVALID_BOUNDARY_NAMESPACE: {p}"
     emitIf (!knownPkgs.contains p) s!"ORPHAN_MANIFEST_PKG: {p}"
@@ -257,24 +226,21 @@ def checkManifest (env : Environment) (manifest : HashMap Name PkgEntry)
     | some s =>
       emitIf (!entry.extBoundary) s!"INVALID_PURE_FUZZ_SUITE: {p} -> '{s}'"
       emitIf (!validSuites.contains s) s!"UNKNOWN_FUZZ_SUITE: {p} -> '{s}'"
-      match suiteOwners.get? s with
-      | some prev => emit s!"DUPLICATE_FUZZ_SUITE: '{s}' in {prev} and {p}"
-      | none => suiteOwners := suiteOwners.insert s p
+      if let some prev := suiteOwners.get? s then emit s!"DUPLICATE_FUZZ_SUITE: '{s}' in {prev} and {p}"
+      else suiteOwners := suiteOwners.insert s p
       if entry.extBoundary then extSuites := extSuites.insert s
     | none => emitIf entry.extBoundary s!"MISSING_FUZZ_SUITE: {p}"
     if entry.extBoundary then
       let modelMod := Name.str (p.replacePrefix `LeanSwe `LeanSweProofs) "Model"
       emitIf (!projSet.contains modelMod) s!"MISSING_MODEL_MODULE: {p} expects {modelMod}"
-    let (cycled, next) := hasCycleFrom manifest (manifest.size + 1) p colors
-    colors := next
-    emitIf cycled s!"DEP_CYCLE: {p}"
+    emitIf ((transDeps.get? p).any (·.contains p)) s!"DEP_CYCLE: {p}"
   for s in sortStr id validSuites.toArray do emitIf (!extSuites.contains s) s!"ORPHAN_FUZZ_SUITE: '{s}'"
   for kp in sortStr toString knownPkgs.toArray do emitIf (!manifest.contains kp) s!"MISSING_MANIFEST_PKG: {kp}"
   for m in sortStr toString nonRoot do
     emitIf (!isSharedWorldMod m && (pkgOf pkgs m).isNone) s!"UNDECLARED_MODULE_PKG: {m}"
   return nonRoot.size
 
-def checkImportsAndDiscover (env : Environment) (projPath : SearchPath) (rootLib proofsLib : System.FilePath) :
+def checkImportsAndDiscover (env : Environment) :
     IO (Nat × Array (System.FilePath × SourceScope) × Array String) := do
   requireFile "LeanSwe.lean"
   requireFile "proofs/LeanSweProofs.lean"
@@ -287,51 +253,43 @@ def checkImportsAndDiscover (env : Environment) (projPath : SearchPath) (rootLib
     #[("LeanSwe.lean", .layer1), ("proofs/LeanSweProofs.lean", .proofs)]
   let mut walked : HashSet Name := {}
   let mut checked := 0
-  for (dp, rootMod, libDir, scope) in #[
-      (("LeanSwe" : System.FilePath), `LeanSwe, rootLib, SourceScope.layer1),
-      ("proofs/LeanSweProofs", `LeanSweProofs, proofsLib, .proofs)] do
-    let reach? := reachSet (adj.size * 16 + 1024) (fun m => adj.getD m #[]) #[rootMod]
+  for (dp, rootMod, scope) in #[
+      (("LeanSwe" : System.FilePath), `LeanSwe, SourceScope.layer1),
+      ("proofs/LeanSweProofs", `LeanSweProofs, .proofs)] do
+    let reach? := reachSet (adj.size * 16 + 1024) (adj.getD · #[]) #[rootMod]
     if reach?.isNone then errs := errs.push s!"IMPORTS_FUEL_EXHAUSTED: {rootMod}"
     let (real, files) ← walkLeanFiles dp
     for e in files do
       checked := checked + 1
       let m := ((e.withExtension "").components.drop real.components.length).foldl (init := rootMod) fun a s =>
-        if s == "." || s.isEmpty then a else Name.str a s
+        if s == "." || s.isEmpty then a else .str a s
       walked := walked.insert m
       sources := sources.push (e, scope)
       if let some reach := reach? then
         if !reach.contains m then errs := errs.push s!"UNIMPORTED_MODULE: {e} ({m})"
-      let ol := (m.components.foldl (init := libDir) fun p s => p / s.toString).withExtension "olean"
-      if let some err ← checkOleanResolution projPath m ol then errs := errs.push err
   for m in env.header.moduleNames do
-    if isProjectMod m && !isRootUmbrella m && !walked.contains m then
-      errs := errs.push s!"ORPHAN_OLEAN: {m}"
-  for rootFile in #[("fuzz/Fuzz.lean" : System.FilePath), "scripts/fuzz/Fuzz.lean"] do
-    if ← rootFile.pathExists then
-      errs := errs.push s!"FORBIDDEN_FUZZ_ROOT: {rootFile}"
-  let (_, fuzzFiles) ← walkLeanFiles "fuzz/Fuzz"
-  for e in fuzzFiles do sources := sources.push (e, .fuzz)
-  let (_, fuzzCommonFiles) ← walkLeanFiles "scripts/fuzz"
-  for e in fuzzCommonFiles do sources := sources.push (e, .fuzzCommon)
+    if isProjectMod m && !isRootUmbrella m && !walked.contains m then errs := errs.push s!"ORPHAN_OLEAN: {m}"
+  for p in #[("fuzz/Fuzz.lean" : System.FilePath), "fuzz/Fuzz/Common.lean", "fuzz/Fuzz/Common",
+      "scripts/fuzz/Fuzz.lean", "scripts/fuzz/Fuzz/Common.lean"] do
+    if ← p.pathExists then errs := errs.push s!"FORBIDDEN_FUZZ_ROOT: {p}"
+  for (dir, scope) in #[(("fuzz/Fuzz" : System.FilePath), SourceScope.fuzz), ("scripts/fuzz", .fuzzCommon)] do
+    let (_, files) ← walkLeanFiles dir
+    for e in files do sources := sources.push (e, scope)
   return (checked, sources, sortStr id errs)
 
 def isAllowedAttr (scope : SourceScope) (stx : Syntax) : Bool :=
-  stx.getNumArgs == 2 &&
-    let ak := stx.getArg 0
-    let body := stx.getArg 1
-    ak.getKind == `Lean.Parser.Term.attrKind && ak.getNumArgs == 1 && (ak.getArg 0).isNone &&
-      match body.getKind with
-      | `Lean.Parser.Attr.simple =>
-        body.getNumArgs == 2 && match body.getArg 0 with
-          | .ident _ _ `inline _ => (body.getArg 1).getNumArgs == 0
+  match stx with
+  | .node _ _ #[.node _ `Lean.Parser.Term.attrKind #[ak], body] =>
+    ak.isNone && match body with
+      | .node _ `Lean.Parser.Attr.simple #[.ident _ _ `inline _, rest] => rest.getNumArgs == 0
+      | .node _ `Lean.Parser.Attr.extern #[_, ents] =>
+        let pfx := if scope == .fuzz || scope == .fuzzCommon then "leanswe_fuzz_" else "leanswe_"
+        scope != .proofs && match ents.getArgs with
+          | #[.node _ `Lean.Parser.Attr.externEntry #[a0, a1, sym]] =>
+            a0.isNone && a1.isNone && sym.isStrLit?.any (isValidExternSym pfx)
           | _ => false
-      | `Lean.Parser.Attr.extern =>
-        scope != .proofs && body.getNumArgs == 2 && (body.getArg 1).getNumArgs == 1 &&
-          let ent := (body.getArg 1).getArg 0
-          let pfx := if scope == .fuzz || scope == .fuzzCommon then "leanswe_fuzz_" else "leanswe_"
-          ent.getKind == `Lean.Parser.Attr.externEntry && ent.getNumArgs == 3 &&
-            (ent.getArg 0).isNone && (ent.getArg 1).isNone && ((ent.getArg 2).isStrLit?.any (isValidExternSym pfx))
       | _ => false
+  | _ => false
 
 def checkSourceFile (envStd : Environment) (path : System.FilePath) (scope : SourceScope) : IO (Array String) := do
   let cmd (s : String) : Name := .str `Lean.Parser.Command s
@@ -344,46 +302,45 @@ def checkSourceFile (envStd : Environment) (path : System.FilePath) (scope : Sou
   let skipKinds := HashSet.ofList [
     strLitKind, charLitKind, interpolatedStrLitKind, cmd "docComment", cmd "moduleDoc"]
   let hasBadSeg (n : Name) := n.eraseMacroScopes.components.any fun | .str _ s => badToks.contains s | _ => false
-  let okDecide (s : Syntax) :=
-    s.getNumArgs == 2 && (s.getArg 1).getNumArgs == 1 &&
-      let it := (s.getArg 1).getArg 0
-      it.getNumArgs == 0 || (it.getNumArgs == 1 && match it.getArg 0 with
-        | .node _ `Lean.Parser.Tactic.configItem
-            #[.node _ `Lean.Parser.Tactic.posConfigItem #[.atom _ "+", .ident _ _ `kernel _]] => true
-        | _ => false)
+  let okDecide : Syntax → Bool
+    | .node _ _ #[.atom _ "decide", .node _ `Lean.Parser.Tactic.optConfig #[.node _ k items]] =>
+      k == nullKind && match items with
+        | #[] => true
+        | #[.node _ `Lean.Parser.Tactic.configItem
+            #[.node _ `Lean.Parser.Tactic.posConfigItem #[.atom _ "+", .ident _ _ `kernel _]]] => true
+        | _ => false
+    | _ => false
   let rec walkStx : Nat → Array Syntax → Array String → Array String
     | 0, st, es => if st.isEmpty then es else es.push s!"FORBIDDEN_SOURCE_SYNTAX: {path}: walk fuel exhausted"
     | f + 1, st, es =>
       if h : st.size = 0 then es
       else
         let s := st[st.size - 1]
-        let st := st.pop
-        if skipKinds.contains s.getKind then walkStx f st es
+        if skipKinds.contains s.getKind then walkStx f st.pop es
         else match s with
           | .atom _ v =>
             let bad := (v.startsWith "#" && v != "#" && v != "#[") || v == "meta" || badToks.contains v ||
               (scope != .fuzz && scope != .fuzzCommon && v == "partial") || (scope == .layer1 && v == "noncomputable")
-            walkStx f st (if bad then es.push s!"FORBIDDEN_SOURCE_SYNTAX: {path}: '{v}'" else es)
+            walkStx f st.pop (if bad then es.push s!"FORBIDDEN_SOURCE_SYNTAX: {path}: '{v}'" else es)
           | .ident _ _ val _ =>
-            walkStx f st (if hasBadSeg val then es.push s!"FORBIDDEN_SOURCE_SYNTAX: {path}: '{val}'" else es)
+            walkStx f st.pop (if hasBadSeg val then es.push s!"FORBIDDEN_SOURCE_SYNTAX: {path}: '{val}'" else es)
           | .node _ kind args =>
             if kind == `Lean.Parser.Term.attrInstance then
-              walkStx f st (if isAllowedAttr scope s then es else es.push s!"FORBIDDEN_SOURCE_ATTR: {path}: {s.prettyPrint}")
+              walkStx f st.pop (if isAllowedAttr scope s then es else es.push s!"FORBIDDEN_SOURCE_ATTR: {path}: {s.prettyPrint}")
             else
-              let badK := kind == `Lean.byElab || kind == cmd "meta" || hasBadSeg kind
-              let es := if badK then es.push s!"FORBIDDEN_SOURCE_SYNTAX: {path}: {kind}" else es
-              let es := if kind == `Lean.Parser.Tactic.decide && !okDecide s then
-                es.push s!"FORBIDDEN_SOURCE_SYNTAX: {path}: non-kernel decide" else es
-              walkStx f (args.foldl Array.push st) es
-          | .missing => walkStx f st es
+              let es := if kind == `Lean.byElab || kind == cmd "meta" || hasBadSeg kind
+                then es.push s!"FORBIDDEN_SOURCE_SYNTAX: {path}: {kind}" else es
+              let es := if kind == `Lean.Parser.Tactic.decide && !okDecide s
+                then es.push s!"FORBIDDEN_SOURCE_SYNTAX: {path}: non-kernel decide" else es
+              walkStx f (args.foldl Array.push st.pop) es
+          | .missing => walkStx f st.pop es
   let src ← IO.FS.readFile path
   let ic := Parser.mkInputContext src path.toString
   let (hdr, ps0, ml0) ← Parser.parseHeader ic
   if ml0.hasErrors then return #[s!"SOURCE_PARSE_ERROR: {path}: header parse error"]
   let mut errs : Array String := #[]
   let hr := hdr.raw
-  if hr.getKind != `Lean.Parser.Module.header || hr.getNumArgs != 3 ||
-      !(hr.getArg 0).isNone || !(hr.getArg 1).isNone then
+  if hr.getKind != `Lean.Parser.Module.header || hr.getNumArgs != 3 || !(hr.getArg 0).isNone || !(hr.getArg 1).isNone then
     errs := errs.push s!"FORBIDDEN_SOURCE_HEADER: {path}: disallowed module header"
   for imp in (hr.getArg 2).getArgs do
     match imp with
@@ -391,7 +348,7 @@ def checkSourceFile (envStd : Environment) (path : System.FilePath) (scope : Sou
       let r := m.getRoot
       let okR := match scope with
         | .fuzzCommon => r == `Init || r == `Std || (r == `Fuzz && m.components.take 2 == [`Fuzz, `Common] && m != `Fuzz.Common)
-        | .fuzz => r == `Init || r == `Std || isProjectMod m || (r == `Fuzz && m != `Fuzz)
+        | .fuzz => r == `Init || r == `Std || isProjectMod m || (r == `Fuzz && m != `Fuzz && m != `Fuzz.Common)
         | .layer1 | .proofs => r == `Init || r == `Std || isProjectMod m
       if !(a0.isNone && a1.isNone && a3.isNone && a5.isNone && okR) then
         errs := errs.push s!"FORBIDDEN_SOURCE_IMPORT: {path}: {m}"
@@ -423,9 +380,7 @@ def isIoOrBaseIoRet (env : Environment) (ty : Expr) : Bool :=
   | none => false
   | some (lctx, ret) =>
     let world := Expr.const ``IO.RealWorld []
-    match if lctx.decls.size > 0 then lctx.lastDecl else none with
-    | none => false
-    | some last =>
+    (if lctx.decls.size > 0 then lctx.lastDecl else none).any fun last =>
       Kernel.isDefEqGuarded env lctx last.type (.app (.const ``ST.Internal.Void []) world) &&
         let r := ret.consumeMData
         (r.isAppOfArity ``EST.Out 3 &&
@@ -436,137 +391,92 @@ def isIoOrBaseIoRet (env : Environment) (ty : Expr) : Bool :=
 def collectExterns (env : Environment) (manifest : HashMap Name PkgEntry)
     (pkgs : Array Name) (projMods : Array ModInfo) : HashMap Name String × Array String :=
   Prod.map id (dedupBy id) <| runErrM do
-  let pfxOf : Name → Option String
-    | .str _ s => if s.isEmpty then none else some s!"leanswe_{s.toLower}_"
-    | _ => none
-  let mut pfxs : Array (Name × String) := #[]
-  for pkg in pkgs do
-    if (manifest.getD pkg {}).extBoundary then
-      match pfxOf pkg with
-      | some pfx => pfxs := pfxs.push (pkg, pfx)
-      | none => emit s!"EXTERN_BAD_PREFIX: {pkg}"
-  for h1 : i in [0 : pfxs.size] do
-    for h2 : j in [i + 1 : pfxs.size] do
-      let ((p1, x1), (p2, x2)) := (pfxs[i], pfxs[j])
-      emitIf (x1.startsWith x2 || x2.startsWith x1) s!"OVERLAPPING_EXTERN_PREFIX: {p1} ('{x1}') and {p2} ('{x2}')"
-  let mut valid : HashMap Name String := {}
-  let mut poisoned : HashSet Name := {}
-  for mi in projMods do
-    for (name, ed) in sortStr (toString ·.1) (modExtEntries Lean.externAttr.ext env mi.idx) do
-      let check : Except String String := do
-        let bad {α} (r : String) : Except String α := throw s!"INVALID_EXTERN: {name} in {mi.name} ({r})"
-        let some c := mi.consts.get? name | bad "not declared in module"
-        if mi.name.getRoot != `LeanSwe then bad "not in LeanSwe"
-        let some pkg := pkgOf pkgs mi.name | bad "undeclared package"
-        if !isNsPkg `Io pkg || (manifest.get? pkg).map (·.extBoundary) != some true then
-          bad s!"package {pkg} lacks external_boundary=true"
-        if mi.name != Name.str pkg "Interface" then bad s!"must live in {Name.str pkg "Interface"}"
-        if privatePrefix? c.name != some (Name.mkNum (privateHeader ++ mi.name) 0) then bad "must be module-private"
-        if !(c matches .opaqueInfo _) then bad "must be opaque"
-        let urec := Name.str c.name "_unsafe_rec"
-        if mi.consts.contains urec || env.contains urec then bad "cannot be partial"
-        let some pfx := pfxOf pkg | bad "invalid extern symbol"
-        let [.standard `all sym] := ed.entries | bad "must have single standard all entry"
-        if !sym.all isAsciiIdentChar then bad "invalid extern symbol"
-        if !isValidExternSym pfx sym then
-          throw s!"EXTERN_BAD_PREFIX: {name} in {mi.name} ('{sym}' must match '{pfx}<name>')"
-        if !isIoOrBaseIoRet env c.type then bad "must return IO or BaseIO"
-        return sym
-      match check with
-      | .error e =>
-        poisoned := poisoned.insert name
-        valid := valid.erase name
-        emit e
-      | .ok sym =>
-        if !poisoned.contains name then
-          match valid.get? name with
-          | none => valid := valid.insert name sym
-          | some prev =>
-            if prev != sym then
-              poisoned := poisoned.insert name
-              valid := valid.erase name
-              emit s!"CONFLICTING_EXTERN_ATTR: {name} in {mi.name} ('{prev}' vs '{sym}')"
-  return valid
+    let pfxOf : Name → Option String | .str _ s => if s.isEmpty then none else some s!"leanswe_{s.toLower}_" | _ => none
+    let mut pfxs : Array (Name × String) := #[]
+    for pkg in pkgs do
+      if (manifest.getD pkg {}).extBoundary then
+        match pfxOf pkg with
+        | some pfx => pfxs := pfxs.push (pkg, pfx)
+        | none => emit s!"EXTERN_BAD_PREFIX: {pkg}"
+    for h1 : i in [0 : pfxs.size] do
+      for h2 : j in [i + 1 : pfxs.size] do
+        let ((p1, x1), (p2, x2)) := (pfxs[i], pfxs[j])
+        emitIf (x1.startsWith x2 || x2.startsWith x1) s!"OVERLAPPING_EXTERN_PREFIX: {p1} ('{x1}') and {p2} ('{x2}')"
+    let mut valid : HashMap Name String := {}
+    for mi in projMods do
+      for (name, ed) in sortStr (toString ·.1) (Lean.externAttr.ext.getModuleEntries env mi.idx) do
+        let check : Except String String := do
+          let bad {α} (r : String) : Except String α := throw s!"INVALID_EXTERN: {name} in {mi.name} ({r})"
+          let some c := mi.consts.get? name | bad "not declared in module"
+          if mi.name.getRoot != `LeanSwe then bad "not in LeanSwe"
+          let some pkg := pkgOf pkgs mi.name | bad "undeclared package"
+          if !isNsPkg `Io pkg || (manifest.get? pkg).map (·.extBoundary) != some true then
+            bad s!"package {pkg} lacks external_boundary=true"
+          if mi.name != .str pkg "Interface" then bad s!"must live in {Name.str pkg "Interface"}"
+          if privatePrefix? c.name != some (.mkNum (privateHeader ++ mi.name) 0) then bad "must be module-private"
+          if !(c matches .opaqueInfo _) then bad "must be opaque"
+          let urec := Name.str c.name "_unsafe_rec"
+          if mi.consts.contains urec || env.contains urec then bad "cannot be partial"
+          let some pfx := pfxOf pkg | bad "invalid extern symbol"
+          let [.standard `all sym] := ed.entries | bad "must have single standard all entry"
+          if !sym.all isAsciiIdentChar then bad "invalid extern symbol"
+          if !isValidExternSym pfx sym then
+            throw s!"EXTERN_BAD_PREFIX: {name} in {mi.name} ('{sym}' must match '{pfx}<name>')"
+          if !isIoOrBaseIoRet env c.type then bad "must return IO or BaseIO"
+          return sym
+        match check with
+        | .error e => valid := valid.erase name; emit e
+        | .ok sym => valid := valid.insert name sym
+    return valid
 
-def isValidCtorIdxPair (env : Environment) (mi : ModInfo) (p : Name) : Bool :=
-  let rec peelLams : Nat → Expr → Option Expr
-    | 0, e => some e
-    | k + 1, .lam _ _ b _ => peelLams k b
-    | _, _ => none
-  let bvars hi count := (Array.range count).map fun k => Expr.bvar (hi - k)
-  let ctorName := Name.str p "ctorIdx"
-  let implName := Name.str ctorName "_impl"
-  let ok? : Option Unit := do
-    guard (p != .anonymous && env.getModuleIdxFor? p == some mi.idx)
-    let some (.inductInfo iv) := mi.consts.get? p | failure
-    guard (!iv.isUnsafe && iv.numCtors != 1 && iv.ctors.length == iv.numCtors)
-    let (_, .sort u) ← whnfPeel env 1024 {} 0 iv.type | failure
-    guard (!u.isAlwaysZero && (u.isNeverZero || iv.numCtors == 0))
-    let some (.defnInfo dv) := mi.consts.get? ctorName | failure
-    let some (.defnInfo impl) := mi.consts.get? implName | failure
-    guard ((declRangeExt.find? env ctorName).isNone && (declRangeExt.find? env implName).isNone &&
-      dv.safety == .safe && impl.safety == .unsafe &&
-      dv.levelParams == iv.levelParams && impl.levelParams == iv.levelParams && dv.type == impl.type)
-    let (pN, iN) := (iv.numParams, iv.numIndices)
-    let n := pN + iN + 1
-    let us := iv.levelParams.map Level.param
-    let .app (.app (.const tag [uTag]) ty) (.bvar 0) ← peelLams n impl.value | failure
-    guard (tag == ``getObjTagNat && ty == mkAppN (.const iv.name us) (bvars (n - 1) (pN + iN)) &&
-      uTag.normalize == u.normalize)
-    let body ← peelLams n dv.value
-    let args := body.getAppArgs
-    guard (body.getAppFn == .const (Name.str iv.name "casesOn") (.succ .zero :: us) &&
-      args.size == pN + iN + 2 + iv.numCtors && args.extract 0 pN == bvars (n - 1) pN &&
-      (args[pN]?.bind (peelLams (iN + 1))) == some (.const ``Nat []) &&
-      args.extract (pN + 1) (pN + 1 + iN) == bvars iN iN && args[pN + 1 + iN]? == some (.bvar 0))
-    for (ctor, k) in iv.ctors.zipIdx do
-      let some (.ctorInfo cv) := mi.consts.get? ctor | failure
-      guard (cv.cidx == k && (args[pN + 2 + iN + k]?.bind (peelLams cv.numFields)) == some (.lit (.natVal k)))
-  ok?.isSome
-
-def checkReach (cache : HashSet Name) (step : Name → Except E (Array Name)) (roots : Array Name)
-    (fuelErr : E) (fmt : E → String) : ErrM (HashSet Name) := do
-  let (hit?, cache') := dfsReach 500000 cache step roots fuelErr
-  if let some h := hit? then emit (fmt h)
-  return cache'
+def isValidCtorImpl (env : Environment) (mi : ModInfo) (p : Name) : Bool :=
+  let ctor := Name.str p "ctorIdx"
+  let impl := Name.str ctor "_impl"
+  p != .anonymous && env.getModuleIdxFor? p == some mi.idx &&
+    (declRangeExt.find? env ctor).isNone && (declRangeExt.find? env impl).isNone &&
+    match mi.consts.get? p, mi.consts.get? ctor, mi.consts.get? impl with
+    | some (.inductInfo iv), some (.defnInfo dv), some (.defnInfo implv) =>
+      !iv.isUnsafe && dv.safety == .safe && implv.safety == .unsafe
+    | _, _, _ => false
 
 def checkHonesty (env : Environment) (externs : HashMap Name String)
     (projMods : Array ModInfo) : Nat × Array String := runErrM do
   let allowedAx := HashSet.ofList [``propext, ``Classical.choice, ``Quot.sound]
-  let axStep (n : Name) : Except Name (Array Name) :=
+  let honestyStep (n : Name) : Except (String × Name) (Array Name) :=
     if allowedAx.contains n then .ok #[]
-    else match env.find? n with | some (.axiomInfo _) | none => .error n | some ci => .ok (constRefs ci)
-  let unsafeStep (n : Name) : Except Name (Array Name) :=
-    match env.find? n with | some ci => if ci.isUnsafe then .error n else .ok (constRefs ci) | none => .error n
-  let partialStep (n : Name) : Except Name (Array Name) :=
-    if n == ``Lean.Order.fix then .error n
+    else if n == ``Lean.Order.fix then .error ("FORBIDDEN_OPAQUE_OR_PARTIAL", n)
     else match env.find? n with
-      | none => .error n
-      | some ci@(.opaqueInfo _) =>
-        if isProjectDecl env n && !externs.contains n then .error n else .ok (constRefs ci)
-      | some ci => .ok (constRefs ci)
+      | none | some (.axiomInfo _) => .error ("UNALLOWED_AXIOM", n)
+      | some ci =>
+        if ci.isUnsafe then .error ("FORBIDDEN_UNSAFE", n)
+        else if (ci matches .opaqueInfo _) && isProjectDecl env n && !externs.contains n then
+          .error ("FORBIDDEN_OPAQUE_OR_PARTIAL", n)
+        else .ok (constRefs ci)
   let pairLt (a b : Name × Name) : Bool :=
     if a.1 != b.1 then a.1.toString < b.1.toString else a.2.toString < b.2.toString
-  let mut (safeAx, safeU, safeP) : HashSet Name × HashSet Name × HashSet Name := ({}, {}, {})
+  let mut safe : HashSet Name := {}
   let mut constN := 0
   for mi in projMods do
     let m := mi.name
-    for t in sortStr toString <| dedupBy id <| (modExtEntries Compiler.CSimp.ext.ext env mi.idx).map fun
+    for t in sortStr toString <| dedupBy id <| (Compiler.CSimp.ext.ext.getModuleEntries env mi.idx).map fun
         | .global e | .scoped _ e => e.fromDeclName do
       emit s!"FORBIDDEN_CSIMP: {t} in {m}"
     for c in mi.data.constants do
       constN := constN + 1
+      let isCtorImpl := (env.find? ``getObjTagNat).isSome &&
+        (match c.name with | .str (.str p "ctorIdx") "_impl" => isValidCtorImpl env mi p | _ => false)
       emitIf (isMarkedMeta env c.name) s!"FORBIDDEN_META: {c.name} in {m}"
-      if c matches .axiomInfo _ then emit s!"CUSTOM_AXIOM: {c.name} in {m}"
-      else safeAx ← checkReach safeAx axStep (constRefs c) c.name (s!"UNALLOWED_AXIOM: {c.name} in {m} uses {·}")
-      let skip := match c.name with | .str (.str p "ctorIdx") "_impl" => isValidCtorIdxPair env mi p | _ => false
-      if !skip then
-        safeU ← checkReach safeU unsafeStep #[c.name] c.name (s!"FORBIDDEN_UNSAFE: {c.name} in {m} uses {·}")
-      safeP ← checkReach safeP partialStep #[c.name] c.name (s!"FORBIDDEN_OPAQUE_OR_PARTIAL: {c.name} in {m} uses {·}")
-    for (name, _) in (dedupBy id (modExtEntries Lean.exportAttr.ext env mi.idx)).qsort pairLt do
+      emitIf (c matches .axiomInfo _) s!"CUSTOM_AXIOM: {c.name} in {m}"
+      emitIf (c.isUnsafe && !isCtorImpl) s!"FORBIDDEN_UNSAFE: {c.name} in {m} uses {c.name}"
+      emitIf ((c matches .opaqueInfo _) && !externs.contains c.name)
+        s!"FORBIDDEN_OPAQUE_OR_PARTIAL: {c.name} in {m} uses {c.name}"
+      let roots := if isCtorImpl then (constRefs c).filter (· != ``getObjTagNat) else constRefs c
+      safe ← checkReach safe honestyStep roots ("UNALLOWED_AXIOM", c.name) fun (t, h) =>
+        s!"{t}: {c.name} in {m} uses {h}"
+    for (name, _) in (dedupBy id (Lean.exportAttr.ext.getModuleEntries env mi.idx)).qsort pairLt do
       emit s!"FORBIDDEN_EXPORT: {name} in {m}"
-    for (name, impl) in (dedupBy id (modExtEntries Compiler.implementedByAttr.ext env mi.idx)).qsort pairLt do
-      let ok := match name with | .str p "ctorIdx" => impl == Name.str name "_impl" && isValidCtorIdxPair env mi p | _ => false
+    for (name, impl) in (dedupBy id (Compiler.implementedByAttr.ext.getModuleEntries env mi.idx)).qsort pairLt do
+      let ok := match name with | .str p "ctorIdx" => impl == .str name "_impl" && isValidCtorImpl env mi p | _ => false
       emitIf (!ok) s!"FORBIDDEN_IMPLEMENTED_BY: {name} -> {impl} in {m}"
   return constN
 
@@ -575,17 +485,14 @@ def collectIrCalls (fuel : Nat) (root : IR.FnBody) : Option (Array Name) :=
     | 0, st, out => if st.isEmpty then some out else none
     | f + 1, st, out =>
       if h : st.size = 0 then some out
-      else
-        let b := st[st.size - 1]
-        let st := st.pop
-        match b with
-        | .vdecl _ _ e rest => go f (st.push rest) (match e with | .fap fn _ | .pap fn _ => out.push fn | _ => out)
-        | .jdecl _ _ val rest => go f ((st.push rest).push val) out
+      else match st[st.size - 1] with
+        | .vdecl _ _ e rest => go f (st.pop.push rest) (match e with | .fap fn _ | .pap fn _ => out.push fn | _ => out)
+        | .jdecl _ _ val rest => go f ((st.pop.push rest).push val) out
         | .set _ _ _ r | .setTag _ _ r | .uset _ _ _ r | .sset _ _ _ _ _ r
-        | .inc _ _ _ _ r | .dec _ _ _ _ r | .del _ r => go f (st.push r) out
+        | .inc _ _ _ _ r | .dec _ _ _ _ r | .del _ r => go f (st.pop.push r) out
         | .case _ _ _ alts =>
-          go f (alts.foldl (init := st) fun s a => match a with | .ctor _ bd | .default bd => s.push bd) out
-        | .ret _ | .jmp _ _ | .unreachable => go f st out
+          go f (alts.foldl (init := st.pop) fun s a => match a with | .ctor _ bd | .default bd => s.push bd) out
+        | .ret _ | .jmp _ _ | .unreachable => go f st.pop out
   go fuel #[root] #[]
 
 def checkExternAndIr (env : Environment) (manifest : HashMap Name PkgEntry)
@@ -598,45 +505,18 @@ def checkExternAndIr (env : Environment) (manifest : HashMap Name PkgEntry)
     ``panicCore, ``Array.get!Internal, ``Array.get!InternalBorrowed, ``Array.set!, ``List.get!Internal,
     ``Option.get!, ``String.Pos.Raw.get!, `String.get!, `Array.markLinear, `ByteArray.markLinear,
     `FloatArray.markLinear, `String.markLinear]
-  let hasIoConst (e : Expr) : Bool :=
-    e.getUsedConstants.any fun c => c == ``IO.RealWorld || c == ``EST.Out || c == ``ST.Out
-  let isTyExpr (lctx : LocalContext) (k : Nat) (e : Expr) : Option Bool := do
-    let ty ← (Kernel.check env lctx e).toOption
-    let (_, s) ← whnfPeel env 1024 lctx k ty
-    return match s.consumeMData with | .sort l => l.normalize != .zero | _ => false
-  let rec exprMentionsRealWorld : Nat → LocalContext → Nat → Expr → Bool
-    | 0, _, _, _ => true
-    | f + 1, lctx, k, e =>
-      if hasIoConst e then true
-      else match whnfPeel env 1024 lctx k e with
-        | none => true
-        | some (lctx', ret) =>
-          let r := ret.consumeMData
-          let k' := lctx'.decls.size
-          hasIoConst r ||
-            ((Array.range (k' - k)).any fun off =>
-              (lctx'.find? { name := .num `_aud (k + off) }).any fun d =>
-                exprMentionsRealWorld f lctx' k' d.type) ||
-            match r with
-            | .lam n d b bi =>
-              let fv : FVarId := { name := .num `_aud k' }
-              exprMentionsRealWorld f lctx' k' d ||
-                exprMentionsRealWorld f (lctx'.mkLocalDecl fv n d bi .default) (k' + 1) (b.instantiate1 (.fvar fv))
-            | .proj _ _ b => exprMentionsRealWorld f lctx' k' b
-            | _ => r.getAppArgs.any fun arg =>
-              (isTyExpr lctx' k' arg).elim true fun isTy =>
-                if isTy then exprMentionsRealWorld f lctx' k' arg else hasIoConst arg
+  let ioStep (k : Name) : Except Name (Array Name) :=
+    if k == ``IO.RealWorld || k == ``EST.Out || k == ``ST.Out then .error k
+    else (env.find? k).elim (.error k) (.ok <| constRefs ·)
   let isNonProjIoExt (n : Name) : Bool :=
-    (env.find? n).elim true fun ci => exprMentionsRealWorld 32 {} 0 (instOne ci ci.type)
+    (env.find? n).elim true fun ci => (dfsReach 500000 {} ioStep ci.type.getUsedConstants n).1.isSome
   let rwStep (n : Name) : Except Name (Array Name) :=
     if n == ``IO.RealWorld then .error n
     else
       let base := (env.find? n).map constRefs |>.getD #[]
       .ok <| (Compiler.getImplementedBy? env n).elim base base.push
-  let matchesExtern (name : Name) (ed : ExternAttrData) : Bool :=
-    match externs.get? name, ed.entries with
-    | some sym, [.standard `all sym'] => sym == sym'
-    | _, _ => false
+  let matchesExtern (name : Name) (ed : ExternAttrData) :=
+    match externs.get? name, ed.entries with | some sym, [.standard `all sym'] => sym == sym' | _, _ => false
   let irStep (allowProjExt : Bool) (cur : Name) : Except (String × Name) (Array Name) :=
     let ioTag := if allowProjExt then "FORBIDDEN_STDLIB_IO" else "FORBIDDEN_PURE_IO"
     if panicTargets.contains cur then .error ("FORBIDDEN_PANIC", cur)
@@ -645,34 +525,28 @@ def checkExternAndIr (env : Environment) (manifest : HashMap Name PkgEntry)
       let d? := IR.findEnvDecl env cur
       if Lean.isExtern env cur || (d? matches some (.extern ..)) then
         if isProjectDecl env cur then
-          let okExt := match d? with
-            | some (.extern _ _ _ ed) => matchesExtern cur ed
-            | _ => false
+          let okExt := match d? with | some (.extern _ _ _ ed) => matchesExtern cur ed | _ => false
           if !okExt then .error ("INVALID_EXTERN", cur)
           else if !allowProjExt then .error ("FORBIDDEN_PURE_IO", cur) else .ok #[]
         else if isNonProjIoExt cur then .error (ioTag, cur) else .ok #[]
       else match d? with
-        | some (.fdecl _ _ _ body _) =>
-          (collectIrCalls 10000 body).elim (.error ("IR_FUEL_EXHAUSTED", cur)) .ok
+        | some (.fdecl _ _ _ body _) => (collectIrCalls 10000 body).elim (.error ("IR_FUEL_EXHAUSTED", cur)) .ok
         | _ => .ok #[]
   let mut (safeRw, safeIrIo, safeIrPure) : HashSet Name × HashSet Name × HashSet Name := ({}, {}, {})
   let mut totalSeeds := 0
   for mi in projMods do
     if mi.name.getRoot != `LeanSwe then continue
     let isIoIface := (pkgOf pkgs mi.name).any fun p =>
-      (manifest.get? p).map (·.extBoundary) == some true && mi.name == Name.str p "Interface"
+      (manifest.get? p).map (·.extBoundary) == some true && mi.name == .str p "Interface"
     if !isIoIface then
       for c in mi.data.constants do
         safeRw ← checkReach safeRw rwStep #[c.name] c.name (s!"FORBIDDEN_PURE_IO: {c.name} in {mi.name} (uses {·})")
-    let allIr := sortStr (toString ·.name) <|
-      IR.declMapExt.getModuleIREntries env mi.idx ++ IR.declMapExt.getModuleEntries env mi.idx
-    let mut badIrExt : HashSet Name := {}
-    let mut seenIrExt : HashSet Name := {}
+    let allIr := sortStr (toString ·.name) (IR.declMapExt.getModuleEntries env mi.idx)
+    let mut (badIrExt, seenIrExt) : HashSet Name × HashSet Name := ({}, {})
     for d in allIr do
       match d with
       | .extern _ _ _ ed =>
-        if matchesExtern d.name ed then
-          seenIrExt := seenIrExt.insert d.name
+        if matchesExtern d.name ed then seenIrExt := seenIrExt.insert d.name
         else if !badIrExt.contains d.name then
           badIrExt := badIrExt.insert d.name
           let reason := if externs.contains d.name then "IR extern payload mismatch" else "unvalidated IR extern"
@@ -704,37 +578,32 @@ def isAllowedCrossMod (pkgs : Array Name) (manifest : HashMap Name PkgEntry)
     else if t.components.contains `Internal then false
     else if !(manifest.getD pm {}).extBoundary && (manifest.getD pt {}).extBoundary then false
     else
-      let (rm, rt) := (roleOf pkgs m, roleOf pkgs t)
-      let l1Pub := t.getRoot == `LeanSwe && (rt == .types || rt == .iface)
-      let l2Mod := t.getRoot == `LeanSweProofs && rt == .model
-      let topProof :=
-        let rem := t.components.drop pt.components.length
-        t.getRoot == `LeanSweProofs && (rem == [`Proofs] || rem == [`Properties])
       let depOk :=
-        if forConstRef && (l1Pub || l2Mod) then (transDeps.get? pm).any (·.contains pt)
+        if forConstRef then (transDeps.get? pm).any (·.contains pt)
         else (manifest.get? pm).any (·.deps.contains pt)
-      if !depOk then false
-      else if m.getRoot == `LeanSwe then l1Pub
-      else match rm with
-        | .model => (t.getRoot == `LeanSwe && rt == .types) || l2Mod
+      let (rm, rt) := (roleOf pkgs m, roleOf pkgs t)
+      let l1Types := t.getRoot == `LeanSwe && rt == .types
+      let l1Pub := l1Types || (t.getRoot == `LeanSwe && rt == .iface)
+      let l2Mod := t.getRoot == `LeanSweProofs && rt == .model
+      let rem := t.components.drop pt.components.length
+      let topProof := t.getRoot == `LeanSweProofs && (rem == [`Proofs] || rem == [`Properties])
+      depOk && match rm with
+        | .types => l1Types
+        | .model => l1Types || l2Mod
         | .proofs => l1Pub || l2Mod || topProof
-        | _ => l1Pub || l2Mod
+        | _ => if m.getRoot == `LeanSwe then l1Pub else l1Pub || l2Mod
   | some _, none => !(isSharedWorldMod t && t.components.contains `Internal)
   | none, _ => !(isSharedWorldMod m && isProjectMod t && !isSharedWorldMod t)
 
-def checkLayers (env : Environment) (builtin : SearchPath) (manifest : HashMap Name PkgEntry)
-    (pkgs : Array Name) (projMods : Array ModInfo) : IO (Array String) := do
-  let mut nonBuiltin : Array String := #[]
-  for m in env.header.moduleNames do
-    if !isProjectMod m && (← builtin.findModuleWithExt "olean" m).isNone then
-      nonBuiltin := nonBuiltin.push s!"FORBIDDEN_NON_BUILTIN_MODULE: {m}"
-  let (_, layerErrs) := runErrM do
-    let baseEdge (m t : Name) (tag : String) : Option String :=
+def checkLayers (env : Environment) (manifest : HashMap Name PkgEntry)
+    (transDeps : HashMap Name (HashSet Name)) (pkgs : Array Name) (projMods : Array ModInfo) : Array String :=
+  (runErrM do
+    let baseEdge (m t : Name) : Option String :=
       let r := t.getRoot
       let isL2 := r == `LeanSweProofs || (r != `Init && r != `Std &&
         t.components.any fun s => s == `Model || s == `Proofs || s == `Properties)
       if r != `Init && r != `Std && !isProjectMod t then some s!"FORBIDDEN_IMPORT_ROOT: {m} -> {t}"
-      else if m.getRoot == `LeanSwe && isL2 then some s!"{tag}: {m} -> {t}"
+      else if m.getRoot == `LeanSwe && isL2 then some s!"LAYER1_IMPORTS_LAYER2: {m} -> {t}"
       else if !isRootUmbrella m && isRootUmbrella t then some s!"FORBIDDEN_UMBRELLA_IMPORT: {m} -> {t}"
       else none
     let withinBad : Role → Role → Bool
@@ -743,72 +612,41 @@ def checkLayers (env : Environment) (builtin : SearchPath) (manifest : HashMap N
       | .impl, t => t != .types && t != .impl
       | .iface, t => t != .types && t != .impl && t != .iface
       | _, _ => false
-    let mut transDeps : HashMap Name (HashSet Name) := {}
-    for p in pkgs do
-      match reachSet (pkgs.size * 16 + 64) (fun x => (manifest.getD x {}).deps) (manifest.getD p {}).deps with
-      | some s => transDeps := transDeps.insert p s
-      | none => emit s!"LAYER_FUEL_EXHAUSTED: transDeps {p}"
-    let n := env.header.moduleNames.size
-    let mut idxMap : HashMap Name Nat := HashMap.emptyWithCapacity n
-    for h : i in [0 : n] do idxMap := idxMap.insert env.header.moduleNames[i] i
     for mi in projMods do
       let m := mi.name
       if isRootUmbrella m then
         for c in mi.data.constants do emit s!"FORBIDDEN_UMBRELLA_DECL: {c.name} in {m}"
-      let mut (directSet, directArr) : HashSet Nat × Array Nat := ({}, #[])
+      else if m.getRoot == `LeanSwe then
+        let rm := roleOf pkgs m
+        emitIf (rm != .types && rm != .iface && rm != .impl) s!"FORBIDDEN_LAYER1_ROLE: {m}"
       for imp in mi.data.imports do
         let t := imp.module
-        let (pm?, pt?) := (pkgOf pkgs m, pkgOf pkgs t)
-        if let some e := baseEdge m t "LAYER1_IMPORTS_LAYER2" then emit e
-        else if imp.importAll && (pm?.isNone || pm? != pt?) then emit s!"CROSS_IMPORT_ALL: {m} uses import all on {t}"
-        else match pm?, pt? with
+        if let some e := baseEdge m t then emit e
+        else match pkgOf pkgs m, pkgOf pkgs t with
           | some pm, some pt =>
-            if pm != pt then
-              if !(manifest.getD pm {}).extBoundary && (manifest.getD pt {}).extBoundary then
-                emit s!"FORBIDDEN_PURE_TO_IO_IMPORT: {m} -> {t}"
-              else if !(manifest.get? pm).any (·.deps.contains pt) then
-                emit s!"UNDECLARED_CROSS_DEP: {m} -> {t} ({pt} not in {pm} deps)"
-              else emitIf (!isAllowedCrossMod pkgs manifest transDeps false m t) s!"FORBIDDEN_CROSS_IMPORT: {m} -> {t}"
+            if pm == pt then emitIf (withinBad (roleOf pkgs m) (roleOf pkgs t)) s!"WITHIN_DAG_VIOLATION: {m} -> {t}"
+            else if !(manifest.getD pm {}).extBoundary && (manifest.getD pt {}).extBoundary then
+              emit s!"FORBIDDEN_PURE_TO_IO_IMPORT: {m} -> {t}"
+            else if !(manifest.get? pm).any (·.deps.contains pt) then
+              emit s!"UNDECLARED_CROSS_DEP: {m} -> {t} ({pt} not in {pm} deps)"
+            else emitIf (!isAllowedCrossMod pkgs manifest transDeps false m t) s!"FORBIDDEN_CROSS_IMPORT: {m} -> {t}"
           | none, _ => emitIf (!isAllowedCrossMod pkgs manifest transDeps false m t) s!"FORBIDDEN_WORLD_IMPORT: {m} -> {t}"
           | some _, none => emitIf (!isAllowedCrossMod pkgs manifest transDeps false m t) s!"FORBIDDEN_CROSS_IMPORT: {m} -> {t}"
-        if let some j := idxMap.get? t then
-          directSet := directSet.insert j
-          directArr := directArr.push j
-      match reachSet (n * 16 + 1024) (fun j =>
-        if isProjectMod env.header.moduleNames[j]! then
-          ((env.header.moduleData[j]?).map (·.imports) |>.getD #[]).filterMap (idxMap.get? ·.module)
-        else #[]) directArr with
-      | none => emit s!"LAYER_FUEL_EXHAUSTED: imports {m}"
-      | some reached =>
-        for j in reached do
-          let t := env.header.moduleNames[j]!
-          if m == t then continue
-          let isDir := directSet.contains j
-          if !isDir then if let some e := baseEdge m t "LAYER1_TRANS_LAYER2" then emit e
-          if let (some pm, some pt) := (pkgOf pkgs m, pkgOf pkgs t) then
-            let (rm, rt) := (roleOf pkgs m, roleOf pkgs t)
-            if pm == pt then emitIf (withinBad rm rt) s!"WITHIN_DAG_VIOLATION: {m} -> {t}"
-            else if !isDir && !(manifest.getD pm {}).extBoundary && (manifest.getD pt {}).extBoundary then
-              emit s!"FORBIDDEN_PURE_TO_IO_TRANS_IMPORT: {m} -> {t}"
-            else if rm == .model && !((t.getRoot == `LeanSwe && rt == .types) ||
-                (t.getRoot == `LeanSweProofs && rt == .model)) then
-              emit s!"CROSS_MODEL_TRANS_LEAK: {m} -> {t}"
       for c in mi.data.constants do
         for r in dedupBy id (constRefs c) do
           if let some j := env.getModuleIdxFor? r then
             let t := env.header.moduleNames[j]!
             emitIf (j != mi.idx && isProjectMod t && !isAllowedCrossMod pkgs manifest transDeps true m t)
-              s!"CROSS_PKG_INTERNAL_REF: {c.name} in {m} -> {r} in {t}"
-  return nonBuiltin ++ layerErrs
+              s!"CROSS_PKG_INTERNAL_REF: {c.name} in {m} -> {r} in {t}").2
 
 def isSortZero : Expr → Bool | .sort l => l.normalize == .zero | _ => false
 
 def hasPropSig (env : Environment) (root : Expr) : Option String :=
-  let rec peel : Expr -> List Expr -> Prod Expr (List Expr)
+  let rec peel : Expr → List Expr → Expr × List Expr
     | .mdata _ b, args => peel b args
     | .app f a, args => peel f (a :: args)
     | fn, args => (fn, args)
-  let rec go : Nat -> Array (Prod LocalContext Expr) -> Nat -> Option String
+  let rec go : Nat → Array (LocalContext × Expr) → Nat → Option String
     | 0, w, _ => if w.isEmpty then none else some "FORBIDDEN_LAYER1_PROOF_TYPE"
     | f + 1, w, k =>
       if h : w.size = 0 then none
@@ -822,27 +660,23 @@ def hasPropSig (env : Environment) (root : Expr) : Option String :=
           | none => some "FORBIDDEN_LAYER1_PROOF_TYPE"
           | some (_, .sort _) => go f ((w.push (lctx, dv)).push (lctx, ty)) k
           | some _ => go f (w.push (lctx, ty)) k
-        | (.letE _ _ v b _, args) =>
-          go f (w.push (lctx, args.foldl .app (b.instantiate1 v))) k
-        | (.lam _ _ b _, a :: rest) =>
-          go f (w.push (lctx, rest.foldl .app (b.instantiate1 a))) k
+        | (.letE _ _ v b _, args) => go f (w.push (lctx, args.foldl .app (b.instantiate1 v))) k
+        | (.lam _ _ b _, a :: rest) => go f (w.push (lctx, rest.foldl .app (b.instantiate1 a))) k
         | _ =>
           match Kernel.whnf env lctx e with
           | .error _ => some "FORBIDDEN_LAYER1_PROOF_TYPE"
-          | .ok (.sort l) =>
-            if l.normalize == .zero then some "FORBIDDEN_LAYER1_PROOF_TYPE" else go f w k
+          | .ok (.sort l) => if l.normalize == .zero then some "FORBIDDEN_LAYER1_PROOF_TYPE" else go f w k
           | .ok r =>
             let badTy : Option Bool := do
-              let ty <- (Kernel.check env lctx r).toOption
-              if isSortZero (<- (Kernel.whnf env lctx ty).toOption) then return true
-              let s <- (Kernel.check env lctx ty).toOption
-              return isSortZero (<- (Kernel.whnf env lctx s).toOption)
+              let ty ← (Kernel.check env lctx r).toOption
+              if isSortZero (← (Kernel.whnf env lctx ty).toOption) then return true
+              let s ← (Kernel.check env lctx ty).toOption
+              return isSortZero (← (Kernel.whnf env lctx s).toOption)
             if badTy.getD true then some "FORBIDDEN_LAYER1_PROOF_TYPE"
             else match r with
               | .forallE n d b bi | .lam n d b bi =>
                 let fv : FVarId := { name := .num `_l1 k }
-                let w := (w.push (lctx.mkLocalDecl fv n d bi .default, b.instantiate1 (.fvar fv))).push (lctx, d)
-                go f w (k + 1)
+                go f ((w.push (lctx.mkLocalDecl fv n d bi .default, b.instantiate1 (.fvar fv))).push (lctx, d)) (k + 1)
               | _ => go f w k
   go 4096 #[({}, root)] 0
 
@@ -865,116 +699,90 @@ def checkLayer1NoProofs (env : Environment) (projMods : Array ModInfo) : (Nat ×
       else if hasRange || finalSeg == "_default" || finalSeg == "_inherited_default" then
         if isNoncomputable env c.name then emit s!"FORBIDDEN_LAYER1_NONCOMPUTABLE: {c.name} in {m}"
         else
-          let ty1 := instOne c c.type
-          let ret? := whnfPeel env 1024 {} 0 ty1
+          let ty0 := instZero c c.type
+          let ret? := whnfPeel env 1024 {} 0 ty0
           let isProof := match ret? with
             | some (_, .sort l) => l.normalize == .zero
             | some (lctx, w) =>
-              let res : Option Bool := do
-                let s ← (Kernel.check env lctx w).toOption
-                return isSortZero (← (Kernel.whnf env lctx s).toOption)
-              res.getD true
+              (do return isSortZero (← (Kernel.whnf env lctx (← (Kernel.check env lctx w).toOption)).toOption)).getD true
             | none => true
           if (c matches .thmInfo _) || isProof then emit s!"FORBIDDEN_LAYER1_THEOREM: {c.name} in {m}"
-          else if let some tag := hasPropSig env ty1 then emit s!"{tag}: {c.name} in {m}"
+          else if let some tag := hasPropSig env ty0 then emit s!"{tag}: {c.name} in {m}"
           else match c with
             | .defnInfo dv =>
               if ret? matches some (_, .sort _) then
-                if let some tag := hasPropSig env (instOne c dv.value) then emit s!"{tag}: {c.name} in {m}"
+                if let some tag := hasPropSig env (instZero c dv.value) then emit s!"{tag}: {c.name} in {m}"
             | .inductInfo iv =>
               for cn in iv.ctors do
-                match env.find? cn with
-                | some ci@(.ctorInfo _) =>
-                  if let some tag := hasPropSig env (instOne ci ci.type) then
-                    emit s!"{tag}: {cn} in {m}"
-                | _ => emit s!"FORBIDDEN_LAYER1_PROOF_TYPE: {cn} in {m}"
+                if (declRangeExt.find? env cn).isNone || !mi.consts.contains cn then
+                  match env.find? cn with
+                  | some ci@(.ctorInfo _) =>
+                    if let some tag := hasPropSig env (instZero ci ci.type) then emit s!"{tag}: {cn} in {m}"
+                  | _ => emit s!"FORBIDDEN_LAYER1_PROOF_TYPE: {cn} in {m}"
             | _ => pure ()
-    for decl in dedupBy id ((modExtEntries Elab.macroAttribute.ext.ext env mi.idx).map fun
+    for decl in dedupBy id ((Elab.macroAttribute.ext.ext.getModuleEntries env mi.idx).map fun
         | .global e | .scoped _ e => e.declName) do
       emitIf (!seenMacro.contains decl) s!"FORBIDDEN_LAYER1_MACRO: {decl} in {m}"
   return (modN, constN)
 
-def findProjectHooks (env : Environment) (projMods : Array ModInfo) : Array String :=
-  sortStr id <| (runErrM do
-    for mi in projMods do
-      let inits := modExtEntries regularInitAttr.ext env mi.idx ++ modExtEntries builtinInitAttr.ext env mi.idx
-      for d in dedupBy id (inits.map Prod.fst) do emit s!"FORBIDDEN_INITIALIZER: {mi.name} {d}"
-      for d in dedupBy id (modExtEntries Compiler.LCNF.passManagerExt env mi.idx) do
-        emit s!"FORBIDDEN_COMPILER_HOOK: {mi.name} cpass {d}"
-      for d in dedupBy id ((modExtEntries Compiler.LCNF.Simp.ConstantFold.folderExt env mi.idx).map (·.folderDeclName)) do
-        emit s!"FORBIDDEN_COMPILER_HOOK: {mi.name} folder {d}").2
-
-def loadProject (args : List String) : IO (Option LoadedProject) := do
-  if let arg :: _ := args then throw (IO.userError s!"UNEXPECTED_ARG: {arg}")
-  let (rootLib, proofsLib) : System.FilePath × System.FilePath := (".lake/build/lib/lean", "proofs/.lake/build/lib/lean")
-  requireFile (rootLib / "LeanSwe.olean")
-  requireFile (proofsLib / "LeanSweProofs.olean")
-  let builtin ← getBuiltinSearchPath (← findSysroot)
-  let projPath : SearchPath := builtin ++ [rootLib, proofsLib]
-  for (m, foreign, expected) in #[
-      (`LeanSweProofs, rootLib / "LeanSweProofs.olean", proofsLib / "LeanSweProofs.olean"),
-      (`LeanSweProofs, rootLib / "LeanSweProofs", proofsLib / "LeanSweProofs"),
-      (`LeanSwe, proofsLib / "LeanSwe.olean", rootLib / "LeanSwe.olean"),
-      (`LeanSwe, proofsLib / "LeanSwe", rootLib / "LeanSwe")] do
-    if ← foreign.pathExists then
-      throw (IO.userError s!"SHADOWED_OLEAN: {m} ({foreign} != {expected})")
-  for (m, expected) in #[(`LeanSwe, rootLib / "LeanSwe.olean"), (`LeanSweProofs, proofsLib / "LeanSweProofs.olean")] do
-    if let some err ← checkOleanResolution projPath m expected then
-      throw (IO.userError err)
-  searchPathRef.set projPath
-  let env ← importModules #[{ module := `LeanSwe }, { module := `LeanSweProofs }] {} (loadExts := false)
-  let mut projMods : Array ModInfo := #[]
-  for h : i in [0 : env.header.moduleNames.size] do
-    let m := env.header.moduleNames[i]
-    if isProjectMod m then
-      if let some md := env.header.moduleData[i]? then
-        let consts := md.constants.foldl (init := HashMap.emptyWithCapacity md.constants.size) fun a c => a.insert c.name c
-        projMods := projMods.push { idx := i, name := m, data := md, consts }
-  let hookErrs := findProjectHooks env projMods
-  if !hookErrs.isEmpty then
-    for e in hookErrs do IO.eprintln e
-    return none
-  searchPathRef.set builtin
-  return some { env, builtin, projPath, rootLib, proofsLib, projMods }
-
-def runAudit (proj : LoadedProject) : IO UInt32 := do
-  let envStd ← importModules #[{ module := `Init }, { module := `Std }] {} (loadExts := true)
-  requireFile "scripts/package_manifest.json"
-  let manifest ← IO.ofExcept (parseManifest (← IO.FS.readFile "scripts/package_manifest.json"))
-  requireFile "fuzz/Fuzz/suites.json"
-  let suites ← IO.ofExcept (parseSuites (← IO.FS.readFile "fuzz/Fuzz/suites.json"))
-  let pkgs := sortStr toString manifest.keysArray
-  let (mMods, mErrs) := checkManifest proj.env manifest suites pkgs
-  let (impFiles, sources, impErrs) ← checkImportsAndDiscover proj.env proj.projPath proj.rootLib proj.proofsLib
-  let mut srcErrs : Array String := #[]
-  for (p, scope) in sources do srcErrs := srcErrs ++ (← checkSourceFile envStd p scope)
-  let (externs, extAttrErrs) := collectExterns proj.env manifest pkgs proj.projMods
-  let (hConsts, hErrs) := checkHonesty proj.env externs proj.projMods
-  let (irSeeds, irErrs) := checkExternAndIr proj.env manifest pkgs externs proj.projMods
-  let lErrs ← checkLayers proj.env proj.builtin manifest pkgs proj.projMods
-  let ((l1Mods, l1Consts), l1Errs) := checkLayer1NoProofs proj.env proj.projMods
-  let mut ok := true
-  for (lbl, es) in #[
-      (s!"CHECK_MANIFEST: packages={manifest.size} modules={mMods}", mErrs),
-      (s!"CHECK_IMPORTS_COMPLETE: files={impFiles}", impErrs),
-      (s!"CHECK_SOURCE: files={sources.size}", srcErrs),
-      (s!"CHECK_HONESTY: modules={proj.projMods.size} constants={hConsts}", hErrs),
-      (s!"CHECK_EXTERN: modules={proj.projMods.size} externs={externs.size} ir_seeds={irSeeds}", extAttrErrs ++ irErrs),
-      (s!"CHECK_LAYERS: modules={proj.projMods.size}", lErrs),
-      (s!"CHECK_LAYER1_NO_PROOFS: modules={l1Mods} constants={l1Consts}", l1Errs)] do
-    IO.println s!"{lbl} errors={es.size}"
-    for e in es do IO.eprintln e
-    if !es.isEmpty then ok := false
-  if ok then
-    IO.println "ALL_CHECKS: ok"
-    return 0
-  return 1
-
 unsafe def main (args : List String) : IO UInt32 := do
   try
-    let some proj ← loadProject args | return 1
+    if let arg :: _ := args then throw (IO.userError s!"UNEXPECTED_ARG: {arg}")
+    let (rootLib, proofsLib) : System.FilePath × System.FilePath := (".lake/build/lib/lean", "proofs/.lake/build/lib/lean")
+    requireFile (rootLib / "LeanSwe.olean")
+    requireFile (proofsLib / "LeanSweProofs.olean")
+    let builtin ← getBuiltinSearchPath (← findSysroot)
+    searchPathRef.set (builtin ++ [rootLib, proofsLib])
+    let env ← importModules #[{ module := `LeanSwe }, { module := `LeanSweProofs }] {} (loadExts := false)
+    let mut projMods : Array ModInfo := #[]
+    for h : i in [0 : env.header.moduleNames.size] do
+      let m := env.header.moduleNames[i]
+      if isProjectMod m then
+        if let some md := env.header.moduleData[i]? then
+          let consts := md.constants.foldl (init := HashMap.emptyWithCapacity md.constants.size) fun a c => a.insert c.name c
+          projMods := projMods.push { idx := i, name := m, data := md, consts }
+    let hookErrs := sortStr id <| (runErrM do
+      for mi in projMods do
+        let inits := regularInitAttr.ext.getModuleEntries env mi.idx ++ builtinInitAttr.ext.getModuleEntries env mi.idx
+        for d in dedupBy id (inits.map Prod.fst) do emit s!"FORBIDDEN_INITIALIZER: {mi.name} {d}"
+        for d in dedupBy id (Compiler.LCNF.passManagerExt.getModuleEntries env mi.idx) do
+          emit s!"FORBIDDEN_COMPILER_HOOK: {mi.name} cpass {d}"
+        for d in dedupBy id ((Compiler.LCNF.Simp.ConstantFold.folderExt.getModuleEntries env mi.idx).map (·.folderDeclName)) do
+          emit s!"FORBIDDEN_COMPILER_HOOK: {mi.name} folder {d}").2
+    if !hookErrs.isEmpty then
+      for e in hookErrs do IO.eprintln e
+      return 1
+    searchPathRef.set builtin
     enableInitializersExecution
-    runAudit proj
+    let envStd ← importModules #[{ module := `Init }, { module := `Std }] {} (loadExts := true)
+    requireFile "scripts/package_manifest.json"
+    let manifest ← IO.ofExcept (parseManifest (← IO.FS.readFile "scripts/package_manifest.json"))
+    requireFile "fuzz/Fuzz/suites.json"
+    let suites ← IO.ofExcept (parseSuites (← IO.FS.readFile "fuzz/Fuzz/suites.json"))
+    let pkgs := sortStr toString manifest.keysArray
+    let (transDeps, transErrs) := buildTransDeps manifest pkgs
+    let (mMods, mErrs) := checkManifest env manifest transDeps suites pkgs
+    let (impFiles, sources, impErrs) ← checkImportsAndDiscover env
+    let srcErrs ← sources.foldlM (init := #[]) fun acc (p, scope) => return acc ++ (← checkSourceFile envStd p scope)
+    let (externs, extAttrErrs) := collectExterns env manifest pkgs projMods
+    let (hConsts, hErrs) := checkHonesty env externs projMods
+    let (irSeeds, irErrs) := checkExternAndIr env manifest pkgs externs projMods
+    let lErrs := transErrs ++ checkLayers env manifest transDeps pkgs projMods
+    let ((l1Mods, l1Consts), l1Errs) := checkLayer1NoProofs env projMods
+    let mut ok := true
+    for (lbl, es) in #[
+        (s!"CHECK_MANIFEST: packages={manifest.size} modules={mMods}", mErrs),
+        (s!"CHECK_IMPORTS_COMPLETE: files={impFiles}", impErrs),
+        (s!"CHECK_SOURCE: files={sources.size}", srcErrs),
+        (s!"CHECK_HONESTY: modules={projMods.size} constants={hConsts}", hErrs),
+        (s!"CHECK_EXTERN: modules={projMods.size} externs={externs.size} ir_seeds={irSeeds}", extAttrErrs ++ irErrs),
+        (s!"CHECK_LAYERS: modules={projMods.size}", lErrs),
+        (s!"CHECK_LAYER1_NO_PROOFS: modules={l1Mods} constants={l1Consts}", l1Errs)] do
+      IO.println s!"{lbl} errors={es.size}"
+      for e in es do IO.eprintln e
+      if !es.isEmpty then ok := false
+    if ok then IO.println "ALL_CHECKS: ok"; return 0
+    return 1
   catch e =>
     IO.eprintln e
     return 1

@@ -11,7 +11,7 @@ Three Lake packages enforce downward dependencies (`fuzz` -> `proofs` -> root):
 - **`fuzz/`:** Differential fuzzing package under `fuzz/Fuzz/` (suite registry in `fuzz/Fuzz/suites.json`, runner binary `leanswe-fuzz`).
 - **`scripts/`:** Unified audit check run by `scripts/run_all.sh` via `scripts/Audit.lean` (manifest, imports, source allowlists, Lean honesty, extern and IR boundaries, layer isolation, and Layer 1 proof ban), plus package-independent shared fuzz runner code under `scripts/fuzz/`.
 
-`scripts/Audit.lean` enforces cross-package `Types` and `Interface` boundaries on both direct imports and constant references, so keep module-local helpers `private`.
+`scripts/Audit.lean` enforces cross-package `Types`, `Interface`, `Model`, and top-level `Proofs` and `Properties` boundaries. It limits direct imports to declared manifest dependencies and allows elaborated constant references across transitive public dependencies, so keep module-local helpers `private`.
 
 See [REVIEW.md](REVIEW.md) for architecture and review guidelines.
 
