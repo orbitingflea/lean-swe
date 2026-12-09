@@ -1,5 +1,6 @@
 import LeanSwe.Io.Fs.Types
 import LeanSweProofs.World
+import Std.Data.HashSet.Basic
 
 namespace LeanSweProofs.Io.Fs.Model
 
@@ -453,7 +454,6 @@ private def stepRename (w : World) (m : HostMeta) (srcRaw dstRaw : ByteArray)
           guard (out == .unit)
           let nodes' := rewriteSubtreeMap src dst (w.fs.nodes.erase dst)
           let others' := rewriteSubtreeMap src dst (m.others.erase dst)
-          let locks' := rewriteSubtreeMap src dst (w.fs.locks.erase dst)
           let mounts' := rewriteSubtreeSet src dst m.mounts
           let owners' := rewriteSubtreeMap src dst (m.owners.erase dst)
           let (table', deadCwds') :=
@@ -465,7 +465,7 @@ private def stepRename (w : World) (m : HostMeta) (srcRaw dstRaw : ByteArray)
               else (tbl, dc)
           let w' := {
             w with
-            fs := { nodes := nodes', locks := locks' }
+            fs := { nodes := nodes' }
             procs := { w.procs with table := table' }
           }
           let m' := { m with others := others', mounts := mounts', owners := owners',
@@ -579,7 +579,7 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
           let e3 := if m.mounts.contains child then pushErr e2 .busy else e2
           finish w m (pushDeny w m par 2 e3) m1 out fun _ => do
             guard (out == .unit)
-            let fs' := { nodes := w.fs.nodes.erase child, locks := w.fs.locks.erase child }
+            let fs' := { nodes := w.fs.nodes.erase child }
             let m' := { m with others := m.others.erase child, owners := m.owners.erase child }
             some ({ w with fs := fs' }, m')
   | .rmdir raw =>
@@ -600,7 +600,7 @@ def step (w : World) (m : HostMeta) (op : Op) (out : Outcome)
           let e4 := if hasChild w m child then pushErr e3 .notEmpty else e3
           finish w m (pushDeny w m par 2 e4) m1 out fun _ => do
             guard (out == .unit)
-            let fs' := { nodes := w.fs.nodes.erase child, locks := w.fs.locks.erase child }
+            let fs' := { nodes := w.fs.nodes.erase child }
             let deadCwds' := w.procs.table.fold (init := m.deadCwds) fun dc pid p =>
               if p.cwd == child then dc.insert pid else dc
             let m' := { m with owners := m.owners.erase child, deadCwds := deadCwds' }

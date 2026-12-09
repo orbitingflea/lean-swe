@@ -2118,28 +2118,6 @@ private def checkPureExecCallDeadCwds (dPath : AbsPath) (wNoPerm : World) (emNoP
       { program := b "/bin/p", cwd := some (b "/tmp") } (.ok okRes) wGap 5
   checkPureExecCallStdin wNoPerm emNoPerm okRes
 
-private def checkPureSharedLocks (dPath : AbsPath) (wNoPerm : World) (emNoPerm : ExecMeta)
-    (badSpec : RunSpec) : IO Unit := do
-  let mkShared (owners : List LockOwner) : World :=
-    let s := owners.foldl (init := ({} : Std.HashSet LockOwner)) fun acc o => acc.insert o
-    { wNoPerm with fs := { wNoPerm.fs with locks := wNoPerm.fs.locks.insert dPath (.shared s) } }
-  let wShared12 := mkShared [1, 2]
-  let wShared21 := mkShared [2, 1]
-  let wShared1 := mkShared [1]
-  let wShared13 := mkShared [1, 3]
-  checkValid "pure shared 12" (wShared12, emNoPerm)
-  checkValid "pure shared 21" (wShared21, emNoPerm)
-  checkValid "pure shared 1" (wShared1, emNoPerm)
-  checkValid "pure shared 13" (wShared13, emNoPerm)
-  assertTrue "pure shared {1,2}=={2,1}" <|
-    step rejectOracle wShared12 emNoPerm badSpec (.error .invalidInput) wShared21
-  assertTrue "pure shared {1,2}!={1}" <|
-    !step rejectOracle wShared12 emNoPerm badSpec (.error .invalidInput) wShared1
-  assertTrue "pure shared {1}!={1,2}" <|
-    !step rejectOracle wShared1 emNoPerm badSpec (.error .invalidInput) wShared12
-  assertTrue "pure shared {1,2}!={1,3}" <|
-    !step rejectOracle wShared12 emNoPerm badSpec (.error .invalidInput) wShared13
-
 private def checkPureAbsentPwd (dPath : AbsPath) (pOracle : ChildOracle) (wFake : World)
     (emFakeDead : ExecMeta) (pwdRes : RunResult) : IO Unit := do
   let wFakeAbsent : World := {
@@ -2479,27 +2457,6 @@ private def checkPureModel : IO Unit := do
     !step rejectOracle wNoPerm emNoPerm missBigSpec (.error .permissionDenied) wNoPerm
   assertTrue "pure missing small rejects invalidInput" <|
     !step rejectOracle wNoPerm emNoPerm { program := b "/bin/missing" } (.error .invalidInput) wNoPerm
-
-  let wExplicitUnlocked : World := {
-    wNoPerm with fs := { wNoPerm.fs with locks := wNoPerm.fs.locks.insert dPath .unlocked }
-  }
-  let wLocked : World := {
-    wNoPerm with fs := { wNoPerm.fs with locks := wNoPerm.fs.locks.insert dPath (.exclusive 1) }
-  }
-  let badSpec : RunSpec := { program := b "relative" }
-  assertTrue "pure explicit unlocked invalid" (!wExplicitUnlocked.fs.isValid)
-  assertTrue "pure unlocked!=absent fwd" <|
-    !step rejectOracle wNoPerm emNoPerm badSpec (.error .invalidInput) wExplicitUnlocked
-  assertTrue "pure unlocked!=absent rev" <|
-    !step rejectOracle wExplicitUnlocked emNoPerm badSpec (.error .invalidInput) wNoPerm
-  assertTrue "pure unlocked!=absent preExec" <|
-    !step rejectOracle wNoPerm emNoPerm { program := b "/bin/missing" }
-      (.error .notFound) wExplicitUnlocked
-  assertTrue "pure exclusive!=absent" <|
-    !step rejectOracle wNoPerm emNoPerm badSpec (.error .invalidInput) wLocked
-  assertTrue "pure absent!=exclusive" <|
-    !step rejectOracle wLocked emNoPerm badSpec (.error .invalidInput) wNoPerm
-  checkPureSharedLocks dPath wNoPerm emNoPerm badSpec
 
   let dirA : AbsPath := ⟨[b "tmp", b "a"]⟩
   let dirB : AbsPath := ⟨[b "tmp", b "b"]⟩
@@ -3114,12 +3071,8 @@ private def checkPureModel : IO Unit := do
     assertTrue s!"pure pre-exec {lbl} timedOut premature elapsed rejected" <|
       !step orc wNoPerm emCase sp (.error .timedOut) wNoPerm (elapsedNs := some 49_999_999)
     let sp0 := { sp with timeoutMs := some 0 }
-    assertTrue s!"pure pre-exec {lbl} some 0 rejects explicit unlocked" <|
-      !step orc wNoPerm emCase sp0 (.error .timedOut) wExplicitUnlocked (elapsedNs := some 0)
     assertTrue s!"pure pre-exec {lbl} some 0 rejects mutated fs" <|
       !step orc wNoPerm emCase sp0 (.error .timedOut) envRecreated.1 (elapsedNs := some 0)
-    assertTrue s!"pure pre-exec {lbl} some 0 rejects mutated lock" <|
-      !step orc wNoPerm emCase sp0 (.error .timedOut) wLocked (elapsedNs := some 0)
 
   let execTmo50 : RunSpec := { program := b "/bin/p", timeoutMs := some 50 }
   assertTrue "pure exec timedOut none elapsed rejected" <|
