@@ -181,20 +181,6 @@ def appendHeader (out pathBytes : ByteArray) (nameStart nameLen prefixLen : Nat)
   let chksum := sumRange hdrPost 0 356 (sumRange hdrPre 0 148 256)
   (((pushOctalDigits chksum 6 (out.append hdrPre)).push 0x00).push 0x20).append hdrPost
 
-def entryWireSize (entry : TarEntry) : Nat :=
-  match entry.payload with
-  | .regular data => if data.size < maxOctal11 then 512 + data.size + padLen data.size else 0
-  | .directory => 512
-  | .symlink _ => 512
-
-def archiveSizeGo (entries : Array TarEntry) (i : Nat) : Nat → Nat → Nat
-  | 0, acc => acc
-  | r + 1, acc =>
-    if h : i < entries.size then
-      archiveSizeGo entries (i + 1) r (acc + entryWireSize entries[i])
-    else
-      acc
-
 def packEntry (opts : PackOptions) (entry : TarEntry) (out : ByteArray) :
     Except TarError ByteArray :=
   let pathBytes := entry.path.toByteArray
@@ -254,8 +240,7 @@ def packEntriesGo (opts : PackOptions) (entries : Array TarEntry) (i : Nat) :
       .ok out
 
 def packWith (opts : PackOptions) (entries : Array TarEntry) : Except TarError ByteArray :=
-  let cap := archiveSizeGo entries 0 entries.size 1024
-  match packEntriesGo opts entries 0 entries.size (ByteArray.emptyWithCapacity cap) with
+  match packEntriesGo opts entries 0 entries.size ByteArray.empty with
   | .error e => .error e
   | .ok body => .ok (pushZeros body 1024)
 
