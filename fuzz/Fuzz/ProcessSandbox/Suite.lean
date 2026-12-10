@@ -525,15 +525,16 @@ private def checkIsolationDirected (root : ByteArray) (origin : HostMountOrigin)
   assertTrue "ephemeral-reset-ok"
     (exceptEq ephemRes (.ok { outcome := .exited 0, stdout := .empty, stderr := .empty }))
 
+  let cwdObsScript :=
+    "import os, pathlib, sys\n" ++
+    "out = sys.stdout.buffer\n" ++
+    "out.write(os.getcwd().encode('utf-8', 'surrogateescape') + b'\\0')\n" ++
+    "out.write(pathlib.Path('/proc/self/mountinfo').read_bytes() + b'\\0')\n" ++
+    "for k, v in os.environb.items():\n" ++
+    "    out.write(k + b'=' + v + b'\\0')\n"
   let cwdSymSpec : BoxSpec := {
     program := b "/usr/bin/python3"
-    args := #[b "-c", b (
-      "import os, pathlib, sys\n" ++
-      "out = sys.stdout.buffer\n" ++
-      "out.write(os.getcwd().encode('utf-8', 'surrogateescape') + b'\\0')\n" ++
-      "out.write(pathlib.Path('/proc/self/mountinfo').read_bytes() + b'\\0')\n" ++
-      "for k, v in os.environb.items():\n" ++
-      "    out.write(k + b'=' + v + b'\\0')\n")]
+    args := #[b "-c", b cwdObsScript]
     env := #[(b "PYTHONCOERCECLOCALE", b "0")]
     cwd := some (b "/rw/cwd_link")
     mounts := #[.readWrite rwDir (b "/rw")]
@@ -549,6 +550,57 @@ private def checkIsolationDirected (root : ByteArray) (origin : HostMountOrigin)
     assertTrue s!"cwd-symlink-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
       (r.outcome == .exited 0 && r.stderr.isEmpty)
   | .error e => fail s!"cwd-symlink unexpected error: {repr e}"
+
+  for presetCwd in ["/bin", "/sbin", "/lib", "/lib64"] do
+    match ← stat (b presetCwd) with
+    | .ok (.dir _) =>
+      let presetSpec : BoxSpec := {
+        program := b "/usr/bin/python3"
+        args := #[b "-c", b cwdObsScript]
+        env := #[(b "PYTHONCOERCECLOCALE", b "0")]
+        cwd := some (b presetCwd)
+      }
+      let presetRes ← runChecked s!"cwd-preset-{presetCwd}" root { available := true } presetSpec
+        fun r _ => some <$> parseGuestObservation s!"cwd-preset-{presetCwd}" origin r.stdout .closed #[]
+      match presetRes with
+      | .ok r =>
+        assertTrue s!"cwd-preset-{presetCwd}-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
+          (r.outcome == .exited 0 && r.stderr.isEmpty)
+      | .error e => fail s!"cwd-preset-{presetCwd} unexpected error: {repr e}"
+    | _ => pure ()
+
+  let modelFs : HostFs :=
+    (({} : HostFs).insert (b "/") (.dir true)).insert (b "/h") (.dir true)
+      |>.insert (b "/h/to_sc") (.symlink (b "/sc"))
+  let modelWorld : WorldState := { fs := modelFs }
+  let cwdStepOk (mounts : Array SandboxMount) (cwd obsCwd : String) : Bool :=
+    let spec : BoxSpec := { program := b "/bin/true", cwd := some (b cwd), mounts }
+    let obs : GuestObservation := {
+      env := effectiveEnvWithPwd spec
+      cwd := b obsCwd
+      mounts := visibleMounts (effectiveMounts spec)
+      network := .closed
+    }
+    step { available := true } modelWorld (.run spec)
+      (.runResult (.ok { outcome := .exited 0, stdout := .empty, stderr := .empty }) (some obs))
+      modelWorld
+  let scratchNested : Array SandboxMount := #[.scratch (b "/sc"), .readOnly (b "/h") (b "/sc/a/ro")]
+  let rootNested : Array SandboxMount := #[.readOnly (b "/h") (b "/a/ro")]
+  let symToScratch : Array SandboxMount := #[.readOnly (b "/h") (b "/rw"), .scratch (b "/sc")]
+  assertTrue "model-cwd-preset-symlink" (cwdStepOk #[] "/bin" "/usr/bin")
+  assertTrue "model-cwd-preset-noncanonical" (!cwdStepOk #[] "/bin" "usr/bin")
+  assertTrue "model-cwd-root-exact" (cwdStepOk #[] "/" "/" && !cwdStepOk #[] "/" "/tmp")
+  assertTrue "model-cwd-root-ancestor-exact"
+    (cwdStepOk rootNested "/a" "/a" && !cwdStepOk rootNested "/a" "/other")
+  assertTrue "model-cwd-scratch-root-exact"
+    (cwdStepOk #[.scratch (b "/sc")] "/sc" "/sc" && !cwdStepOk #[.scratch (b "/sc")] "/sc" "/other")
+  assertTrue "model-cwd-scratch-ancestor-exact"
+    (cwdStepOk scratchNested "/sc/a" "/sc/a" && !cwdStepOk scratchNested "/sc/a" "/other")
+  assertTrue "model-cwd-scratch-sub-unmodeled"
+    (cwdStepOk #[.scratch (b "/sc")] "/sc/sub" "/sc/real" &&
+      !cwdStepOk #[.scratch (b "/sc")] "/sc/sub" "sc/real")
+  assertTrue "model-cwd-symlink-to-scratch-root-exact"
+    (cwdStepOk symToScratch "/rw/to_sc" "/sc" && !cwdStepOk symToScratch "/rw/to_sc" "/other")
 
   let dashEnvSpec : BoxSpec := {
     program := b "/usr/bin/env"

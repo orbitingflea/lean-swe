@@ -11,8 +11,10 @@ termination with unchanged host state when only `cwd` precheck fails and direct 
 when the final host-backed `cwd` entry is untraversable), optional `.ioError` when a joined nested
 host path reaches `4096` bytes, availability reporting, last-write-wins environment shaping with
 default `PATH` (with or without `PWD` set to `effectiveCwd`), physically resolved canonical `cwd`
-when traversing symlinks inside modeled host-backed mounts (falling back to canonical absolute
-syntax only if a symlink leaves modeled mounts), unordered visible mount set equality, output-cap
+across `/`, `.scratch` mountpoints, synthetic mount ancestors, and modeled host-backed mounts
+(falling back to canonical absolute syntax when resolution enters an unmodeled path such as a
+runtime preset entry or a non-ancestor subpath beneath `.scratch`, or when step fuel runs out),
+unordered visible mount set equality, output-cap
 bounds, and host filesystem frame preservation outside uncovered `.readWrite` targets (preserving
 existence and entry kind at `.readWrite` mountpoint endpoints themselves). Optional
 `Env.guestLaunchError` permits direct `.notFound` or `.permissionDenied` failure with unchanged host
@@ -452,17 +454,17 @@ private def isMountAncestor (mounts : List SandboxMount) (segs : List ByteArray)
 
 private def resolveBoxCwd (fs : HostFs) (mounts : List SandboxMount) (cwdSegs : List ByteArray) :
     ResolvedCwd :=
-  let rec go (linksLeft : Nat) (sawSymlink : Bool) (resolvedRev pending : List ByteArray) :
+  let rec go (linksLeft : Nat) (resolvedRev pending : List ByteArray) :
       Nat → ResolvedCwd
-    | 0 => if sawSymlink then .unmodeled else .exact (formatAbsSegs cwdSegs)
+    | 0 => .unmodeled
     | fuel + 1 =>
       match pending with
       | [] => .exact (formatAbsSegs resolvedRev.reverse)
       | seg :: rest =>
         if seg == dotSeg then
-          go linksLeft sawSymlink resolvedRev rest fuel
+          go linksLeft resolvedRev rest fuel
         else if seg == dotDotSeg then
-          go linksLeft sawSymlink (resolvedRev.drop 1) rest fuel
+          go linksLeft (resolvedRev.drop 1) rest fuel
         else
           let nextRev := seg :: resolvedRev
           let nextSegs := nextRev.reverse
@@ -475,22 +477,26 @@ private def resolveBoxCwd (fs : HostFs) (mounts : List SandboxMount) (cwdSegs : 
               | some phpSegs =>
                 let hostSegs := phpSegs ++ nextSegs.drop pbpSegs.length
                 match fs.get? (formatAbsSegs hostSegs) with
-                | some (.dir _) => go linksLeft sawSymlink nextRev rest fuel
+                | some (.dir _) => go linksLeft nextRev rest fuel
                 | some (.symlink target) =>
                   match linksLeft, splitLinkTarget target with
                   | l + 1, some (isAbs, targetSegs) =>
                     let baseRev := if isAbs then [] else resolvedRev
-                    go l true baseRev (targetSegs ++ rest) fuel
+                    go l baseRev (targetSegs ++ rest) fuel
                   | _, _ => .invalid
                 | _ => .invalid
-            | _, _ =>
-              if sawSymlink then .unmodeled else go linksLeft false nextRev rest fuel
+            | none, some pbpSegs =>
+              if nextSegs == pbpSegs || isMountAncestor mounts nextSegs then
+                go linksLeft nextRev rest fuel
+              else
+                .unmodeled
+            | _, _ => .invalid
           | none =>
-            if !sawSymlink || isMountAncestor mounts nextSegs then
-              go linksLeft sawSymlink nextRev rest fuel
+            if isMountAncestor mounts nextSegs then
+              go linksLeft nextRev rest fuel
             else
               .unmodeled
-  go maxCwdSymlinks false [] cwdSegs (pathLimit + cwdSegs.length)
+  go maxCwdSymlinks [] cwdSegs (pathLimit + cwdSegs.length)
 
 private def cwdMatches (fs : HostFs) (mounts : List SandboxMount) (cwd obsCwd : ByteArray) : Bool :=
   match parseCanonicalAbsPath cwd with
