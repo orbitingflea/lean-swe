@@ -14,9 +14,14 @@ default `PATH` (with or without `PWD` set to `effectiveCwd`), physically resolve
 across `/`, `.scratch` mountpoints, synthetic mount ancestors, and modeled host-backed mounts
 (falling back to canonical absolute syntax when resolution enters an unmodeled path such as a
 runtime preset entry or a non-ancestor subpath beneath `.scratch`, or when step fuel runs out),
-unordered visible mount set equality, output-cap
-bounds, and host filesystem frame preservation outside uncovered `.readWrite` targets (preserving
-existence and entry kind at `.readWrite` mountpoint endpoints themselves). Optional
+distinct visible mounts containing every entry of `visibleMounts` with any extra entries drawn from
+`optionalAncestorPins` (strict intermediate ancestor directories beneath host-backed deepest proper
+ancestors, matching host path and access mode), output-cap bounds, and host filesystem frame
+preservation outside uncovered `.readWrite` targets (preserving existence and entry kind at
+`.readWrite` mountpoint endpoints and at canonical host paths backing those strict intermediate
+ancestor directories, including through overlapping `.readWrite` mounts, whenever no `.readWrite`
+directory mount exposes an uncovered path strictly beneath its `hostPath` up through (inclusive
+of) the pinning parent mount's `hostPath`). Optional
 `Env.guestLaunchError` permits direct `.notFound` or `.permissionDenied` failure with unchanged host
 state for backends that surface guest exec or unmounted `cwd` rejection before returning an exit
 status. Kernel-internal namespace and network enforcement, PID semantics, preset contents,
@@ -148,9 +153,13 @@ private def isStrictPrefixOfSegs (xs ys : List ByteArray) : Bool :=
 private def mountBoxPath : SandboxMount → ByteArray
   | .readOnly _ bp | .readWrite _ bp | .scratch bp => bp
 
-private def mountHostPath? : SandboxMount → Option ByteArray
-  | .readOnly hp _ | .readWrite hp _ => some hp
+private def mountHostBacking? : SandboxMount → Option (ByteArray × AccessMode)
+  | .readOnly hp _ => some (hp, .readOnly)
+  | .readWrite hp _ => some (hp, .readWrite)
   | .scratch _ => none
+
+private def mountHostPath? (m : SandboxMount) : Option ByteArray :=
+  (mountHostBacking? m).map Prod.fst
 
 private def isReservedBoxPath (bp : ByteArray) : Bool :=
   match parseCanonicalAbsPath bp with
@@ -243,6 +252,39 @@ private def resolveBoxMount (strict : Bool) (mounts : List SandboxMount) (boxSeg
       else
         best)
   |>.map Prod.snd
+
+def optionalAncestorPins (mounts : List SandboxMount) : List VisibleMount :=
+  let explicitBoxPaths := mounts.map mountBoxPath
+  let rec addPins (mode : AccessMode) (acc : List VisibleMount) (hostBase boxBase : List ByteArray) :
+      List ByteArray → List VisibleMount
+    | [] | [_] => acc
+    | seg :: rest =>
+      let nextHost := hostBase ++ [seg]
+      let nextBox := boxBase ++ [seg]
+      let boxPath := formatAbsSegs nextBox
+      let pin : VisibleMount := {
+        boxPath
+        backing := .host (formatAbsSegs nextHost) mode
+      }
+      let acc' :=
+        if explicitBoxPaths.contains boxPath || acc.any (fun p => p.boxPath == boxPath) then
+          acc
+        else
+          acc ++ [pin]
+      addPins mode acc' nextHost nextBox rest
+  mounts.foldl (init := []) fun acc m =>
+    match parseCanonicalAbsPath (mountBoxPath m) with
+    | none => acc
+    | some bSegs =>
+      match resolveBoxMount true mounts bSegs with
+      | none => acc
+      | some parent =>
+        match mountHostBacking? parent, parseCanonicalAbsPath (mountBoxPath parent) with
+        | some (php, mode), some pbpSegs =>
+          match parseCanonicalAbsPath php with
+          | some phpSegs => addPins mode acc phpSegs pbpSegs (bSegs.drop pbpSegs.length)
+          | none => acc
+        | _, _ => acc
 
 private def nextSegTooLong (baseSegs : List ByteArray) : List ByteArray → Bool
   | [] => false
@@ -512,24 +554,62 @@ private def sameMutableKind : Option HostEntry → Option HostEntry → Bool
   | some (.dir _), some (.dir _) => true
   | _, _ => false
 
+private def isUncoveredBoxSegs (mounts : List SandboxMount) (bp : ByteArray)
+    (boxSegs : List ByteArray) : Bool :=
+  (resolveBoxMount false mounts boxSegs).map mountBoxPath == some bp
+
+private def hasUncoveredSubpath (mounts : List SandboxMount) (bp : ByteArray)
+    (boxBase : List ByteArray) : List ByteArray → Bool
+  | [] => false
+  | seg :: rest =>
+    let nextBox := boxBase ++ [seg]
+    isUncoveredBoxSegs mounts bp nextBox || hasUncoveredSubpath mounts bp nextBox rest
+
+private def isHostPrefixMovable (before : HostFs) (mounts : List SandboxMount)
+    (targetSegs : List ByteArray) : Bool :=
+  mounts.any fun
+    | .readWrite hp bp =>
+      match parseCanonicalAbsPath hp, parseCanonicalAbsPath bp with
+      | some hpSegs, some bpSegs =>
+        isStrictPrefixOfSegs hpSegs targetSegs &&
+          (before.get? hp matches some (.dir _)) &&
+          hasUncoveredSubpath mounts bp bpSegs (targetSegs.drop hpSegs.length)
+      | _, _ => false
+    | .readOnly _ _ | .scratch _ => false
+
+private def isPinnedAncestorHostPath (before : HostFs) (mounts : List SandboxMount)
+    (hostPath : ByteArray) : Bool :=
+  (optionalAncestorPins mounts).any fun pin =>
+    match pin.backing, parseCanonicalAbsPath pin.boxPath with
+    | .host hp _, some pinBoxSegs =>
+      hp == hostPath &&
+        match resolveBoxMount true mounts pinBoxSegs >>= mountHostPath? >>= parseCanonicalAbsPath with
+        | some parentHpSegs => !isHostPrefixMovable before mounts parentHpSegs
+        | none => false
+    | _, _ => false
+
 def hostWriteAllowed (before : HostFs) (mounts : List SandboxMount) (hostPath : ByteArray)
     (afterVal? : Option HostEntry) : Bool :=
   match parseCanonicalAbsSegs false hostPath with
   | none => false
   | some hostSegs =>
     let beforeVal? := before.get? hostPath
+    let pinnedAncestor := isPinnedAncestorHostPath before mounts hostPath
     mounts.any fun
       | .readWrite hp bp =>
         match parseCanonicalAbsPath hp, parseCanonicalAbsPath bp with
         | some hpSegs, some bpSegs =>
+          let inMount :=
+            hostSegs == hpSegs ||
+              (isStrictPrefixOfSegs hpSegs hostSegs && (before.get? hp matches some (.dir _)))
           let boxSegs := bpSegs ++ hostSegs.drop hpSegs.length
-          let uncovered := (resolveBoxMount false mounts boxSegs).map mountBoxPath == some bp
-          if !uncovered then
+          let uncovered := isUncoveredBoxSegs mounts bp boxSegs
+          if !inMount || !uncovered then
             false
-          else if hostSegs == hpSegs then
+          else if hostSegs == hpSegs || pinnedAncestor then
             sameMutableKind beforeVal? afterVal?
           else
-            isStrictPrefixOfSegs hpSegs hostSegs && (before.get? hp matches some (.dir _))
+            true
         | _, _ => false
       | .readOnly _ _ | .scratch _ => false
 
@@ -551,12 +631,13 @@ private def envMatches (expected actual : Array (ByteArray × ByteArray)) : Bool
     allDistinct (actList.map Prod.fst) &&
     expList.all fun (k, v) => actList.any fun (ak, av) => ak == k && av == v
 
-private def mountsMatch (expected actual : Array VisibleMount) : Bool :=
+private def mountsMatch (expected : Array VisibleMount) (optional : List VisibleMount)
+    (actual : Array VisibleMount) : Bool :=
   let expList := expected.toList
   let actList := actual.toList
-  actList.length == expList.length &&
-    allDistinct actList &&
-    expList.all actList.contains
+  allDistinct actList &&
+    expList.all actList.contains &&
+    actList.all fun m => expList.contains m || optional.contains m
 
 private def withinOutputCap (cap? : Option UInt64) (r : SandboxResult) : Bool :=
   cap?.all fun cap => r.stdout.size + r.stderr.size ≤ cap.toNat
@@ -616,7 +697,7 @@ def step (env : Env) (w : WorldState) (op : Op) (out : Outcome) (w' : WorldState
               (envMatches (effectiveEnv spec) obs.env ||
                   envMatches (effectiveEnvWithPwd spec) obs.env) &&
                 cwdMatches w.fs mounts cwd obs.cwd &&
-                mountsMatch (visibleMounts mounts) obs.mounts &&
+                mountsMatch (visibleMounts mounts) (optionalAncestorPins mounts) obs.mounts &&
                 obs.network == spec.network &&
                 obs.writes.all fun (p, v?) => hostWriteAllowed w.fs mounts p v? && w'.fs.get? p == v?
           framePreserved mounts w.fs w'.fs && obsOk && outcomeOk r

@@ -243,6 +243,15 @@ private def parseGuestMounts (tag : String) (origin : HostMountOrigin) (raw : By
     out := out.push { boxPath := b mp, backing }
   pure out
 
+private def assertMountSetEq (tag : String) (expected actual : Array VisibleMount) : IO Unit := do
+  let exp := expected.toList
+  let act := actual.toList
+  let rec allDistinct : List VisibleMount → Bool
+    | [] => true
+    | m :: ms => !ms.contains m && allDistinct ms
+  let ok := act.length == exp.length && allDistinct act && exp.all act.contains
+  assertTrue tag ok
+
 private def parseGuestObservation (tag : String) (origin : HostMountOrigin) (raw : ByteArray)
     (network : NetworkMode) (writes : Array (ByteArray × Option HostEntry))
     (skipShellVars : Bool := false) : IO GuestObservation := do
@@ -702,6 +711,391 @@ private def checkIsolationDirected (root : ByteArray) (origin : HostMountOrigin)
       let _ ← chmod locked 0o700
       let _ ← chmod lockedCwd 0o700
 
+private def mkDirs (paths : List ByteArray) : IO Unit := do
+  for p in paths do
+    IO.FS.createDirAll (String.fromUTF8! p)
+
+private def checkDeepNestedPinning (root : ByteArray) (origin : HostMountOrigin) : IO Unit := do
+  let c1 := join root (b "pin_case1")
+  let rw := join c1 (b "rw")
+  let roMnt := join rw (b "ro_a/ro_b/mnt")
+  let scMnt := join rw (b "sc_a/sc_b/sc")
+  let rwInner := join rw (b "rw_a/rw_b/inner")
+  let extRw := join c1 (b "ext_rw")
+  let fileDir := join rw (b "f_a/f_b")
+  let fileTarget := join fileDir (b "target.txt")
+  let overlayFile := join c1 (b "overlay.txt")
+  let swapDir := join rw (b "swap_dir")
+  mkDirs [roMnt, scMnt, rwInner, extRw, fileDir, swapDir]
+  mustFs "pin1 ro secret" (writeFile (join roMnt (b "secret.txt")) (b "ro-secret"))
+  mustFs "pin1 scratch under" (writeFile (join scMnt (b "under.txt")) (b "under-scratch"))
+  mustFs "pin1 rw hidden" (writeFile (join rwInner (b "hidden.txt")) (b "under-rw"))
+  mustFs "pin1 file target" (writeFile fileTarget (b "orig-file"))
+  mustFs "pin1 file overlay" (writeFile overlayFile (b "overlay-file"))
+
+  let script1 :=
+    "import ctypes, errno, os, pathlib, sys\n" ++
+    "def expect_err(fn, code, label):\n" ++
+    "    try:\n" ++
+    "        fn()\n" ++
+    "    except OSError as e:\n" ++
+    "        assert e.errno == code, (label, e.errno, code)\n" ++
+    "        return\n" ++
+    "    raise AssertionError(label + ': succeeded unexpectedly')\n" ++
+    "for p in ('/rw/ro_a', '/rw/ro_a/ro_b', '/rw/sc_a', '/rw/sc_a/sc_b',\n" ++
+    "          '/rw/rw_a', '/rw/rw_a/rw_b', '/rw/f_a', '/rw/f_a/f_b'):\n" ++
+    "    expect_err(lambda p=p: os.rename(p, p + '_moved'), errno.EBUSY, 'rename:' + p)\n" ++
+    "    expect_err(lambda p=p: os.rmdir(p), errno.EBUSY, 'rmdir:' + p)\n" ++
+    "    swap = os.path.join(os.path.dirname(p), '_swap')\n" ++
+    "    os.mkdir(swap)\n" ++
+    "    try:\n" ++
+    "        expect_err(lambda s=swap, p=p: os.replace(s, p), errno.EBUSY, 'replace:' + p)\n" ++
+    "    finally:\n" ++
+    "        os.rmdir(swap)\n" ++
+    "libc = ctypes.CDLL(None, use_errno=True)\n" ++
+    "if hasattr(libc, 'renameat2'):\n" ++
+    "    rc = libc.renameat2(-100, b'/rw/ro_a', -100, b'/rw/swap_dir', 2)\n" ++
+    "    assert rc == -1 and ctypes.get_errno() == errno.EBUSY, (rc, ctypes.get_errno())\n" ++
+    "for p in ('/rw/ro_a/ro_b/mnt', '/rw/sc_a/sc_b/sc', '/rw/rw_a/rw_b/inner', '/rw/f_a/f_b/target.txt'):\n" ++
+    "    expect_err(lambda p=p: os.rename(p, p + '_moved'), errno.EBUSY, 'leaf-rename:' + p)\n" ++
+    "expect_err(lambda: os.unlink('/rw/f_a/f_b/target.txt'), errno.EBUSY, 'leaf-unlink')\n" ++
+    "assert pathlib.Path('/rw/ro_a/ro_b/mnt/secret.txt').read_bytes() == b'ro-secret'\n" ++
+    "expect_err(lambda: open('/rw/ro_a/ro_b/mnt/x', 'wb'), errno.EROFS, 'ro-leaf-write')\n" ++
+    "assert not pathlib.Path('/rw/sc_a/sc_b/sc/under.txt').exists()\n" ++
+    "pathlib.Path('/rw/sc_a/sc_b/sc/tmp.txt').write_bytes(b'ephem')\n" ++
+    "assert not pathlib.Path('/rw/rw_a/rw_b/inner/hidden.txt').exists()\n" ++
+    "pathlib.Path('/rw/rw_a/rw_b/inner/out.txt').write_bytes(b'ext-out')\n" ++
+    "assert pathlib.Path('/rw/f_a/f_b/target.txt').read_bytes() == b'overlay-file'\n" ++
+    "expect_err(lambda: open('/rw/f_a/f_b/target.txt', 'wb'), errno.EROFS, 'file-leaf-write')\n" ++
+    "pathlib.Path('/rw/ro_a/sib.txt').write_bytes(b's1')\n" ++
+    "pathlib.Path('/rw/ro_a/ro_b/sib.txt').write_bytes(b's2')\n" ++
+    "pathlib.Path('/rw/f_a/f_b/sib.txt').write_bytes(b's3')\n" ++
+    "out = sys.stdout.buffer\n" ++
+    "out.write(os.getcwd().encode('utf-8', 'surrogateescape') + b'\\0')\n" ++
+    "out.write(pathlib.Path('/proc/self/mountinfo').read_bytes() + b'\\0')\n" ++
+    "for k, v in os.environb.items():\n" ++
+    "    out.write(k + b'=' + v + b'\\0')\n"
+  let spec1 : BoxSpec := {
+    program := b "/usr/bin/python3"
+    args := #[b "-c", b script1]
+    env := #[(b "PYTHONCOERCECLOCALE", b "0")]
+    mounts := #[
+      .readOnly roMnt (b "/rw/ro_a/ro_b/mnt"),
+      .scratch (b "/rw/sc_a/sc_b/sc"),
+      .readWrite extRw (b "/rw/rw_a/rw_b/inner"),
+      .readOnly overlayFile (b "/rw/f_a/f_b/target.txt"),
+      .readWrite rw (b "/rw")
+    ]
+  }
+  let expectedRaw1 : Array VisibleMount := #[
+    { boxPath := b "/tmp", backing := .scratch },
+    { boxPath := b "/rw", backing := .host rw .readWrite },
+    { boxPath := b "/rw/ro_a", backing := .host (join rw (b "ro_a")) .readWrite },
+    { boxPath := b "/rw/ro_a/ro_b", backing := .host (join rw (b "ro_a/ro_b")) .readWrite },
+    { boxPath := b "/rw/ro_a/ro_b/mnt", backing := .host roMnt .readOnly },
+    { boxPath := b "/rw/sc_a", backing := .host (join rw (b "sc_a")) .readWrite },
+    { boxPath := b "/rw/sc_a/sc_b", backing := .host (join rw (b "sc_a/sc_b")) .readWrite },
+    { boxPath := b "/rw/sc_a/sc_b/sc", backing := .scratch },
+    { boxPath := b "/rw/rw_a", backing := .host (join rw (b "rw_a")) .readWrite },
+    { boxPath := b "/rw/rw_a/rw_b", backing := .host (join rw (b "rw_a/rw_b")) .readWrite },
+    { boxPath := b "/rw/rw_a/rw_b/inner", backing := .host extRw .readWrite },
+    { boxPath := b "/rw/f_a", backing := .host (join rw (b "f_a")) .readWrite },
+    { boxPath := b "/rw/f_a/f_b", backing := .host (join rw (b "f_a/f_b")) .readWrite },
+    { boxPath := b "/rw/f_a/f_b/target.txt", backing := .host overlayFile .readOnly }
+  ]
+  let res1 ← runChecked "deep-nested-pins" root { available := true } spec1 fun r _ => do
+    assertTrue s!"deep-nested-pins-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
+      (r.outcome == .exited 0 && r.stderr.isEmpty)
+    let obs ← parseGuestObservation "deep-nested-pins" origin r.stdout
+      .closed #[
+        (join extRw (b "out.txt"), some (.file (b "ext-out"))),
+        (join rw (b "ro_a/sib.txt"), some (.file (b "s1"))),
+        (join rw (b "ro_a/ro_b/sib.txt"), some (.file (b "s2"))),
+        (join fileDir (b "sib.txt"), some (.file (b "s3")))
+      ]
+    assertMountSetEq "deep-nested-pins-raw-mounts" expectedRaw1 obs.mounts
+    pure (some obs)
+  assertTrue "deep-nested-pins-ok" (res1 matches .ok _)
+  assertTrue "pin1-ro-preserved"
+    ((← mustFs "read pin1 ro" (readFile (join roMnt (b "secret.txt")))) == b "ro-secret")
+  assertTrue "pin1-sc-preserved"
+    ((← mustFs "read pin1 sc" (readFile (join scMnt (b "under.txt")))) == b "under-scratch")
+  assertTrue "pin1-sc-ephem"
+    (exceptEq (← lstat (join scMnt (b "tmp.txt"))) (.error .notFound))
+  assertTrue "pin1-rw-preserved"
+    ((← mustFs "read pin1 rw" (readFile (join rwInner (b "hidden.txt")))) == b "under-rw")
+  assertTrue "pin1-file-preserved"
+    ((← mustFs "read pin1 file" (readFile fileTarget)) == b "orig-file")
+
+  let c2 := join root (b "pin_case2")
+  let rw2 := join c2 (b "rw")
+  let altRw := join c2 (b "alt_rw")
+  let sameRw := join rw2 (b "same_rw")
+  let expRo := join c2 (b "exp_ro")
+  let leaf1 := join c2 (b "leaf1")
+  let leaf2 := join c2 (b "leaf2")
+  mkDirs [
+    join rw2 (b "shared/mid/one"),
+    join rw2 (b "shared/mid/two"),
+    join rw2 (b "shared/three"),
+    join rw2 (b "exp_rw/sub"),
+    join altRw (b "sub/leaf"),
+    join sameRw (b "sub/sc"),
+    join rw2 (b "ro_wrap/mid"),
+    join expRo (b "inner/leaf"),
+    join rw2 (b "sc_wrap"),
+    leaf1,
+    leaf2
+  ]
+  let script2 :=
+    "import errno, os, pathlib, sys\n" ++
+    "def expect_err(fn, code, label):\n" ++
+    "    try:\n" ++
+    "        fn()\n" ++
+    "    except OSError as e:\n" ++
+    "        assert e.errno == code, (label, e.errno, code)\n" ++
+    "        return\n" ++
+    "    raise AssertionError(label + ': succeeded unexpectedly')\n" ++
+    "for p in ('/rw/shared', '/rw/shared/mid', '/rw/exp_rw', '/rw/exp_rw/sub',\n" ++
+    "          '/rw/same_rw', '/rw/same_rw/sub', '/rw/ro_wrap', '/rw/ro_wrap/mid'):\n" ++
+    "    expect_err(lambda p=p: os.rename(p, p + '_moved'), errno.EBUSY, 'rename:' + p)\n" ++
+    "expect_err(lambda: open('/rw/ro_wrap/mid/inner/nope.txt', 'wb'), errno.EROFS, 'ro-wrap-write')\n" ++
+    "expect_err(lambda: os.rename('/rw/ro_wrap/mid/inner', '/rw/ro_wrap/mid/moved'), errno.EROFS, 'ro-wrap-rename')\n" ++
+    "pathlib.Path('/rw/exp_rw/sub/sib.txt').write_bytes(b'alt-sib')\n" ++
+    "out = sys.stdout.buffer\n" ++
+    "out.write(os.getcwd().encode('utf-8', 'surrogateescape') + b'\\0')\n" ++
+    "out.write(pathlib.Path('/proc/self/mountinfo').read_bytes() + b'\\0')\n" ++
+    "for k, v in os.environb.items():\n" ++
+    "    out.write(k + b'=' + v + b'\\0')\n"
+  let spec2 : BoxSpec := {
+    program := b "/usr/bin/python3"
+    args := #[b "-c", b script2]
+    env := #[(b "PYTHONCOERCECLOCALE", b "0")]
+    mounts := #[
+      .readOnly leaf1 (b "/rw/shared/mid/one"),
+      .readOnly leaf2 (b "/rw/shared/mid/two"),
+      .scratch (b "/rw/shared/three"),
+      .readOnly leaf1 (b "/rw/exp_rw/sub/leaf"),
+      .readWrite altRw (b "/rw/exp_rw"),
+      .scratch (b "/rw/same_rw/sub/sc"),
+      .readWrite sameRw (b "/rw/same_rw"),
+      .readOnly leaf2 (b "/rw/ro_wrap/mid/inner/leaf"),
+      .readOnly expRo (b "/rw/ro_wrap/mid"),
+      .readOnly leaf1 (b "/rw/sc_wrap/inner/leaf"),
+      .scratch (b "/rw/sc_wrap"),
+      .readWrite rw2 (b "/rw")
+    ]
+  }
+  let expectedRaw2 : Array VisibleMount := #[
+    { boxPath := b "/tmp", backing := .scratch },
+    { boxPath := b "/rw", backing := .host rw2 .readWrite },
+    { boxPath := b "/rw/shared", backing := .host (join rw2 (b "shared")) .readWrite },
+    { boxPath := b "/rw/shared/mid", backing := .host (join rw2 (b "shared/mid")) .readWrite },
+    { boxPath := b "/rw/shared/mid/one", backing := .host leaf1 .readOnly },
+    { boxPath := b "/rw/shared/mid/two", backing := .host leaf2 .readOnly },
+    { boxPath := b "/rw/shared/three", backing := .scratch },
+    { boxPath := b "/rw/exp_rw", backing := .host altRw .readWrite },
+    { boxPath := b "/rw/exp_rw/sub", backing := .host (join altRw (b "sub")) .readWrite },
+    { boxPath := b "/rw/exp_rw/sub/leaf", backing := .host leaf1 .readOnly },
+    { boxPath := b "/rw/same_rw", backing := .host sameRw .readWrite },
+    { boxPath := b "/rw/same_rw/sub", backing := .host (join sameRw (b "sub")) .readWrite },
+    { boxPath := b "/rw/same_rw/sub/sc", backing := .scratch },
+    { boxPath := b "/rw/ro_wrap", backing := .host (join rw2 (b "ro_wrap")) .readWrite },
+    { boxPath := b "/rw/ro_wrap/mid", backing := .host expRo .readOnly },
+    { boxPath := b "/rw/ro_wrap/mid/inner", backing := .host (join expRo (b "inner")) .readOnly },
+    { boxPath := b "/rw/ro_wrap/mid/inner/leaf", backing := .host leaf2 .readOnly },
+    { boxPath := b "/rw/sc_wrap", backing := .scratch },
+    { boxPath := b "/rw/sc_wrap/inner/leaf", backing := .host leaf1 .readOnly }
+  ]
+  let res2 ← runChecked "shared-and-explicit-ancestors" root { available := true } spec2 fun r _ => do
+    assertTrue s!"shared-and-explicit-ancestors-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
+      (r.outcome == .exited 0 && r.stderr.isEmpty)
+    let obs ← parseGuestObservation "shared-and-explicit-ancestors" origin
+      r.stdout .closed #[(join altRw (b "sub/sib.txt"), some (.file (b "alt-sib")))]
+    assertMountSetEq "shared-and-explicit-ancestors-raw-mounts" expectedRaw2 obs.mounts
+    pure (some obs)
+  assertTrue "shared-and-explicit-ancestors-ok" (res2 matches .ok _)
+  assertTrue "exp-rw-outer-untouched"
+    (exceptEq (← lstat (join rw2 (b "exp_rw/sub/sib.txt"))) (.error .notFound))
+
+  let c3 := join root (b "pin_case3")
+  let rw3 := join c3 (b "rw")
+  let leafA := join c3 (b "leaf_a")
+  let leafB := join c3 (b "leaf_b")
+  let aliasSub := join rw3 (b "sub")
+  mkDirs [
+    join rw3 (b "a/b/secret"),
+    join aliasSub (b "inner/leaf"),
+    join rw3 (b "ro_wrap/mid"),
+    leafA,
+    leafB
+  ]
+  mustFs "pin3 underA" (writeFile (join rw3 (b "a/b/secret/f.txt")) (b "under-a"))
+  mustFs "pin3 underB" (writeFile (join aliasSub (b "inner/leaf/f.txt")) (b "under-b"))
+  mustFs "pin3 leafA" (writeFile (join leafA (b "f.txt")) (b "leaf-a-secret"))
+  mustFs "pin3 leafB" (writeFile (join leafB (b "f.txt")) (b "leaf-b-secret"))
+  let script3 :=
+    "import errno, os, pathlib, sys\n" ++
+    "def expect_err(fn, code, label):\n" ++
+    "    try:\n" ++
+    "        fn()\n" ++
+    "    except OSError as e:\n" ++
+    "        assert e.errno == code, (label, e.errno, code)\n" ++
+    "        return\n" ++
+    "    raise AssertionError(label + ': succeeded unexpectedly')\n" ++
+    "for p in ('/rw/a', '/rw/a/b', '/rw/a/b/secret',\n" ++
+    "          '/rw/ro_wrap', '/rw/ro_wrap/mid', '/rw/sub/inner', '/rw/sub/inner/leaf'):\n" ++
+    "    expect_err(lambda p=p: os.rename(p, p + '_moved'), errno.EBUSY, 'rename:' + p)\n" ++
+    "    expect_err(lambda p=p: os.rmdir(p), errno.EBUSY, 'rmdir:' + p)\n" ++
+    "    swap = os.path.join(os.path.dirname(p), '_swap')\n" ++
+    "    os.mkdir(swap)\n" ++
+    "    try:\n" ++
+    "        expect_err(lambda s=swap, p=p: os.replace(s, p), errno.EBUSY, 'replace:' + p)\n" ++
+    "    finally:\n" ++
+    "        os.rmdir(swap)\n" ++
+    "expect_err(lambda: open('/ro/a/nope.txt', 'wb'), errno.EROFS, 'ro-alias-write')\n" ++
+    "expect_err(lambda: open('/rw/ro_wrap/mid/inner/nope.txt', 'wb'), errno.EROFS, 'nested-ro-alias-write')\n" ++
+    "assert pathlib.Path('/ro/a/b/secret/f.txt').read_bytes() == b'leaf-a-secret'\n" ++
+    "assert pathlib.Path('/rw/ro_wrap/mid/inner/leaf/f.txt').read_bytes() == b'leaf-b-secret'\n" ++
+    "pathlib.Path('/rw/a/sib.txt').write_bytes(b'alias-sib')\n" ++
+    "out = sys.stdout.buffer\n" ++
+    "out.write(os.getcwd().encode('utf-8', 'surrogateescape') + b'\\0')\n" ++
+    "out.write(pathlib.Path('/proc/self/mountinfo').read_bytes() + b'\\0')\n" ++
+    "for k, v in os.environb.items():\n" ++
+    "    out.write(k + b'=' + v + b'\\0')\n"
+  let spec3 : BoxSpec := {
+    program := b "/usr/bin/python3"
+    args := #[b "-c", b script3]
+    env := #[(b "PYTHONCOERCECLOCALE", b "0")]
+    mounts := #[
+      .readWrite rw3 (b "/rw"),
+      .readOnly rw3 (b "/ro"),
+      .readOnly leafA (b "/ro/a/b/secret"),
+      .readOnly aliasSub (b "/rw/ro_wrap/mid"),
+      .readOnly leafB (b "/rw/ro_wrap/mid/inner/leaf")
+    ]
+  }
+  let expectedRaw3 : Array VisibleMount := #[
+    { boxPath := b "/tmp", backing := .scratch },
+    { boxPath := b "/rw", backing := .host rw3 .readWrite },
+    { boxPath := b "/ro", backing := .host rw3 .readOnly },
+    { boxPath := b "/ro/a", backing := .host (join rw3 (b "a")) .readOnly },
+    { boxPath := b "/ro/a/b", backing := .host (join rw3 (b "a/b")) .readOnly },
+    { boxPath := b "/ro/a/b/secret", backing := .host leafA .readOnly },
+    { boxPath := b "/rw/ro_wrap", backing := .host (join rw3 (b "ro_wrap")) .readWrite },
+    { boxPath := b "/rw/ro_wrap/mid", backing := .host aliasSub .readOnly },
+    { boxPath := b "/rw/ro_wrap/mid/inner", backing := .host (join aliasSub (b "inner")) .readOnly },
+    { boxPath := b "/rw/ro_wrap/mid/inner/leaf", backing := .host leafB .readOnly }
+  ]
+  let res3 ← runChecked "overlapping-ro-alias-pins" root { available := true } spec3 fun r _ => do
+    assertTrue s!"overlapping-ro-alias-pins-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
+      (r.outcome == .exited 0 && r.stderr.isEmpty)
+    let obs ← parseGuestObservation "overlapping-ro-alias-pins" origin r.stdout .closed
+      #[(join rw3 (b "a/sib.txt"), some (.file (b "alias-sib")))]
+    assertMountSetEq "overlapping-ro-alias-pins-raw-mounts" expectedRaw3 obs.mounts
+    pure (some obs)
+  assertTrue "overlapping-ro-alias-pins-ok" (res3 matches .ok _)
+
+  let eff3 := effectiveMounts spec3
+  let w3 ← snapshotWorld c3
+  for pinned in [join rw3 (b "a"), join rw3 (b "a/b"), join rw3 (b "ro_wrap")] do
+    assertTrue "model-pin-no-remove" (!hostWriteAllowed w3.fs eff3 pinned none)
+    assertTrue "model-pin-no-file" (!hostWriteAllowed w3.fs eff3 pinned (some (.file (b "x"))))
+    assertTrue "model-pin-no-symlink" (!hostWriteAllowed w3.fs eff3 pinned (some (.symlink (b "/x"))))
+    assertTrue "model-pin-dir-kind" (hostWriteAllowed w3.fs eff3 pinned (some (.dir false)))
+  assertTrue "model-movable-sub-remove-ok"
+    (hostWriteAllowed w3.fs eff3 (join aliasSub (b "inner")) none)
+  assertTrue "model-movable-sub-file-ok"
+    (hostWriteAllowed w3.fs eff3 (join aliasSub (b "inner")) (some (.file (b "x"))))
+  let coveredSubMounts : List SandboxMount := [
+    .readWrite rw3 (b "/rw"),
+    .readOnly aliasSub (b "/rw/sub"),
+    .readWrite aliasSub (b "/rw_sub"),
+    .readOnly leafB (b "/rw/sub/inner/leaf")
+  ]
+  let coveredPin := join aliasSub (b "inner")
+  assertTrue "model-covered-sub-no-remove" (!hostWriteAllowed w3.fs coveredSubMounts coveredPin none)
+  assertTrue "model-covered-sub-no-file"
+    (!hostWriteAllowed w3.fs coveredSubMounts coveredPin (some (.file (b "x"))))
+  assertTrue "model-covered-sub-no-symlink"
+    (!hostWriteAllowed w3.fs coveredSubMounts coveredPin (some (.symlink (b "/x"))))
+  assertTrue "model-covered-sub-dir-kind"
+    (hostWriteAllowed w3.fs coveredSubMounts coveredPin (some (.dir false)))
+  let checkMovableAlias (tag subRel aliasBox renameSrc renameDst : String)
+      (rwAlias recreateFile : Bool) : IO Unit := do
+    let dir := join root (b tag)
+    let rwDir := join dir (b "rw")
+    let subDir := join rwDir (b subRel)
+    let leafDir := join dir (b "leaf")
+    mkDirs [join subDir (b "inner/leaf"), join rwDir (b "ro_wrap/mid"), leafDir]
+    mustFs s!"{tag} leaf" (writeFile (join leafDir (b "f.txt")) (b "leaf-secret"))
+    let aliasMount :=
+      if rwAlias then SandboxMount.readWrite subDir (b aliasBox)
+      else .readOnly subDir (b aliasBox)
+    let recreate :=
+      if recreateFile then
+        s!"os.mkdir({repr renameSrc})\npathlib.Path({repr (renameSrc ++ "/inner")}).write_bytes(b'f')\n"
+      else ""
+    let py :=
+      "import os, pathlib\n" ++
+      s!"os.rename({repr renameSrc}, {repr renameDst})\n" ++
+      recreate ++
+      s!"assert pathlib.Path({repr (aliasBox ++ "/inner/leaf/f.txt")}).read_bytes() == b'leaf-secret'\n"
+    let res ← runChecked tag dir { available := true } {
+      program := b "/usr/bin/python3"
+      args := #[b "-c", b py]
+      env := #[(b "PYTHONCOERCECLOCALE", b "0")]
+      mounts := #[.readWrite rwDir (b "/rw"), aliasMount, .readOnly leafDir (b (aliasBox ++ "/inner/leaf"))]
+    }
+    match res with
+    | .ok r =>
+      assertTrue s!"{tag}-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
+        (r.outcome == .exited 0 && r.stderr.isEmpty)
+    | .error e => fail s!"{tag} unexpected error: {repr e}"
+  checkMovableAlias "pin_move_ro" "sub" "/rw/ro_wrap/mid" "/rw/sub" "/rw/sub_moved" false false
+  checkMovableAlias "pin_move_ro_replace" "sub" "/ro" "/rw/sub" "/rw/sub_moved" false true
+  checkMovableAlias "pin_move_rw" "sub" "/rw2" "/rw/sub" "/rw/sub_moved" true false
+  checkMovableAlias "pin_move_deep" "d1/d2/sub" "/ro" "/rw/d1" "/rw/d1_moved" false false
+  assertTrue "model-pin-sibling-allowed"
+    (hostWriteAllowed w3.fs eff3 (join rw3 (b "a/other.txt")) (some (.file (b "ok"))))
+  let roOnlyMounts : List SandboxMount := [.readOnly expRo (b "/ro"), .readOnly leaf2 (b "/ro/inner/leaf")]
+  let w2 ← snapshotWorld c2
+  assertTrue "model-ro-pin-not-writable"
+    (!hostWriteAllowed w2.fs roOnlyMounts (join expRo (b "inner")) (some (.dir false)))
+  let mountsStepOk (obsMounts : Array VisibleMount) : Bool :=
+    let obs : GuestObservation := {
+      env := effectiveEnvWithPwd spec3
+      cwd := b "/tmp"
+      mounts := obsMounts
+      network := .closed
+    }
+    step { available := true } w3 (.run spec3)
+      (.runResult (.ok { outcome := .exited 0, stdout := .empty, stderr := .empty }) (some obs))
+      w3
+  let base3 := visibleMounts eff3
+  assertTrue "model-mounts-no-pins-ok" (mountsStepOk base3)
+  assertTrue "model-mounts-all-pins-ok" (mountsStepOk expectedRaw3)
+  assertTrue "model-mounts-wrong-mode-rejected"
+    (!mountsStepOk (base3.push { boxPath := b "/ro/a", backing := .host (join rw3 (b "a")) .readWrite }))
+  assertTrue "model-mounts-wrong-host-rejected"
+    (!mountsStepOk (base3.push { boxPath := b "/ro/a", backing := .host leafA .readOnly }))
+  assertTrue "model-mounts-dup-pin-rejected"
+    (!mountsStepOk (expectedRaw3.push { boxPath := b "/ro/a", backing := .host (join rw3 (b "a")) .readOnly }))
+  assertTrue "model-mounts-stray-rejected"
+    (!mountsStepOk (base3.push { boxPath := b "/stray", backing := .scratch }))
+  let eff2 := effectiveMounts spec2
+  let base2 := visibleMounts eff2
+  let scPinObs : GuestObservation := {
+    env := effectiveEnvWithPwd spec2
+    cwd := b "/tmp"
+    mounts := base2.push { boxPath := b "/rw/sc_wrap/inner", backing := .scratch }
+    network := .closed
+  }
+  assertTrue "model-mounts-scratch-pin-rejected"
+    (!step { available := true } w2 (.run spec2)
+      (.runResult (.ok { outcome := .exited 0, stdout := .empty, stderr := .empty }) (some scPinObs))
+      w2)
+
 private def checkStreamsExitAndLimits (root : ByteArray) : IO Unit := do
   for code in ([0, 42, 97, 98, 125, 126, 127] : List UInt8) do
     let res ← runChecked s!"exit-{code}" root { available := true } {
@@ -1049,6 +1443,7 @@ private def runSuite (seed : UInt64) (steps : Nat) : IO Unit := do
     checkEnvProbe
     checkUnavailableProbe
     checkIsolationDirected dirRoot origin
+    checkDeepNestedPinning dirRoot origin
     checkStreamsExitAndLimits dirRoot
     checkLoopbackIsolation dirRoot
 

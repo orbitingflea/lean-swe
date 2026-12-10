@@ -29,6 +29,19 @@ Execution defaults and environment semantics:
 - If no entry in `mounts` targets `"/tmp"`, an implicit writable ephemeral `scratch` `tmpfs` (mode
   `1777`) is added at `"/tmp"`. Effective mounts are applied in stable shallowest-first `boxPath`
   segment-depth order.
+- For every effective mount whose deepest proper ancestor mount is a host-backed mount
+  (`.readWrite` or `.readOnly`) two or more `boxPath` segments shallower, each strict intermediate
+  directory between them is also bind-mounted onto itself matching the parent's access mode
+  (deduplicated, in shallowest-first order; `.scratch` deepest ancestors are not pinned). These
+  self-bind pins appear in `/proc/self/mountinfo`, reject direct renames, replacements, or removals
+  of the pinned directories themselves (with `EBUSY` on writable paths, including overlapping
+  `.readWrite` mounts, or `EROFS` on read-only paths) so the nested mount stays anchored to its
+  parent dentry, and for `.readWrite` parents leave sibling entries writable while causing
+  cross-mount renames or hard links across a pinned directory boundary to fail with `EXDEV`. The
+  pinning parent mount's own source directory and its ancestors are not self-bound. If a
+  `.readWrite` directory mount exposes an uncovered path strictly beneath its `hostPath` up through
+  (inclusive of) that pinning parent's `hostPath`, renaming that exposed path can move the anchored
+  subtree to a new canonical host path while keeping the nested mount anchored.
 - `cwd` defaults to `"/tmp"` when `none`.
 - `/usr/bin/bwrap` itself is executed with `cwd = some "/"` and an empty host environment
   (`env = some #[]`) in addition to `--clearenv`, so host environment variables never reach the
