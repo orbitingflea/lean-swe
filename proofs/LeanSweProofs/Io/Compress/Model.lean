@@ -10,8 +10,9 @@ and stdio logs), and leaked live or zombie child processes across all outcomes i
 `.error .outputTooLarge` and `.error .timedOut`.
 
 A host environment supplies codec availability, a codec decoder oracle parameterized by an optional
-byte output cap (constrained by `Env.decodeConsistent` and the per-codec container contracts
-documented on `Env.decode`), deadline slack `timeoutSlackNs`, an optional upper bound `maxWorkNs`
+byte output cap, an unbounded baseline `zstd` decoder oracle capped at a `2^27`-byte declared frame
+window (constrained by `Env.decodeConsistent` and the per-codec container contracts documented on
+`Env.decode` and `Env.decodeZstdBaseline`), deadline slack `timeoutSlackNs`, an optional upper bound `maxWorkNs`
 on completion work (defaulting to `some 0` so timeouts fail closed beyond scheduling slack), a
 codec-parameterized encoded-size bound `maxEncodedSize` (defaulting to `maxEncodedBound`), and a
 per-call environmental fault flag `hostFailure` (defaulting to `false`). `step` checks world
@@ -20,7 +21,8 @@ validity and preservation first, enforces `withinDeadline`, enforces mandatory i
 allows optional `.error .invalidInput` only when `threads` satisfies `mayRejectThreads`, delegates
 unavailable codecs to `stepUnavailable` (with zero workload budget `some 0`), and otherwise checks
 leading container framing via `hasCodecMagic` (and `hasCodecHeaderPrefix` for `.corruptAfterLimit`),
-round-trip equivalence, `maxEncodedSize` headroom on compression
+round-trip equivalence (enforcing the `2^27`-byte baseline `zstd` window ceiling on `zstd`
+compression), `maxEncodedSize` headroom on compression
 `.error .outputTooLarge`, and decoder agreement on decompression.
 -/
 
@@ -108,6 +110,14 @@ structure Env where
   `.corrupt` and strictly more than `cap` uncompressed bytes are decoded before hitting truncation,
   corruption, or a trailer error. -/
   decode : Codec → Option Nat → ByteArray → DecodeOutcome
+  /-- Unbounded RFC 8878 `zstd` decoder oracle satisfying `Env.decodeConsistent` under the fixed
+  `2^27`-byte (128 MiB) declared window ceiling across every concatenated data frame
+  (`Window_Descriptor` when `Single_Segment_Flag = 0`, or `Frame_Content_Size` when
+  `Single_Segment_Flag = 1`). Accepts skippable frames, matches `decode .zstd none` whenever every
+  data frame declares a window of at most `2^27` bytes, and returns `.corrupt` for invalid streams,
+  trailing zero or non-zero bytes, or any data frame declaring a window strictly above `2^27` bytes,
+  so `stepCompress` admits only `zstd` outputs decodable by every conforming implementation. -/
+  decodeZstdBaseline : ByteArray → DecodeOutcome
   timeoutSlackNs : Nat := 10_000_000_000
   /-- Optional upper bound in nanoseconds on operation work excluding scheduling slack. Defaults to
   `some 0` so timeouts fail closed whenever `deadlineNs > timeoutSlackNs`. When `some work`,
@@ -122,22 +132,28 @@ structure Env where
   `false`, forbidding `.error .commandFailed` on normal calls. -/
   hostFailure : Bool := false
 
-/-- Consistency invariant linking unbounded and output-capped views of `Env.decode`, tying valid
-decoded streams to `hasCodecMagic` and `.corruptAfterLimit` prefixes to `hasCodecHeaderPrefix`. -/
-def Env.decodeConsistent (decode : Codec → Option Nat → ByteArray → DecodeOutcome) : Prop :=
-  ∀ (c : Codec) (bs : ByteArray),
-    (∀ p, decode c none bs = .ok p →
+/-- Consistency invariant linking unbounded and output-capped views of `env.decode` and the fixed
+`2^27`-byte baseline oracle `env.decodeZstdBaseline`, tying valid decoded streams to `hasCodecMagic`
+and `.corruptAfterLimit` prefixes to `hasCodecHeaderPrefix`. -/
+def Env.decodeConsistent (env : Env) : Prop :=
+  (∀ (c : Codec) (bs : ByteArray),
+    (∀ p, env.decode c none bs = .ok p →
       hasCodecMagic c bs = true ∧
-        ∀ cap, decode c (some cap) bs = if p.size ≤ cap then .ok p else .exceedsLimit) ∧
-    (decode c none bs = .corrupt →
+        ∀ cap, env.decode c (some cap) bs = if p.size ≤ cap then .ok p else .exceedsLimit) ∧
+    (env.decode c none bs = .corrupt →
       (∀ cap,
-        decode c (some cap) bs = .corrupt ∨
-          (decode c (some cap) bs = .corruptAfterLimit ∧
+        env.decode c (some cap) bs = .corrupt ∨
+          (env.decode c (some cap) bs = .corruptAfterLimit ∧
             hasCodecHeaderPrefix c bs = true ∧
-            ∀ cap', cap' ≤ cap → decode c (some cap') bs = .corruptAfterLimit)) ∧
-      ∃ bound, decode c (some bound) bs = .corrupt) ∧
-    decode c none bs ≠ .exceedsLimit ∧
-    decode c none bs ≠ .corruptAfterLimit
+            ∀ cap', cap' ≤ cap → env.decode c (some cap') bs = .corruptAfterLimit)) ∧
+      ∃ bound, env.decode c (some bound) bs = .corrupt) ∧
+    env.decode c none bs ≠ .exceedsLimit ∧
+    env.decode c none bs ≠ .corruptAfterLimit) ∧
+  (∀ bs : ByteArray,
+    match env.decodeZstdBaseline bs with
+    | .ok p => hasCodecMagic .zstd bs = true ∧ env.decode .zstd none bs = .ok p
+    | .corrupt => True
+    | .exceedsLimit | .corruptAfterLimit => False)
 
 /-- Operations modeled for `LeanSwe.Io.Compress`. -/
 inductive Op where
@@ -237,7 +253,8 @@ private def stepCompress (env : Env) (elapsedNs : Nat) (codec : Codec)
     | .ok comp =>
       hasCodecMagic codec comp &&
         opts.maxOutputBytes.all (comp.size ≤ ·) &&
-        env.decode codec none comp == .ok input
+        env.decode codec none comp == .ok input &&
+        (codec != .zstd || env.decodeZstdBaseline comp == .ok input)
     | .error .outputTooLarge =>
       match opts.maxOutputBytes with
       | some cap => cap < env.maxEncodedSize codec input.size

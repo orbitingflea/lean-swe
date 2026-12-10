@@ -633,9 +633,12 @@ private def verifyTraces (seed : UInt64) (wBefore wAfter : LeanSweProofs.World)
   if !unbounded.isEmpty then
     for (k, v) in (← batchDecode unbounded).toList do
       table := table.insert k v
+  let lookup (c : Codec) (cap : Option Nat) (bs : ByteArray) : DecodeOutcome :=
+    table.getD (codecTag c, capKey cap, bs) .corrupt
   let env : Env := {
     available := fun _ => true
-    decode := fun c cap bs => table.getD (codecTag c, capKey cap, bs) .corrupt
+    decode := lookup
+    decodeZstdBaseline := lookup .zstd none
     maxWorkNs := some normalMaxWorkNs
   }
   for tr in traces do
@@ -1003,6 +1006,12 @@ private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
   expectErr traces "zstd.window2GiBTwoBlock" (.decompress .zstd zWindow2GiBTwoBlock) .corruptData
   expectErr traces "zstd.8192PlusWindowOver128MiB"
     (.decompressWith .zstd { maxOutputBytes := some 64 } (z8192 ++ zOver128)) .corruptData
+  expectErr traces "zstd.8192PlusSingleSegOver128_4"
+    (.decompressWith .zstd { maxOutputBytes := some 64 } (z8192 ++ zSingleSegOver128_4)) .corruptData
+  expectErr traces "zstd.8192PlusSingleSegOver128_8"
+    (.decompressWith .zstd { maxOutputBytes := some 64 } (z8192 ++ zSingleSegOver128_8)) .corruptData
+  expectErr traces "zstd.8192PlusSingleSegHighBits8"
+    (.decompressWith .zstd { maxOutputBytes := some 64 } (z8192 ++ zSingleSegHighBits8)) .corruptData
   let xHiT1Res ← runProgram "/usr/bin/xz" "/bin/xz" #["-c", "-q", "-T1"] hi
   assertTrue "xz -c -q -T1 failed" (xHiT1Res.status == .exited 0 && 29 ≤ xHiT1Res.stdout.size)
   let xzTrunc29 := xHiT1Res.stdout.extract 0 29
@@ -1333,6 +1342,7 @@ private def checkProbeStep (label : String) (env : Env) (op : Op)
 private def unavailableEnv : Env := {
   available := fun _ => false
   decode := fun _ _ _ => .corrupt
+  decodeZstdBaseline := fun _ => .corrupt
   maxWorkNs := some 0
 }
 
@@ -1392,6 +1402,7 @@ def probeMain (args : List String) : IO UInt32 := do
     let timeoutEnv : Env := {
       available := fun _ => true
       decode := fun _ _ _ => .corrupt
+      decodeZstdBaseline := fun _ => .corrupt
       maxWorkNs := some 2_000_000_000
     }
     checkProbeStep "ns.timeout.gzip.comp" timeoutEnv
@@ -1408,6 +1419,7 @@ def probeMain (args : List String) : IO UInt32 := do
     let envFail : Env := {
       available := fun _ => true
       decode := fun _ _ _ => .ok hi
+      decodeZstdBaseline := fun _ => .ok hi
       hostFailure := true
     }
     let envStrict : Env := { envFail with hostFailure := false }
