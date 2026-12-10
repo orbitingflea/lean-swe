@@ -78,6 +78,10 @@
       "deps": [],
       "external_boundary": false
     },
+    "LeanSwe.Pure.Toml": {
+      "deps": ["LeanSwe.Pure.NumParse"],
+      "external_boundary": false
+    },
     "LeanSwe.Pure.Uuid": {
       "deps": [],
       "external_boundary": false
