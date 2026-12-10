@@ -60,7 +60,7 @@ def State.isValid (s : State) : Bool :=
     segsBounded s.world.fs.nodes && segsBounded s.host.others
 
 structure ActionTrace (α ε : Type) where
-  called : Bool
+  calls : Nat
   arg? : Option ByteArray
   pre? : Option State
   post : State
@@ -354,7 +354,7 @@ private def stepWithTempDir {α ε : Type} [BEq α] [BEq ε] (s : State)
     (path : ByteArray) (expected : Except ε α)
     (post? : Option (World × Fs.Model.HostMeta)) : Option State := do
   let sCreated ← stepCreate (α := Unit) (ε := Unit) s root? dirPrefix (.created path) none
-  guard trace.called
+  guard (trace.calls == 1)
   guard (trace.arg? == some path)
   let some pre := trace.pre? | none
   guard (stateEq pre sCreated)
@@ -381,7 +381,7 @@ def step {α ε : Type} [BEq α] [BEq ε] (s : State) (op : Op α ε) (out : Out
   | .withTempDir root? dirPrefix trace =>
     match out with
     | .err e =>
-      guard (!trace.called && trace.arg?.isNone && trace.pre?.isNone &&
+      guard (trace.calls == 0 && trace.arg?.isNone && trace.pre?.isNone &&
         trace.result?.isNone && stateEq trace.post s)
       stepCreate (α := Unit) (ε := Unit) s root? dirPrefix (.err e) post?
     | .bracketOk path value => stepWithTempDir s root? dirPrefix trace path (.ok value) post?
