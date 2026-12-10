@@ -35,6 +35,10 @@
       "deps": [],
       "external_boundary": false
     },
+    "LeanSwe.Pure.CmdLine": {
+      "deps": [],
+      "external_boundary": false
+    },
     "LeanSwe.Pure.CryptoHash": {
       "deps": [],
       "external_boundary": false
