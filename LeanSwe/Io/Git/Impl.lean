@@ -763,18 +763,34 @@ private def hasQuotedOidAfter (msg sep : ByteArray) : Bool :=
     tail.size ≥ 2 && endsWithAsciiLower tail "'".toUTF8 &&
       noSpaceColonOrNl (tail.extract 0 (tail.size - 1))
 
+private def isRefExistsCollision (line : ByteArray) : Bool :=
+  let refsPfx := "refs/".toUTF8
+  let sep := "' exists; cannot create '".toUTF8
+  startsWithAsciiLower line "'".toUTF8 && endsWithAsciiLower line "'".toUTF8 &&
+    match findFirstAsciiLower? line sep with
+    | some idx =>
+      let r1 := line.extract 1 idx
+      let r2 := line.extract (idx + sep.size) (line.size - 1)
+      idx > 1 && idx + sep.size + 1 < line.size &&
+        startsWithAsciiLower r1 refsPfx && startsWithAsciiLower r2 refsPfx &&
+        r1.size > refsPfx.size && r2.size > refsPfx.size &&
+        noSpaceColonOrNl r1 && noSpaceColonOrNl r2
+    | none => false
+
 private def isRefPrefixCollision (line : ByteArray) : Bool :=
   let pfx := "cannot lock ref '".toUTF8
-  let sep1 := "': '".toUTF8
-  let sep2 := "' exists; cannot create '".toUTF8
-  startsWithAsciiLower line pfx && endsWithAsciiLower line "'".toUTF8 &&
-    match findFirstAsciiLower? line sep1, findFirstAsciiLower? line sep2 with
-    | some i1, some i2 =>
-      i1 > pfx.size && i2 > i1 + sep1.size && i2 + sep2.size + 1 < line.size &&
-        noSpaceColonOrNl (line.extract pfx.size i1) &&
-        noSpaceColonOrNl (line.extract (i1 + sep1.size) i2) &&
-        noSpaceColonOrNl (line.extract (i2 + sep2.size) (line.size - 1))
-    | _, _ => false
+  let body :=
+    if startsWithAsciiLower line pfx then
+      match findFirstAsciiLower? line cannotChangeSep with
+      | some idx =>
+        if idx > pfx.size && noSpaceColonOrNl (line.extract pfx.size idx) then
+          some (line.extract (idx + cannotChangeSep.size) line.size)
+        else
+          none
+      | none => none
+    else
+      some line
+  body.any isRefExistsCollision
 
 private def notRepoPrefixes : Array ByteArray :=
   #[

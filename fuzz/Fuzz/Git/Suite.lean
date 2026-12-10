@@ -1271,6 +1271,48 @@ private def runDirectedRegressions (root : ByteArray) (mainBr : RefName) : IO Un
     (switch pruneRepo (.create ⟨"main/sub"⟩ (some pruneEmptyCid.hex) true) true)
     (.switch pruneRepo (.create ⟨"main/sub"⟩ (some pruneEmptyCid.hex) true) true {}) Outcome.unit
   expectErr "switch --force -C ref-prefix collision leaves worktree clean" .alreadyExists resSwCol
+  let packRepo := joinStr root "pack-repo"
+  let packCd := defaultCd packRepo false
+  expectOk "init packRepo" (← init packRepo false (some mainBr))
+  let packCid ← expectOk "commit packRepo" (← commit packRepo (mkIdent "pack base" true))
+  expectOk "createBranch pack pp/good" (← createBranch packRepo ⟨"pp/good"⟩)
+  expectOk "createBranch pack pp'q/good" (← createBranch packRepo ⟨"pp'q/good"⟩)
+  discard <| runRawGit packRepo #["pack-refs", "--all", "--prune"]
+  let wPack ← snapshotWorld #[packCd] #[]
+  for colBr in #[({ raw := "pp" } : RefName), { raw := "pp'q" }, { raw := "main/sub" }] do
+    for force in #[false, true] do
+      let (resCb, _) ← stepObserved s!"packed createBranch {colBr.raw} force={force}" #[packCd] #[] wPack
+        (createBranch packRepo colBr none force)
+        (.createBranch packRepo colBr none force {}) Outcome.unit
+      expectErr s!"packed createBranch {colBr.raw} force={force}" .alreadyExists resCb
+      let (resSw, _) ← stepObserved s!"packed switch create {colBr.raw} reset={force}" #[packCd] #[] wPack
+        (switch packRepo (.create colBr none force))
+        (.switch packRepo (.create colBr none force) false {}) Outcome.unit
+      expectErr s!"packed switch create {colBr.raw} reset={force}" .alreadyExists resSw
+    let wtOpts : WorktreeAddOptions := {
+      path := joinStr root s!"pack-wt-{colBr.raw.replace "/" "-"}"
+      newBranch? := some colBr
+    }
+    let (resWt, _) ← stepObserved s!"packed worktreeAdd {colBr.raw}" #[packCd] #[] wPack
+      (worktreeAdd packRepo wtOpts) (.worktreeAdd packRepo wtOpts {}) Outcome.unit
+    expectErr s!"packed worktreeAdd {colBr.raw}" .alreadyExists resWt
+  let packUnb := joinStr root "pack-unborn"
+  let packUnbSide := joinStr root "pack-unborn-side"
+  expectOk "init packUnb" (← init packUnb false (some ⟨"pp"⟩))
+  expectOk "worktreeAdd packUnbSide"
+    (← worktreeAdd packUnb { path := packUnbSide, newBranch? := some ⟨"pp/good"⟩ })
+  discard <| expectOk "commit packUnbSide" (← commit packUnbSide (mkIdent "pack side" true))
+  discard <| runRawGit packUnb #["pack-refs", "--all", "--prune"]
+  expectErr "packed commit unborn pp" .alreadyExists
+    (← commit packUnb (mkIdent "pack unborn" true))
+  check ((← headState packUnb) == .ok (.attached ⟨"pp"⟩ none))
+    "packed commit unborn pp leaves HEAD unborn"
+  writeBytes (joinStr packRepo ".git/refs/heads/baz/bad\nfatal: not a git repository")
+    (packCid.hex ++ "\n").toUTF8
+  expectErr "packed createBranch newline collision stays commandFailed" .commandFailed
+    (← createBranch packRepo ⟨"baz"⟩)
+  expectErr "packed worktreeAdd newline collision stays commandFailed" .commandFailed
+    (← worktreeAdd packRepo { path := joinStr root "pack-wt-baz", newBranch? := some ⟨"baz"⟩ })
 
 private def runDirectedTail (root repo mainCd nonEmptyDir binRel : ByteArray) (mainBr : RefName)
     (c1 c2 : CommitId) (cds others : Array ByteArray) (w0 : WorldState) : IO Unit := do
