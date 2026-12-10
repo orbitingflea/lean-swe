@@ -16,16 +16,15 @@ risks unsynchronized data races). It validates before reading randomness or invo
 free of trailing `'/'`, `"//"`, `"."`, `".."`, and segments longer than `255` bytes) and that
 `dirPrefix` contains no `0x00` or `'/'` byte. It guarantees accepting valid prefixes up to `223`
 bytes when `(if root == "/" then 0 else root.size) + 1 + dirPrefix.size + 32 < 4096`, and rejects
-prefixes that leave fewer than `12` bytes of suffix room (`dirPrefix.size > 243` or
-`(if root == "/" then 0 else root.size) + 1 + dirPrefix.size + 12 >= 4096`). This connector
+prefixes that leave zero room for a suffix (`dirPrefix.size >= 255` or
+`(if root == "/" then 0 else root.size) + 1 + dirPrefix.size + 1 >= 4096`). This implementation
 enforces the `223`-byte and `32`-byte-room bounds directly, returning `.error .invalidInput` with
 unchanged state on rejection. Each attempt draws `16` kernel random bytes from
 `LeanSwe.Io.Random.randomBytes`, encodes them as `32` lowercase ASCII hex bytes (`0-9a-f`), and
 invokes `mkdir(2)` atomically with mode `0o700`, producing mode
 `(0o700 & ~umask) | (parentMode & 0o2000)` with no permissive window. Only `.error .alreadyExists`
-is retried, up to `16` total attempts on `EEXIST`. Under a healthy kernel entropy pool (`16` random
-bytes per attempt, up to `16` total attempts), collision exhaustion is an out-of-model entropy
-failure that returns `.error .alreadyExists` only if all `16` attempts collide.
+is retried, up to `16` total attempts on `EEXIST`, returning `.error .alreadyExists` only if all
+`16` attempts collide.
 
 `removeTree` requires a canonical non-root absolute path (rejecting `"/"` and invalid paths with
 `.error .invalidInput` and unchanged state). It opens the parent directory handle up front
@@ -37,18 +36,18 @@ directly via `unlinkat(2)`. Directories are removed iteratively using descriptor
 `AT_SYMLINK_NOFOLLOW`, and `unlinkat(2)`) without following symbolic links at `path` or any
 descendant. Each directory first attempts `unlinkat(..., AT_REMOVEDIR)` before opening, so empty
 unreadable directories are removed when parent deletion checks allow it and mount points fail
-immediately without removing or descending into their contents. Concurrently open directory
-descriptors are bounded regardless of tree depth by capping active `DIR` streams at `64` and
-evicting older open streams if `openat(2)` hits `EMFILE` or `ENFILE` (temporarily dropping to zero
-active streams if needed and reopening evicted ancestors with `O_NOFOLLOW` from the pinned parent
-handle using at most two transient descriptors), so deep trees both below and above `4096` raw path
-bytes do not fail with `EMFILE` when at least three free file descriptors remain available (subject
-to host memory limits). Precondition: no concurrent mutation of the traversed filesystem tree by
-other actors or threads. If a mapped filesystem error occurs mid-traversal, `removeTree` returns
-`.error e` and entries removed earlier remain deleted. Unmapped kernel or host errors (including
-`EMFILE` when even that constant minimum cannot be opened, persistent `ENFILE`, and `ENOMEM`),
-`fdopendir(3)` failures, and post-`open` `readdir(3)` failures throw `IO.Error`, also leaving
-earlier deletions removed.
+immediately without removing or descending into their contents. Concurrently open directory descriptors stay within available host descriptors regardless of tree
+depth by evicting the oldest open frame lazily only when `openat(2)` fails with `EMFILE` or
+`ENFILE` and reopening evicted ancestors with `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+cached in the traversal stack from the deepest open ancestor or the pinned parent handle (evicting
+even the active directory stream when needed during unwind), so deep trees both below and above
+`4096` raw path bytes do not fail with `EMFILE` when at least three free file descriptors remain
+available (subject to host memory limits). Precondition: no concurrent mutation of the traversed
+filesystem tree by other actors or threads. If a mapped filesystem error occurs mid-traversal,
+`removeTree` returns `.error e` and entries removed earlier remain deleted. Unmapped kernel or host
+errors (including `EMFILE` when fewer than three free file descriptors remain available, persistent
+`ENFILE`, and `ENOMEM`), `fdopendir(3)` failures, and post-`open` `readdir(3)` failures throw
+`IO.Error`, also leaving earlier deletions removed.
 
 `withTempDir` calls `createTempDir root? dirPrefix` and shares its no-in-process-`environ`-mutation
 precondition when `root?` is `none`. On `.error e`, it returns `.error e` without calling `action`.

@@ -889,26 +889,75 @@ private def runNsMultiUid (nsRoot : ByteArray) : IO UInt32 := do
   discard <| runUnprivDirected "ns.mu.unpriv" unpriv s
   pure 0
 
+private def cLocaleEnv : Array (String × Option String) :=
+  #[("LC_ALL", some "C"), ("LANGUAGE", none)]
+
+private def fmtProcOut (out : IO.Process.Output) : String :=
+  let parts := [out.stderr.trimAscii.toString, out.stdout.trimAscii.toString].filter (!·.isEmpty)
+  if parts.isEmpty then "(no output)" else " ".intercalate parts
+
+private def softLimitForFreeFds (freeSlots : Nat) : IO Nat := do
+  assertTrue "nofile.freeSlots" (freeSlots >= 2)
+  let entries ← System.FilePath.readDir "/proc/self/fd"
+  let used := entries.foldl (init := ({} : Std.HashSet Nat)) fun acc ent =>
+    match ent.fileName.toNat? with
+    | some fd => acc.insert fd
+    | none => acc
+  let rec go (fd rem fuel : Nat) : Nat :=
+    match fuel with
+    | 0 => fd
+    | fuel' + 1 =>
+      if used.contains fd then go (fd + 1) rem fuel'
+      else if rem <= 1 then fd + 1
+      else go (fd + 1) (rem - 1) fuel'
+  pure (go 0 (freeSlots - 1) (used.size + freeSlots + 1))
+
+private def runNofileProbe (targetStr freeStr mode : String) : IO UInt32 := do
+  let some freeSlots := freeStr.toNat?
+    | throw (IO.userError s!"invalid free fd count: {freeStr}")
+  let expectOk ← match mode with
+    | "ok" => pure true
+    | "emfile" => pure false
+    | _ => throw (IO.userError s!"invalid nofile probe mode: {mode}")
+  let soft ← softLimitForFreeFds freeSlots
+  let pid ← IO.Process.getPID
+  let lim ← IO.Process.output {
+    cmd := "/usr/bin/prlimit"
+    args := #["--pid", toString pid, s!"--nofile={soft}:"]
+    env := cLocaleEnv
+  }
+  if lim.exitCode != 0 then
+    throw (IO.userError s!"prlimit failed exit={lim.exitCode}: {fmtProcOut lim}")
+  let res ← try
+    pure (Except.ok (← removeTree (b targetStr)))
+  catch e =>
+    pure (Except.error e)
+  match expectOk, res with
+  | true, .ok (.ok ()) => pure 0
+  | true, .ok (.error e) =>
+    throw (IO.userError s!"nofile free={freeSlots} returned fs error {repr e}")
+  | true, .error e =>
+    throw (IO.userError s!"nofile free={freeSlots} threw {e}")
+  | false, .error (.resourceExhausted ..) => pure 0
+  | false, .error e =>
+    throw (IO.userError s!"nofile free={freeSlots} threw unexpected io error: {e}")
+  | false, .ok out =>
+    throw (IO.userError s!"nofile free={freeSlots} unexpectedly returned {repr out}")
+
 def probeMain (args : List String) : IO UInt32 :=
   match args with
   | ["ping"] => pure 0
   | ["mount", rootStr] => runNsMount (b rootStr)
   | ["multiuid", rootStr] => runNsMultiUid (b rootStr)
+  | ["nofile", targetStr, freeStr, mode] => runNofileProbe targetStr freeStr mode
   | [_, idxStr] => runEnvProbe idxStr
   | _ => throw (IO.userError s!"unexpected tempdir probe args: {repr args}")
-
-private def cLocaleEnv : Array (String × Option String) :=
-  #[("LC_ALL", some "C"), ("LANGUAGE", none)]
 
 private def requireNsFlag : IO Bool := do
   match ← IO.getEnv "LEANSWE_FS_REQUIRE_NS" with
   | none | some "" | some "0" => pure false
   | some "1" => pure true
   | some v => throw (IO.userError s!"invalid LEANSWE_FS_REQUIRE_NS value: {v}")
-
-private def fmtProcOut (out : IO.Process.Output) : String :=
-  let parts := [out.stderr.trimAscii.toString, out.stdout.trimAscii.toString].filter (!·.isEmpty)
-  if parts.isEmpty then "(no output)" else " ".intercalate parts
 
 private def pingSkipReason? (allowSubid : Bool) (out : IO.Process.Output) : Option String :=
   let skippable := out.exitCode == 1 ||
@@ -1165,6 +1214,45 @@ private def runRandom (sandbox : ByteArray) (seed : UInt64) (steps : Nat) (s0 : 
   for dir in live do
     s ← doRemoveOk "rand.drain" s dir
 
+private def buildRawChain (top : ByteArray) (depth : Nat) : IO Unit := do
+  let origCwd ← match ← cwd with
+    | .ok p => pure p
+    | .error e => throw (IO.userError s!"nofile.cwd failed: {repr e}")
+  assertTrue "nofile.mkdir.top" ((← mkdir top) matches .ok ())
+  try
+    assertTrue "nofile.cd.top" (← rawChdir top)
+    for i in [:depth] do
+      IO.FS.createDir "d"
+      assertTrue s!"nofile.cd[{i}]" (← rawChdir (b "d"))
+    IO.FS.writeBinFile "f" (b "x")
+  finally
+    discard <| rawChdir origCwd
+
+private def runNofileProbes (sandbox : ByteArray) : IO Unit := do
+  let probe := ((← IO.appDir) / "leanswe-tempdir-probe").toString
+  let cases : List (String × Nat × Nat × String) := [
+    ("nf_40_5", 40, 5, "ok"),
+    ("nf_20_3", 20, 3, "ok"),
+    ("nf_20_2", 20, 2, "emfile")
+  ]
+  for (label, depth, freeSlots, mode) in cases do
+    let target := join sandbox (b label)
+    let some targetStr := String.fromUTF8? target
+      | throw (IO.userError s!"nofile.{label}: non-UTF-8 sandbox path")
+    buildRawChain target depth
+    try
+      let out ← IO.Process.output {
+        cmd := probe
+        args := #["nofile", targetStr, toString freeSlots, mode]
+        env := cLocaleEnv
+      }
+      if out.exitCode != 0 then
+        throw (IO.userError s!"nofile.{label} failed exit={out.exitCode}: {fmtProcOut out}")
+      if mode == "ok" then
+        assertAbsent s!"nofile.{label}.gone" target
+    finally
+      try discard (removeTree target) catch _ => pure ()
+
 private def runTempDir (seed : UInt64) (steps : Nat) : IO Unit := do
   let requireNs ← requireNsFlag
   let origUmask ← rawSetUmask 0o022
@@ -1174,6 +1262,7 @@ private def runTempDir (seed : UInt64) (steps : Nat) : IO Unit := do
     let s ← runDirected sandbox (euid == 0)
     runRandom sandbox seed steps s
     runEnvProbes sandbox seed
+    runNofileProbes sandbox
   finally
     discard <| rawSetUmask origUmask
     rawRmtree sandbox
