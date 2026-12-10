@@ -29,6 +29,13 @@ Execution defaults and environment semantics:
 - If no entry in `mounts` targets `"/tmp"`, an implicit writable ephemeral `scratch` `tmpfs` (mode
   `1777`) is added at `"/tmp"`. Effective mounts are applied in stable shallowest-first `boxPath`
   segment-depth order.
+- For every effective mount whose deepest proper ancestor mount is a `.readWrite` host-backed mount
+  two or more `boxPath` segments shallower, each strict intermediate directory between them is also
+  bind-mounted read-write onto itself (deduplicated, in shallowest-first order). These self-bind
+  pins appear in `/proc/self/mountinfo`, leave sibling entries inside those directories writable,
+  reject renames, replacements, or removals of the pinned directories themselves with `EBUSY` so the
+  nested mount cannot be relocated, and cause cross-mount renames or hard links across a pinned
+  directory boundary to fail with `EXDEV`.
 - `cwd` defaults to `"/tmp"` when `none`.
 - `/usr/bin/bwrap` itself is executed with `cwd = some "/"` and an empty host environment
   (`env = some #[]`) in addition to `--clearenv`, so host environment variables never reach the

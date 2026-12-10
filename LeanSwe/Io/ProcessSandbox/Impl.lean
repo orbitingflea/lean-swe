@@ -168,6 +168,9 @@ def deepestCoveringMount (mounts : List ValidMount) (targetSegs : List ByteArray
     Option ValidMount :=
   deepestMatch false mounts targetSegs
 
+private def sortMountsByDepth (mounts : List ValidMount) : List ValidMount :=
+  mounts.mergeSort (fun a b => a.boxSegs.length ≤ b.boxSegs.length)
+
 def validateSpec (spec : BoxSpec) : Option ValidSpec :=
   if !isValidProgram spec.program then none
   else if spec.args.toList.any (hasByte · 0) then none
@@ -182,7 +185,7 @@ def validateSpec (spec : BoxSpec) : Option ValidSpec :=
       let withTmp :=
         if parsedMounts.any (fun m => m.boxSegs == [tmpSeg]) then parsedMounts
         else { mount := .scratch tmpPath, hostSegs? := none, boxSegs := [tmpSeg] } :: parsedMounts
-      let sortedMounts := withTmp.mergeSort (fun a b => a.boxSegs.length ≤ b.boxSegs.length)
+      let sortedMounts := sortMountsByDepth withTmp
       let deduped := dedupEnvLastWins spec.env.toList
       let cleanEnv :=
         if deduped.any (fun kv => kv.1 == pathKey) then deduped
@@ -252,8 +255,44 @@ def mkProbeRequest (presetArgs : List ByteArray) : RunSpec :=
     maxOutputBytes := some probeMaxOutputBytes
     timeoutMs := some probeTimeoutMs }
 
+private def addAncestorPins (seen : Std.HashSet (List ByteArray)) (acc : List ValidMount)
+    (hostBase boxBase : List ByteArray) :
+    List ByteArray → Std.HashSet (List ByteArray) × List ValidMount
+  | [] | [_] => (seen, acc)
+  | seg :: rest =>
+    let nextHost := hostBase ++ [seg]
+    let nextBox := boxBase ++ [seg]
+    let (seen', acc') :=
+      if seen.contains nextBox then
+        (seen, acc)
+      else
+        let pin : ValidMount := {
+          mount := .readWrite (formatAbsSegs nextHost) (formatAbsSegs nextBox)
+          hostSegs? := some nextHost
+          boxSegs := nextBox
+        }
+        (seen.insert nextBox, pin :: acc)
+    addAncestorPins seen' acc' nextHost nextBox rest
+
+-- Bind each intermediate directory strictly under a writable host mount onto itself so Linux
+-- rejects guest renames or removals (`EBUSY`) that would relocate a deeper nested mount.
+private def withPinnedAncestors (sorted : List ValidMount) : List ValidMount :=
+  let initSeen := sorted.foldl (init := ({} : Std.HashSet (List ByteArray)))
+    fun s m => s.insert m.boxSegs
+  let (_, pinsRev) := sorted.foldl (init := (initSeen, ([] : List ValidMount)))
+    fun (seen, acc) m =>
+      match deepestProperAncestor sorted m.boxSegs with
+      | some parent =>
+        match parent.mount, parent.hostSegs? with
+        | .readWrite _ _, some phpSegs =>
+          addAncestorPins seen acc phpSegs parent.boxSegs (m.boxSegs.drop parent.boxSegs.length)
+        | _, _ => (seen, acc)
+      | none => (seen, acc)
+  if pinsRev.isEmpty then sorted
+  else sortMountsByDepth (sorted ++ pinsRev.reverse)
+
 def mkBwrapRequest (presetArgs : List ByteArray) (valid : ValidSpec) : RunSpec :=
-  let mountArgs := valid.mounts.flatMap (fun m => mountFlags m.mount)
+  let mountArgs := (withPinnedAncestors valid.mounts).flatMap (fun m => mountFlags m.mount)
   let args :=
     presetArgs ++
       [flag "--proc", flag "/proc", flag "--dev", flag "/dev"] ++

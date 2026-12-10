@@ -243,15 +243,92 @@ private def parseGuestMounts (tag : String) (origin : HostMountOrigin) (raw : By
     out := out.push { boxPath := b mp, backing }
   pure out
 
-private def parseGuestObservation (tag : String) (origin : HostMountOrigin) (raw : ByteArray)
-    (network : NetworkMode) (writes : Array (ByteArray × Option HostEntry))
-    (skipShellVars : Bool := false) : IO GuestObservation := do
+private def assertMountSetEq (tag : String) (expected actual : Array VisibleMount) : IO Unit := do
+  let exp := expected.toList
+  let act := actual.toList
+  let rec allDistinct : List VisibleMount → Bool
+    | [] => true
+    | m :: ms => !ms.contains m && allDistinct ms
+  let ok := act.length == exp.length && allDistinct act && exp.all act.contains
+  assertTrue tag ok
+
+private def isPrefixOfSegs : List ByteArray → List ByteArray → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | x :: xs, y :: ys => x == y && isPrefixOfSegs xs ys
+
+private def mountBoxPathOf : SandboxMount → ByteArray
+  | .readOnly _ bp | .readWrite _ bp | .scratch bp => bp
+
+private def deepestProperAncestorMount (mounts : List SandboxMount) (boxSegs : List ByteArray) :
+    Option (SandboxMount × List ByteArray) :=
+  mounts.foldl (init := none) fun best m =>
+    match parseCanonicalAbsPath (mountBoxPathOf m) with
+    | none => best
+    | some pSegs =>
+      if pSegs.length < boxSegs.length && isPrefixOfSegs pSegs boxSegs then
+        match best with
+        | none => some (m, pSegs)
+        | some (_, bestSegs) => if pSegs.length ≥ bestSegs.length then some (m, pSegs) else best
+      else
+        best
+
+private def expectedAncestorPins (mounts : List SandboxMount) : List VisibleMount :=
+  let rec addPins (acc : List VisibleMount) (hostBase boxBase : List ByteArray) :
+      List ByteArray → List VisibleMount
+    | [] | [_] => acc
+    | seg :: rest =>
+      let nextHost := hostBase ++ [seg]
+      let nextBox := boxBase ++ [seg]
+      let pin : VisibleMount := {
+        boxPath := formatAbsSegs nextBox
+        backing := .host (formatAbsSegs nextHost) .readWrite
+      }
+      let acc' := if acc.contains pin then acc else acc ++ [pin]
+      addPins acc' nextHost nextBox rest
+  mounts.foldl (init := []) fun acc m =>
+    match parseCanonicalAbsPath (mountBoxPathOf m) with
+    | none => acc
+    | some bSegs =>
+      match deepestProperAncestorMount mounts bSegs with
+      | some (.readWrite php _, pbpSegs) =>
+        match parseCanonicalAbsPath php with
+        | some phpSegs => addPins acc phpSegs pbpSegs (bSegs.drop pbpSegs.length)
+        | none => acc
+      | _ => acc
+
+private def eraseFirst {α : Type} [BEq α] (x : α) : List α → Option (List α)
+  | [] => none
+  | y :: ys => if x == y then some ys else (eraseFirst x ys).map (y :: ·)
+
+private def stripAncestorPins (tag : String) (pins : List VisibleMount)
+    (mounts : Array VisibleMount) : IO (Array VisibleMount) := do
+  let mut rem := pins
+  let mut out : Array VisibleMount := #[]
+  for m in mounts do
+    match eraseFirst m rem with
+    | some rem' => rem := rem'
+    | none => out := out.push m
+  if !rem.isEmpty then
+    fail s!"{tag}: missing expected ancestor pin mounts"
+  pure out
+
+private def parseGuestObservationWithRaw (tag : String) (origin : HostMountOrigin)
+    (spec : BoxSpec) (raw : ByteArray) (network : NetworkMode)
+    (writes : Array (ByteArray × Option HostEntry)) (skipShellVars : Bool := false) :
+    IO (GuestObservation × Array VisibleMount) := do
   let some sep1 := findByte raw 0x00 0 | fail s!"{tag}: missing cwd terminator"
   let some sep2 := findByte raw 0x00 (sep1 + 1) | fail s!"{tag}: missing mountinfo terminator"
   let cwdObs := raw.extract 0 sep1
-  let mountsObs ← parseGuestMounts tag origin (raw.extract (sep1 + 1) sep2)
+  let rawMounts ← parseGuestMounts tag origin (raw.extract (sep1 + 1) sep2)
+  let mountsObs ← stripAncestorPins tag (expectedAncestorPins (effectiveMounts spec)) rawMounts
   let envObs ← parseEnv tag (raw.extract (sep2 + 1) raw.size) skipShellVars
-  pure { env := envObs, cwd := cwdObs, mounts := mountsObs, network, writes }
+  pure ({ env := envObs, cwd := cwdObs, mounts := mountsObs, network, writes }, rawMounts)
+
+private def parseGuestObservation (tag : String) (origin : HostMountOrigin) (spec : BoxSpec)
+    (raw : ByteArray) (network : NetworkMode) (writes : Array (ByteArray × Option HostEntry))
+    (skipShellVars : Bool := false) : IO GuestObservation :=
+  Prod.fst <$> parseGuestObservationWithRaw tag origin spec raw network writes skipShellVars
 
 private def checkStep (tag : String) (env : Env) (w : WorldState) (op : Op) (out : Outcome)
     (w' : WorldState) : IO Unit := do
@@ -507,7 +584,7 @@ private def checkIsolationDirected (root : ByteArray) (origin : HostMountOrigin)
   let createdHost := join rwDir (b "created.txt")
   let nestedHost := join innerRwDir (b "nested.txt")
   let res ← runChecked "isolation-mounts" root { available := true } spec fun r _ => do
-    let obs ← parseGuestObservation "isolation-mounts" origin r.stdout .closed
+    let obs ← parseGuestObservation "isolation-mounts" origin spec r.stdout .closed
       #[(createdHost, some (.file (b "persisted"))),
         (nestedHost, some (.file (b "nested-ok")))]
     pure (some obs)
@@ -540,7 +617,7 @@ private def checkIsolationDirected (root : ByteArray) (origin : HostMountOrigin)
     mounts := #[.readWrite rwDir (b "/rw")]
   }
   let cwdSymRes ← runChecked "cwd-symlink" root { available := true } cwdSymSpec fun r _ => do
-    let obs ← parseGuestObservation "cwd-symlink" origin r.stdout .closed #[]
+    let obs ← parseGuestObservation "cwd-symlink" origin cwdSymSpec r.stdout .closed #[]
     assertTrue "cwd-symlink-physical" (obs.cwd == b "/rw/cwd_real")
     assertTrue "cwd-symlink-pwd"
       (obs.env.any fun kv => kv.1 == b "PWD" && kv.2 == b "/rw/cwd_link")
@@ -561,7 +638,7 @@ private def checkIsolationDirected (root : ByteArray) (origin : HostMountOrigin)
         cwd := some (b presetCwd)
       }
       let presetRes ← runChecked s!"cwd-preset-{presetCwd}" root { available := true } presetSpec
-        fun r _ => some <$> parseGuestObservation s!"cwd-preset-{presetCwd}" origin r.stdout .closed #[]
+        fun r _ => some <$> parseGuestObservation s!"cwd-preset-{presetCwd}" origin presetSpec r.stdout .closed #[]
       match presetRes with
       | .ok r =>
         assertTrue s!"cwd-preset-{presetCwd}-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
@@ -701,6 +778,212 @@ private def checkIsolationDirected (root : ByteArray) (origin : HostMountOrigin)
     finally
       let _ ← chmod locked 0o700
       let _ ← chmod lockedCwd 0o700
+
+private def mkDirs (paths : List ByteArray) : IO Unit := do
+  for p in paths do
+    IO.FS.createDirAll (String.fromUTF8! p)
+
+private def checkDeepNestedPinning (root : ByteArray) (origin : HostMountOrigin) : IO Unit := do
+  let c1 := join root (b "pin_case1")
+  let rw := join c1 (b "rw")
+  let roMnt := join rw (b "ro_a/ro_b/mnt")
+  let scMnt := join rw (b "sc_a/sc_b/sc")
+  let rwInner := join rw (b "rw_a/rw_b/inner")
+  let extRw := join c1 (b "ext_rw")
+  let fileDir := join rw (b "f_a/f_b")
+  let fileTarget := join fileDir (b "target.txt")
+  let overlayFile := join c1 (b "overlay.txt")
+  let swapDir := join rw (b "swap_dir")
+  mkDirs [roMnt, scMnt, rwInner, extRw, fileDir, swapDir]
+  mustFs "pin1 ro secret" (writeFile (join roMnt (b "secret.txt")) (b "ro-secret"))
+  mustFs "pin1 scratch under" (writeFile (join scMnt (b "under.txt")) (b "under-scratch"))
+  mustFs "pin1 rw hidden" (writeFile (join rwInner (b "hidden.txt")) (b "under-rw"))
+  mustFs "pin1 file target" (writeFile fileTarget (b "orig-file"))
+  mustFs "pin1 file overlay" (writeFile overlayFile (b "overlay-file"))
+
+  let script1 :=
+    "import ctypes, errno, os, pathlib, sys\n" ++
+    "def expect_err(fn, code, label):\n" ++
+    "    try:\n" ++
+    "        fn()\n" ++
+    "    except OSError as e:\n" ++
+    "        assert e.errno == code, (label, e.errno, code)\n" ++
+    "        return\n" ++
+    "    raise AssertionError(label + ': succeeded unexpectedly')\n" ++
+    "for p in ('/rw/ro_a', '/rw/ro_a/ro_b', '/rw/sc_a', '/rw/sc_a/sc_b',\n" ++
+    "          '/rw/rw_a', '/rw/rw_a/rw_b', '/rw/f_a', '/rw/f_a/f_b'):\n" ++
+    "    expect_err(lambda p=p: os.rename(p, p + '_moved'), errno.EBUSY, 'rename:' + p)\n" ++
+    "    expect_err(lambda p=p: os.rmdir(p), errno.EBUSY, 'rmdir:' + p)\n" ++
+    "    swap = os.path.join(os.path.dirname(p), '_swap')\n" ++
+    "    os.mkdir(swap)\n" ++
+    "    try:\n" ++
+    "        expect_err(lambda s=swap, p=p: os.replace(s, p), errno.EBUSY, 'replace:' + p)\n" ++
+    "    finally:\n" ++
+    "        os.rmdir(swap)\n" ++
+    "libc = ctypes.CDLL(None, use_errno=True)\n" ++
+    "if hasattr(libc, 'renameat2'):\n" ++
+    "    rc = libc.renameat2(-100, b'/rw/ro_a', -100, b'/rw/swap_dir', 2)\n" ++
+    "    assert rc == -1 and ctypes.get_errno() == errno.EBUSY, (rc, ctypes.get_errno())\n" ++
+    "for p in ('/rw/ro_a/ro_b/mnt', '/rw/sc_a/sc_b/sc', '/rw/rw_a/rw_b/inner', '/rw/f_a/f_b/target.txt'):\n" ++
+    "    expect_err(lambda p=p: os.rename(p, p + '_moved'), errno.EBUSY, 'leaf-rename:' + p)\n" ++
+    "expect_err(lambda: os.unlink('/rw/f_a/f_b/target.txt'), errno.EBUSY, 'leaf-unlink')\n" ++
+    "assert pathlib.Path('/rw/ro_a/ro_b/mnt/secret.txt').read_bytes() == b'ro-secret'\n" ++
+    "expect_err(lambda: open('/rw/ro_a/ro_b/mnt/x', 'wb'), errno.EROFS, 'ro-leaf-write')\n" ++
+    "assert not pathlib.Path('/rw/sc_a/sc_b/sc/under.txt').exists()\n" ++
+    "pathlib.Path('/rw/sc_a/sc_b/sc/tmp.txt').write_bytes(b'ephem')\n" ++
+    "assert not pathlib.Path('/rw/rw_a/rw_b/inner/hidden.txt').exists()\n" ++
+    "pathlib.Path('/rw/rw_a/rw_b/inner/out.txt').write_bytes(b'ext-out')\n" ++
+    "assert pathlib.Path('/rw/f_a/f_b/target.txt').read_bytes() == b'overlay-file'\n" ++
+    "expect_err(lambda: open('/rw/f_a/f_b/target.txt', 'wb'), errno.EROFS, 'file-leaf-write')\n" ++
+    "pathlib.Path('/rw/ro_a/sib.txt').write_bytes(b's1')\n" ++
+    "pathlib.Path('/rw/ro_a/ro_b/sib.txt').write_bytes(b's2')\n" ++
+    "pathlib.Path('/rw/f_a/f_b/sib.txt').write_bytes(b's3')\n" ++
+    "out = sys.stdout.buffer\n" ++
+    "out.write(os.getcwd().encode('utf-8', 'surrogateescape') + b'\\0')\n" ++
+    "out.write(pathlib.Path('/proc/self/mountinfo').read_bytes() + b'\\0')\n" ++
+    "for k, v in os.environb.items():\n" ++
+    "    out.write(k + b'=' + v + b'\\0')\n"
+  let spec1 : BoxSpec := {
+    program := b "/usr/bin/python3"
+    args := #[b "-c", b script1]
+    env := #[(b "PYTHONCOERCECLOCALE", b "0")]
+    mounts := #[
+      .readOnly roMnt (b "/rw/ro_a/ro_b/mnt"),
+      .scratch (b "/rw/sc_a/sc_b/sc"),
+      .readWrite extRw (b "/rw/rw_a/rw_b/inner"),
+      .readOnly overlayFile (b "/rw/f_a/f_b/target.txt"),
+      .readWrite rw (b "/rw")
+    ]
+  }
+  let expectedRaw1 : Array VisibleMount := #[
+    { boxPath := b "/tmp", backing := .scratch },
+    { boxPath := b "/rw", backing := .host rw .readWrite },
+    { boxPath := b "/rw/ro_a", backing := .host (join rw (b "ro_a")) .readWrite },
+    { boxPath := b "/rw/ro_a/ro_b", backing := .host (join rw (b "ro_a/ro_b")) .readWrite },
+    { boxPath := b "/rw/ro_a/ro_b/mnt", backing := .host roMnt .readOnly },
+    { boxPath := b "/rw/sc_a", backing := .host (join rw (b "sc_a")) .readWrite },
+    { boxPath := b "/rw/sc_a/sc_b", backing := .host (join rw (b "sc_a/sc_b")) .readWrite },
+    { boxPath := b "/rw/sc_a/sc_b/sc", backing := .scratch },
+    { boxPath := b "/rw/rw_a", backing := .host (join rw (b "rw_a")) .readWrite },
+    { boxPath := b "/rw/rw_a/rw_b", backing := .host (join rw (b "rw_a/rw_b")) .readWrite },
+    { boxPath := b "/rw/rw_a/rw_b/inner", backing := .host extRw .readWrite },
+    { boxPath := b "/rw/f_a", backing := .host (join rw (b "f_a")) .readWrite },
+    { boxPath := b "/rw/f_a/f_b", backing := .host (join rw (b "f_a/f_b")) .readWrite },
+    { boxPath := b "/rw/f_a/f_b/target.txt", backing := .host overlayFile .readOnly }
+  ]
+  let res1 ← runChecked "deep-nested-pins" root { available := true } spec1 fun r _ => do
+    assertTrue s!"deep-nested-pins-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
+      (r.outcome == .exited 0 && r.stderr.isEmpty)
+    let (obs, rawMounts) ← parseGuestObservationWithRaw "deep-nested-pins" origin spec1 r.stdout
+      .closed #[
+        (join extRw (b "out.txt"), some (.file (b "ext-out"))),
+        (join rw (b "ro_a/sib.txt"), some (.file (b "s1"))),
+        (join rw (b "ro_a/ro_b/sib.txt"), some (.file (b "s2"))),
+        (join fileDir (b "sib.txt"), some (.file (b "s3")))
+      ]
+    assertMountSetEq "deep-nested-pins-raw-mounts" expectedRaw1 rawMounts
+    pure (some obs)
+  assertTrue "deep-nested-pins-ok" (res1 matches .ok _)
+  assertTrue "pin1-ro-preserved"
+    ((← mustFs "read pin1 ro" (readFile (join roMnt (b "secret.txt")))) == b "ro-secret")
+  assertTrue "pin1-sc-preserved"
+    ((← mustFs "read pin1 sc" (readFile (join scMnt (b "under.txt")))) == b "under-scratch")
+  assertTrue "pin1-sc-ephem"
+    (exceptEq (← lstat (join scMnt (b "tmp.txt"))) (.error .notFound))
+  assertTrue "pin1-rw-preserved"
+    ((← mustFs "read pin1 rw" (readFile (join rwInner (b "hidden.txt")))) == b "under-rw")
+  assertTrue "pin1-file-preserved"
+    ((← mustFs "read pin1 file" (readFile fileTarget)) == b "orig-file")
+
+  let c2 := join root (b "pin_case2")
+  let rw2 := join c2 (b "rw")
+  let altRw := join c2 (b "alt_rw")
+  let sameRw := join rw2 (b "same_rw")
+  let expRo := join c2 (b "exp_ro")
+  let leaf1 := join c2 (b "leaf1")
+  let leaf2 := join c2 (b "leaf2")
+  mkDirs [
+    join rw2 (b "shared/mid/one"),
+    join rw2 (b "shared/mid/two"),
+    join rw2 (b "shared/three"),
+    join rw2 (b "exp_rw/sub"),
+    join altRw (b "sub/leaf"),
+    join sameRw (b "sub/sc"),
+    join rw2 (b "ro_wrap/mid"),
+    join expRo (b "inner/leaf"),
+    join rw2 (b "sc_wrap"),
+    leaf1,
+    leaf2
+  ]
+  let script2 :=
+    "import errno, os, pathlib, sys\n" ++
+    "def expect_err(fn, code, label):\n" ++
+    "    try:\n" ++
+    "        fn()\n" ++
+    "    except OSError as e:\n" ++
+    "        assert e.errno == code, (label, e.errno, code)\n" ++
+    "        return\n" ++
+    "    raise AssertionError(label + ': succeeded unexpectedly')\n" ++
+    "for p in ('/rw/shared', '/rw/shared/mid', '/rw/exp_rw', '/rw/exp_rw/sub',\n" ++
+    "          '/rw/same_rw', '/rw/same_rw/sub', '/rw/ro_wrap', '/rw/ro_wrap/mid'):\n" ++
+    "    expect_err(lambda p=p: os.rename(p, p + '_moved'), errno.EBUSY, 'rename:' + p)\n" ++
+    "expect_err(lambda: open('/rw/ro_wrap/mid/inner/nope.txt', 'wb'), errno.EROFS, 'ro-wrap-write')\n" ++
+    "expect_err(lambda: os.rename('/rw/ro_wrap/mid/inner', '/rw/ro_wrap/mid/moved'), errno.EROFS, 'ro-wrap-rename')\n" ++
+    "pathlib.Path('/rw/exp_rw/sub/sib.txt').write_bytes(b'alt-sib')\n" ++
+    "out = sys.stdout.buffer\n" ++
+    "out.write(os.getcwd().encode('utf-8', 'surrogateescape') + b'\\0')\n" ++
+    "out.write(pathlib.Path('/proc/self/mountinfo').read_bytes() + b'\\0')\n" ++
+    "for k, v in os.environb.items():\n" ++
+    "    out.write(k + b'=' + v + b'\\0')\n"
+  let spec2 : BoxSpec := {
+    program := b "/usr/bin/python3"
+    args := #[b "-c", b script2]
+    env := #[(b "PYTHONCOERCECLOCALE", b "0")]
+    mounts := #[
+      .readOnly leaf1 (b "/rw/shared/mid/one"),
+      .readOnly leaf2 (b "/rw/shared/mid/two"),
+      .scratch (b "/rw/shared/three"),
+      .readOnly leaf1 (b "/rw/exp_rw/sub/leaf"),
+      .readWrite altRw (b "/rw/exp_rw"),
+      .scratch (b "/rw/same_rw/sub/sc"),
+      .readWrite sameRw (b "/rw/same_rw"),
+      .readOnly leaf2 (b "/rw/ro_wrap/mid/inner/leaf"),
+      .readOnly expRo (b "/rw/ro_wrap/mid"),
+      .readOnly leaf1 (b "/rw/sc_wrap/inner/leaf"),
+      .scratch (b "/rw/sc_wrap"),
+      .readWrite rw2 (b "/rw")
+    ]
+  }
+  let expectedRaw2 : Array VisibleMount := #[
+    { boxPath := b "/tmp", backing := .scratch },
+    { boxPath := b "/rw", backing := .host rw2 .readWrite },
+    { boxPath := b "/rw/shared", backing := .host (join rw2 (b "shared")) .readWrite },
+    { boxPath := b "/rw/shared/mid", backing := .host (join rw2 (b "shared/mid")) .readWrite },
+    { boxPath := b "/rw/shared/mid/one", backing := .host leaf1 .readOnly },
+    { boxPath := b "/rw/shared/mid/two", backing := .host leaf2 .readOnly },
+    { boxPath := b "/rw/shared/three", backing := .scratch },
+    { boxPath := b "/rw/exp_rw", backing := .host altRw .readWrite },
+    { boxPath := b "/rw/exp_rw/sub", backing := .host (join altRw (b "sub")) .readWrite },
+    { boxPath := b "/rw/exp_rw/sub/leaf", backing := .host leaf1 .readOnly },
+    { boxPath := b "/rw/same_rw", backing := .host sameRw .readWrite },
+    { boxPath := b "/rw/same_rw/sub", backing := .host (join sameRw (b "sub")) .readWrite },
+    { boxPath := b "/rw/same_rw/sub/sc", backing := .scratch },
+    { boxPath := b "/rw/ro_wrap", backing := .host (join rw2 (b "ro_wrap")) .readWrite },
+    { boxPath := b "/rw/ro_wrap/mid", backing := .host expRo .readOnly },
+    { boxPath := b "/rw/ro_wrap/mid/inner/leaf", backing := .host leaf2 .readOnly },
+    { boxPath := b "/rw/sc_wrap", backing := .scratch },
+    { boxPath := b "/rw/sc_wrap/inner/leaf", backing := .host leaf1 .readOnly }
+  ]
+  let res2 ← runChecked "shared-and-explicit-ancestors" root { available := true } spec2 fun r _ => do
+    assertTrue s!"shared-and-explicit-ancestors-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
+      (r.outcome == .exited 0 && r.stderr.isEmpty)
+    let (obs, rawMounts) ← parseGuestObservationWithRaw "shared-and-explicit-ancestors" origin
+      spec2 r.stdout .closed #[(join altRw (b "sub/sib.txt"), some (.file (b "alt-sib")))]
+    assertMountSetEq "shared-and-explicit-ancestors-raw-mounts" expectedRaw2 rawMounts
+    pure (some obs)
+  assertTrue "shared-and-explicit-ancestors-ok" (res2 matches .ok _)
+  assertTrue "exp-rw-outer-untouched"
+    (exceptEq (← lstat (join rw2 (b "exp_rw/sub/sib.txt"))) (.error .notFound))
 
 private def checkStreamsExitAndLimits (root : ByteArray) : IO Unit := do
   for code in ([0, 42, 97, 98, 125, 126, 127] : List UInt8) do
@@ -915,7 +1198,7 @@ private def runRandomBox (stepIdx : Nat) (root : ByteArray) (origin : HostMountO
   }
   let outHost := join rwDir (b "out.txt")
   let res ← runChecked s!"rand-box-{stepIdx}" root { available := true } spec fun r _ => do
-    let obs ← parseGuestObservation s!"rand-box-{stepIdx}" origin r.stdout network
+    let obs ← parseGuestObservation s!"rand-box-{stepIdx}" origin spec r.stdout network
       #[(outHost, some (.file (b payload)))] true
     pure (some obs)
   match res with
@@ -1049,6 +1332,7 @@ private def runSuite (seed : UInt64) (steps : Nat) : IO Unit := do
     checkEnvProbe
     checkUnavailableProbe
     checkIsolationDirected dirRoot origin
+    checkDeepNestedPinning dirRoot origin
     checkStreamsExitAndLimits dirRoot
     checkLoopbackIsolation dirRoot
 
