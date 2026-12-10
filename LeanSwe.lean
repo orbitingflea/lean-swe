@@ -4,6 +4,7 @@ import LeanSwe.Io.EnvVars.Interface
 import LeanSwe.Io.Fs.Interface
 import LeanSwe.Io.Git.Interface
 import LeanSwe.Io.Process.Interface
+import LeanSwe.Io.ProcessSandbox.Interface
 import LeanSwe.Io.Random.Interface
 import LeanSwe.Io.SlotPool.Interface
 import LeanSwe.Io.Stdio.Interface

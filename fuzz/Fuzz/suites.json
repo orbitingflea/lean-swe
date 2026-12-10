@@ -6,6 +6,7 @@
     "fs": {},
     "git": {},
     "process": {},
+    "processsandbox": {},
     "random": {},
     "slotpool": {},
     "stdio": {},

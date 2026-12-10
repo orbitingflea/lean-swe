@@ -107,6 +107,10 @@ lean_exe «leanswe-process-rlimit» where
   root := `Fuzz.Process.RlimitProbe
   moreLinkArgs := rlimitWrapLinkArgs
 
+@[default_target]
+lean_exe «leanswe-processsandbox-probe» where
+  root := `Fuzz.ProcessSandbox.Probe
+
 target random_fuzz.o pkg : System.FilePath :=
   buildCObj pkg "random_fuzz.o" (pkg.dir / "Fuzz" / "Random" / "random_fuzz.c")
 
@@ -137,4 +141,4 @@ lean_exe «leanswe-tempdir-probe» where
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
   moreLinkArgs := rlimitWrapLinkArgs ++ #["-Wl,--wrap=getrandom"]
-  needs := #[«leanswe-compress-probe», «leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-slotpool-probe», «leanswe-stdio-probe», «leanswe-fs-probe», «leanswe-git-probe», «leanswe-tempdir-probe»]
+  needs := #[«leanswe-compress-probe», «leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-processsandbox-probe», «leanswe-slotpool-probe», «leanswe-stdio-probe», «leanswe-fs-probe», «leanswe-git-probe», «leanswe-tempdir-probe»]
