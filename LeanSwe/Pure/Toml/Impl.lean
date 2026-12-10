@@ -44,7 +44,7 @@ def checkControl (pos : Nat) : List Char → Option TomlError
     if isDisallowedControl c then some (mkErr .invalidControl pos)
     else checkControl (pos + 1) rest
 
-private def matchNewline (pos : Nat) : List Char → Option (List Char × Nat)
+def matchNewline (pos : Nat) : List Char → Option (List Char × Nat)
   | '\n' :: rest => some (rest, pos + 1)
   | '\r' :: '\n' :: rest => some (rest, pos + 2)
   | _ => none
@@ -53,19 +53,19 @@ def skipHorizWs (pos : Nat) : List Char → List Char × Nat
   | c :: rest => if isHorizWs c then skipHorizWs (pos + 1) rest else (c :: rest, pos)
   | [] => ([], pos)
 
-private def skipHorizAndNl (pos : Nat) : List Char → List Char × Nat
+def skipHorizAndNl (pos : Nat) : List Char → List Char × Nat
   | '\n' :: rest => skipHorizAndNl (pos + 1) rest
   | '\r' :: '\n' :: rest => skipHorizAndNl (pos + 2) rest
   | c :: rest => if isHorizWs c then skipHorizAndNl (pos + 1) rest else (c :: rest, pos)
   | [] => ([], pos)
 
-private def skipCommentBody (pos : Nat) : List Char → List Char × Nat
+def skipCommentBody (pos : Nat) : List Char → List Char × Nat
   | [] => ([], pos)
   | '\n' :: rest => ('\n' :: rest, pos)
   | '\r' :: rest => ('\r' :: rest, pos)
   | _ :: rest => skipCommentBody (pos + 1) rest
 
-private def skipHorizAndComment (pos : Nat) (cs : List Char) : List Char × Nat :=
+def skipHorizAndComment (pos : Nat) (cs : List Char) : List Char × Nat :=
   match skipHorizWs pos cs with
   | ('#' :: rest, p) => skipCommentBody (p + 1) rest
   | other => other
@@ -83,54 +83,74 @@ def skipTriviaNewlinesAux (inComment : Bool) (pos : Nat) : List Char → List Ch
 def skipTriviaNewlines (pos : Nat) (cs : List Char) : List Char × Nat :=
   skipTriviaNewlinesAux false pos cs
 
-def takeHexDigits : Nat → Nat → List Char → Option (Nat × List Char)
-  | 0, acc, rest => some (acc, rest)
-  | k + 1, acc, c :: rest =>
-    match hexVal c with
-    | some d => takeHexDigits k (acc * 16 + d) rest
-    | none => none
-  | _ + 1, _, [] => none
+def hex4Val (h1 h2 h3 h4 : Char) : Option Nat :=
+  match hexVal h1, hexVal h2, hexVal h3, hexVal h4 with
+  | some d1, some d2, some d3, some d4 => some (((d1 * 16 + d2) * 16 + d3) * 16 + d4)
+  | _, _, _, _ => none
 
-def parseUnicodeHex (errPos pos count : Nat) (cs : List Char) :
+def simpleEscapeChar : Char → Option Char
+  | 'b' => some (Char.ofNat 0x08)
+  | 't' => some '\t'
+  | 'n' => some '\n'
+  | 'f' => some (Char.ofNat 0x0C)
+  | 'r' => some '\r'
+  | '"' => some '"'
+  | '\\' => some '\\'
+  | _ => none
+
+def parseUnicodeCode (errPos nextPos code : Nat) (rest : List Char) :
     Except TomlError (Char × List Char × Nat) :=
-  match takeHexDigits count 0 cs with
-  | none => .error (mkErr .parseError errPos)
-  | some (code, rest) =>
-    if h : Nat.isValidChar code then
-      .ok (Char.ofNatAux code h, rest, pos + count)
-    else
-      .error (mkErr .parseError errPos)
+  if h : Nat.isValidChar code then
+    .ok (Char.ofNatAux code h, rest, nextPos)
+  else
+    .error (mkErr .parseError errPos)
 
 def parseBasicEscape (escPos : Nat) : List Char → Except TomlError (Char × List Char × Nat)
-  | 'b' :: rest => .ok (Char.ofNat 0x08, rest, escPos + 2)
-  | 't' :: rest => .ok ('\t', rest, escPos + 2)
-  | 'n' :: rest => .ok ('\n', rest, escPos + 2)
-  | 'f' :: rest => .ok (Char.ofNat 0x0C, rest, escPos + 2)
-  | 'r' :: rest => .ok ('\r', rest, escPos + 2)
-  | '"' :: rest => .ok ('"', rest, escPos + 2)
-  | '\\' :: rest => .ok ('\\', rest, escPos + 2)
-  | 'u' :: rest => parseUnicodeHex escPos (escPos + 2) 4 rest
-  | 'U' :: rest => parseUnicodeHex escPos (escPos + 2) 8 rest
-  | _ => .error (mkErr .parseError escPos)
+  | 'u' :: h1 :: h2 :: h3 :: h4 :: rest =>
+    match hex4Val h1 h2 h3 h4 with
+    | some code => parseUnicodeCode escPos (escPos + 6) code rest
+    | none => .error (mkErr .parseError escPos)
+  | 'U' :: h1 :: h2 :: h3 :: h4 :: h5 :: h6 :: h7 :: h8 :: rest =>
+    match hex4Val h1 h2 h3 h4, hex4Val h5 h6 h7 h8 with
+    | some hi, some lo => parseUnicodeCode escPos (escPos + 10) (hi * 65536 + lo) rest
+    | _, _ => .error (mkErr .parseError escPos)
+  | c :: rest =>
+    match simpleEscapeChar c with
+    | some ch => .ok (ch, rest, escPos + 2)
+    | none => .error (mkErr .parseError escPos)
+  | [] => .error (mkErr .parseError escPos)
 
-def parseBasicStringBodyFuel :
-    Nat → Nat → List Char → List Char → Except TomlError (String × List Char × Nat)
-  | 0, pos, _, _ => .error (mkErr .parseError pos)
-  | _ + 1, pos, _, [] => .error (mkErr .parseError pos)
-  | _ + 1, pos, _, '\n' :: _ => .error (mkErr .parseError pos)
-  | _ + 1, pos, _, '\r' :: _ => .error (mkErr .parseError pos)
-  | _ + 1, pos, acc, '"' :: rest => .ok (String.ofList acc.reverse, rest, pos + 1)
-  | fuel + 1, pos, acc, '\\' :: rest =>
-    match parseBasicEscape pos rest with
-    | .error e => .error e
-    | .ok (ch, afterEsc, nextPos) => parseBasicStringBodyFuel fuel nextPos (ch :: acc) afterEsc
-  | fuel + 1, pos, acc, c :: rest => parseBasicStringBodyFuel fuel (pos + 1) (c :: acc) rest
+def parseBasicStringBody (pos : Nat) (acc : List Char) :
+    List Char → Except TomlError (String × List Char × Nat)
+  | [] => .error (mkErr .parseError pos)
+  | '\n' :: _ => .error (mkErr .parseError pos)
+  | '\r' :: _ => .error (mkErr .parseError pos)
+  | '"' :: rest => .ok (String.ofList acc.reverse, rest, pos + 1)
+  | '\\' :: rest =>
+    match rest with
+    | 'u' :: h1 :: h2 :: h3 :: h4 :: r =>
+      match hex4Val h1 h2 h3 h4 with
+      | some code =>
+        if h : Nat.isValidChar code then
+          parseBasicStringBody (pos + 6) (Char.ofNatAux code h :: acc) r
+        else .error (mkErr .parseError pos)
+      | none => .error (mkErr .parseError pos)
+    | 'U' :: h1 :: h2 :: h3 :: h4 :: h5 :: h6 :: h7 :: h8 :: r =>
+      match hex4Val h1 h2 h3 h4, hex4Val h5 h6 h7 h8 with
+      | some hi, some lo =>
+        let code := hi * 65536 + lo
+        if h : Nat.isValidChar code then
+          parseBasicStringBody (pos + 10) (Char.ofNatAux code h :: acc) r
+        else .error (mkErr .parseError pos)
+      | _, _ => .error (mkErr .parseError pos)
+    | c :: r =>
+      match simpleEscapeChar c with
+      | some ch => parseBasicStringBody (pos + 2) (ch :: acc) r
+      | none => .error (mkErr .parseError pos)
+    | [] => .error (mkErr .parseError pos)
+  | c :: rest => parseBasicStringBody (pos + 1) (c :: acc) rest
 
-def parseBasicStringBody (pos : Nat) (cs : List Char) :
-    Except TomlError (String × List Char × Nat) :=
-  parseBasicStringBodyFuel (cs.length + 1) pos [] cs
-
-private def parseLiteralStringBody (pos : Nat) (acc : List Char) :
+def parseLiteralStringBody (pos : Nat) (acc : List Char) :
     List Char → Except TomlError (String × List Char × Nat)
   | [] => .error (mkErr .parseError pos)
   | '\n' :: _ => .error (mkErr .parseError pos)
@@ -138,7 +158,7 @@ private def parseLiteralStringBody (pos : Nat) (acc : List Char) :
   | '\'' :: rest => .ok (String.ofList acc.reverse, rest, pos + 1)
   | c :: rest => parseLiteralStringBody (pos + 1) (c :: acc) rest
 
-private def parseMultilineBasicBodyFuel :
+def parseMultilineBasicBodyFuel :
     Nat → Nat → List Char → List Char → Except TomlError (String × List Char × Nat)
   | 0, pos, _, _ => .error (mkErr .parseError pos)
   | _ + 1, pos, _, [] => .error (mkErr .parseError pos)
@@ -163,36 +183,35 @@ private def parseMultilineBasicBodyFuel :
       | none => .error err
   | fuel + 1, pos, acc, c :: rest => parseMultilineBasicBodyFuel fuel (pos + 1) (c :: acc) rest
 
-private def parseMultilineBasicString (pos : Nat) (cs : List Char) :
+def parseMultilineBasicString (fuel pos : Nat) (cs : List Char) :
     Except TomlError (String × List Char × Nat) :=
   let (body, bodyPos) :=
     match matchNewline pos cs with
     | some pair => pair
     | none => (cs, pos)
-  parseMultilineBasicBodyFuel (body.length + 1) bodyPos [] body
+  parseMultilineBasicBodyFuel fuel bodyPos [] body
 
-private def parseMultilineLiteralBodyFuel :
-    Nat → Nat → List Char → List Char → Except TomlError (String × List Char × Nat)
-  | 0, pos, _, _ => .error (mkErr .parseError pos)
-  | _ + 1, pos, _, [] => .error (mkErr .parseError pos)
-  | _ + 1, pos, _, '\'' :: '\'' :: '\'' :: '\'' :: '\'' :: '\'' :: _ => .error (mkErr .parseError pos)
-  | _ + 1, pos, acc, '\'' :: '\'' :: '\'' :: '\'' :: '\'' :: rest =>
+def parseMultilineLiteralBody (pos : Nat) (acc : List Char) :
+    List Char → Except TomlError (String × List Char × Nat)
+  | [] => .error (mkErr .parseError pos)
+  | '\'' :: '\'' :: '\'' :: '\'' :: '\'' :: '\'' :: _ => .error (mkErr .parseError pos)
+  | '\'' :: '\'' :: '\'' :: '\'' :: '\'' :: rest =>
     .ok (String.ofList ('\'' :: '\'' :: acc).reverse, rest, pos + 5)
-  | _ + 1, pos, acc, '\'' :: '\'' :: '\'' :: '\'' :: rest =>
+  | '\'' :: '\'' :: '\'' :: '\'' :: rest =>
     .ok (String.ofList ('\'' :: acc).reverse, rest, pos + 4)
-  | _ + 1, pos, acc, '\'' :: '\'' :: '\'' :: rest =>
+  | '\'' :: '\'' :: '\'' :: rest =>
     .ok (String.ofList acc.reverse, rest, pos + 3)
-  | fuel + 1, pos, acc, '\r' :: '\n' :: rest =>
-    parseMultilineLiteralBodyFuel fuel (pos + 2) ('\n' :: acc) rest
-  | fuel + 1, pos, acc, c :: rest => parseMultilineLiteralBodyFuel fuel (pos + 1) (c :: acc) rest
+  | '\r' :: '\n' :: rest =>
+    parseMultilineLiteralBody (pos + 2) ('\n' :: acc) rest
+  | c :: rest => parseMultilineLiteralBody (pos + 1) (c :: acc) rest
 
-private def parseMultilineLiteralString (pos : Nat) (cs : List Char) :
+def parseMultilineLiteralString (pos : Nat) (cs : List Char) :
     Except TomlError (String × List Char × Nat) :=
   let (body, bodyPos) :=
     match matchNewline pos cs with
     | some pair => pair
     | none => (cs, pos)
-  parseMultilineLiteralBodyFuel (body.length + 1) bodyPos [] body
+  parseMultilineLiteralBody bodyPos [] body
 
 def takeBareKeyChars (pos : Nat) (acc : List Char) : List Char → List Char × List Char × Nat
   | c :: rest =>
@@ -203,7 +222,7 @@ def takeBareKeyChars (pos : Nat) (acc : List Char) : List Char → List Char × 
 def parseKeySegment (pos : Nat) : List Char → Except TomlError (String × List Char × Nat)
   | '"' :: '"' :: '"' :: _ => .error (mkErr .parseError pos)
   | '\'' :: '\'' :: '\'' :: _ => .error (mkErr .parseError pos)
-  | '"' :: rest => parseBasicStringBody (pos + 1) rest
+  | '"' :: rest => parseBasicStringBody (pos + 1) [] rest
   | '\'' :: rest => parseLiteralStringBody (pos + 1) [] rest
   | cs =>
     let (ks, rest, nextPos) := takeBareKeyChars pos [] cs
@@ -211,23 +230,18 @@ def parseKeySegment (pos : Nat) : List Char → Except TomlError (String × List
     else .ok (String.ofList ks, rest, nextPos)
 
 def parseDottedKeyFuel :
-    Nat → Nat → List Char → Except TomlError (List String × List Char × Nat)
-  | 0, pos, _ => .error (mkErr .parseError pos)
-  | fuel + 1, pos, cs =>
+    Nat → Nat → List String → List Char → Except TomlError (List String × List Char × Nat)
+  | 0, pos, _, _ => .error (mkErr .parseError pos)
+  | fuel + 1, pos, revAcc, cs =>
     match parseKeySegment pos cs with
     | .error e => .error e
     | .ok (k, r1, p1) =>
+      let nextAcc := k :: revAcc
       match skipHorizWs p1 r1 with
       | ('.' :: r2, p2) =>
         let (r3, p3) := skipHorizWs (p2 + 1) r2
-        match parseDottedKeyFuel fuel p3 r3 with
-        | .error e => .error e
-        | .ok (restKeys, r4, p4) => .ok (k :: restKeys, r4, p4)
-      | (other, p2) => .ok ([k], other, p2)
-
-def parseDottedKey (pos : Nat) (cs : List Char) :
-    Except TomlError (List String × List Char × Nat) :=
-  parseDottedKeyFuel (cs.length + 1) pos cs
+        parseDottedKeyFuel fuel p3 nextAcc r3
+      | (other, p2) => .ok (nextAcc.reverse, other, p2)
 
 def twoDigitsNat (c1 c2 : Char) : Option Nat :=
   if isAsciiDigit c1 && isAsciiDigit c2 then some (digitVal c1 * 10 + digitVal c2) else none
@@ -456,6 +470,30 @@ def isFloatCandidate (cs : List Char) : Bool :=
     | _ => false
   isSpecial || (!hasHexPrefix && (cs.contains '.' || cs.contains 'e' || cs.contains 'E'))
 
+def isBaseDigitChar (base : Nat) (c : Char) : Bool :=
+  match hexVal c with
+  | some d => d < base
+  | none => false
+
+def scanIntDigits (base : Nat) (prevSep : Bool) : List Char → Bool
+  | [] => !prevSep
+  | '_' :: rest => if prevSep then false else scanIntDigits base true rest
+  | c :: rest => if isBaseDigitChar base c then scanIntDigits base false rest else false
+
+def isValidDecChars : List Char → Bool
+  | ['0'] => true
+  | c :: rest => if isAsciiDigit19 c then scanIntDigits 10 false rest else false
+  | [] => false
+
+def isValidIntSyntax : List Char → Bool
+  | [] => false
+  | '+' :: rest | '-' :: rest => isValidDecChars rest
+  | '0' :: 'x' :: rest | '0' :: 'X' :: rest => scanIntDigits 16 true rest
+  | '0' :: 'o' :: rest | '0' :: 'O' :: rest => scanIntDigits 8 true rest
+  | '0' :: 'b' :: rest | '0' :: 'B' :: rest => scanIntDigits 2 true rest
+  | '0' :: _ :: _ => false
+  | cs => isValidDecChars cs
+
 def classifyScalar (pos : Nat) (cs : List Char) : Except TomlError TomlValue :=
   match cs with
   | [] => .error (mkErr .parseError pos)
@@ -476,9 +514,8 @@ def classifyScalar (pos : Nat) (cs : List Char) : Except TomlError TomlValue :=
         match LeanSwe.Pure.NumParse.parseInt64 tok with
         | some n => .ok (.int n)
         | none =>
-          match LeanSwe.Pure.NumParse.parseInt tok with
-          | some _ => .error (mkErr .numericOverflow pos)
-          | none => .error (mkErr .parseError pos)
+          if isValidIntSyntax cs then .error (mkErr .numericOverflow pos)
+          else .error (mkErr .parseError pos)
 
 inductive TableKind where
   | explicit
@@ -487,64 +524,125 @@ inductive TableKind where
   | inline
   deriving Repr, BEq, DecidableEq
 
+inductive RbColor where
+  | red
+  | black
+
+inductive StrMap (α : Type) where
+  | leaf
+  | node (color : RbColor) (left : StrMap α) (key : String) (val : α) (right : StrMap α)
+
+namespace StrMap
+
+def get? {α : Type} (m : StrMap α) (k : String) : Option α :=
+  match m with
+  | .leaf => none
+  | .node _ l mk mv r =>
+    match compare k mk with
+    | .lt => l.get? k
+    | .eq => some mv
+    | .gt => r.get? k
+
+def balance {α : Type} : RbColor → StrMap α → String → α → StrMap α → StrMap α
+  | .black, .node .red (.node .red a xk xv b) yk yv c, zk, zv, d
+  | .black, .node .red a xk xv (.node .red b yk yv c), zk, zv, d
+  | .black, a, xk, xv, .node .red (.node .red b yk yv c) zk zv d
+  | .black, a, xk, xv, .node .red b yk yv (.node .red c zk zv d) =>
+    .node .red (.node .black a xk xv b) yk yv (.node .black c zk zv d)
+  | c, a, xk, xv, b => .node c a xk xv b
+
+def ins {α : Type} (k : String) (v : α) : StrMap α → StrMap α
+  | .leaf => .node .red .leaf k v .leaf
+  | .node c l mk mv r =>
+    match compare k mk with
+    | .lt => balance c (ins k v l) mk mv r
+    | .eq => .node c l k v r
+    | .gt => balance c l mk mv (ins k v r)
+
+def insert {α : Type} (m : StrMap α) (k : String) (v : α) : StrMap α :=
+  match ins k v m with
+  | .leaf => .leaf
+  | .node _ l mk mv r => .node .black l mk mv r
+
+end StrMap
+
+instance {α : Type} : EmptyCollection (StrMap α) := ⟨.leaf⟩
+
 inductive Node where
   | leaf (val : TomlValue)
-  | table (kind : TableKind) (entries : List (String × Node))
-  | aot (elems : List (List (String × Node)))
+  | table (kind : TableKind) (revKeys : List String) (values : StrMap Node)
+  | aot (revElems : List (List String × StrMap Node))
 
-def assocLookupNode (k : String) : List (String × Node) → Option Node
-  | [] => none
-  | (k', v) :: rest => if k == k' then some v else assocLookupNode k rest
+abbrev NodeMap := StrMap Node
 
-def assocSetNode (k : String) (v : Node) : List (String × Node) → List (String × Node)
-  | [] => [(k, v)]
-  | (k', old) :: rest =>
-    if k == k' then (k', v) :: rest
-    else (k', old) :: assocSetNode k v rest
+abbrev TableEntries := List String × NodeMap
 
-def nodeToTomlValue : Node → TomlValue
+def emptyTable : TableEntries := ([], ∅)
+
+def collectTableEntries (revKeys : List String) (values : StrMap TomlValue)
+    (acc : List (String × TomlValue)) : List (String × TomlValue) :=
+  match revKeys with
+  | [] => acc
+  | k :: rest =>
+    let nextAcc :=
+      match values.get? k with
+      | some v => (k, v) :: acc
+      | none => acc
+    collectTableEntries rest values nextAcc
+
+def nodeToTomlValue (n : Node) : TomlValue :=
+  match n with
   | .leaf v => v
-  | .table _ entries => .table (entriesToTomlList entries).toArray
-  | .aot elems => .array (aotElemsToToml elems).toArray
+  | .table _ revKeys values => .table (collectTableEntries revKeys (mapValues values) []).toArray
+  | .aot revElems => .array (aotToTomlGo revElems []).toArray
+termination_by sizeOf n
 where
-  entriesToTomlList : List (String × Node) → List (String × TomlValue)
-    | [] => []
-    | (k, n) :: rest => (k, nodeToTomlValue n) :: entriesToTomlList rest
-  aotElemsToToml : List (List (String × Node)) → List TomlValue
-    | [] => []
-    | e :: rest => .table (entriesToTomlList e).toArray :: aotElemsToToml rest
+  mapValues : StrMap Node → StrMap TomlValue
+    | .leaf => .leaf
+    | .node c l k v r => .node c (mapValues l) k (nodeToTomlValue v) (mapValues r)
+  termination_by m => sizeOf m
+  aotToTomlGo (revElems : List TableEntries) (acc : List TomlValue) : List TomlValue :=
+    match revElems with
+    | [] => acc
+    | (revKeys, values) :: rest =>
+      aotToTomlGo rest (.table (collectTableEntries revKeys (mapValues values) []).toArray :: acc)
+  termination_by sizeOf revElems
+
+def entriesToTomlList (revKeys : List String) (values : NodeMap) : List (String × TomlValue) :=
+  collectTableEntries revKeys (nodeToTomlValue.mapValues values) []
 
 def valueToInlineNode : TomlValue → Node
-  | .table t => .table .inline (inlineListToNodes t.toList)
+  | .table t =>
+    let (revKeys, values) := inlineEntriesGo t.toList [] ∅
+    .table .inline revKeys values
   | other => .leaf other
 where
-  inlineListToNodes : List (String × TomlValue) → List (String × Node)
-    | [] => []
-    | (k, v) :: rest => (k, valueToInlineNode v) :: inlineListToNodes rest
+  inlineEntriesGo : List (String × TomlValue) → List String → NodeMap → TableEntries
+    | [], revKeys, values => (revKeys, values)
+    | (k, v) :: rest, revKeys, values =>
+      inlineEntriesGo rest (k :: revKeys) (values.insert k (valueToInlineNode v))
 
 def insertDottedEntries (errPos : Nat) :
-    List (String × Node) → List String → Node → Except TomlError (List (String × Node))
+    TableEntries → List String → Node → Except TomlError TableEntries
   | _, [], _ => .error (mkErr .parseError errPos)
-  | entries, [k], newNode =>
-    match assocLookupNode k entries with
-    | none => .ok (assocSetNode k newNode entries)
+  | (revKeys, values), [k], newNode =>
+    match values.get? k with
+    | none => .ok (k :: revKeys, values.insert k newNode)
     | some _ => .error (mkErr .duplicateKey errPos)
-  | entries, k :: rest, newNode =>
-    match assocLookupNode k entries with
+  | (revKeys, values), k :: rest, newNode =>
+    match values.get? k with
     | none =>
-      match insertDottedEntries errPos [] rest newNode with
+      match insertDottedEntries errPos emptyTable rest newNode with
       | .error e => .error e
-      | .ok sub => .ok (assocSetNode k (.table .dotted sub) entries)
-    | some (.table .inline _) =>
-      .error (mkErr .immutableInlineTable errPos)
-    | some (.table .explicit _) =>
-      .error (mkErr .redefinedTable errPos)
-    | some (.table .subtableImplicit sub) | some (.table .dotted sub) =>
-      match insertDottedEntries errPos sub rest newNode with
+      | .ok (subKeys, subVals) => .ok (k :: revKeys, values.insert k (.table .dotted subKeys subVals))
+    | some (.table .inline _ _) => .error (mkErr .immutableInlineTable errPos)
+    | some (.table .explicit _ _) => .error (mkErr .redefinedTable errPos)
+    | some (.table .subtableImplicit subKeys subVals)
+    | some (.table .dotted subKeys subVals) =>
+      match insertDottedEntries errPos (subKeys, subVals) rest newNode with
       | .error e => .error e
-      | .ok nextSub => .ok (assocSetNode k (.table .dotted nextSub) entries)
-    | some (.leaf _) | some (.aot _) =>
-      .error (mkErr .duplicateKey errPos)
+      | .ok (nextKeys, nextVals) => .ok (revKeys, values.insert k (.table .dotted nextKeys nextVals))
+    | some (.leaf _) | some (.aot _) => .error (mkErr .duplicateKey errPos)
 
 def parseValueFuel :
     Nat → Nat → List Char → Except TomlError (TomlValue × List Char × Nat)
@@ -552,11 +650,11 @@ def parseValueFuel :
   | fuel + 1, pos, cs =>
     match cs with
     | '"' :: '"' :: '"' :: rest =>
-      match parseMultilineBasicString (pos + 3) rest with
+      match parseMultilineBasicString fuel (pos + 3) rest with
       | .error e => .error e
       | .ok (s, after, p) => .ok (.string s, after, p)
     | '"' :: rest =>
-      match parseBasicStringBody (pos + 1) rest with
+      match parseBasicStringBody (pos + 1) [] rest with
       | .error e => .error e
       | .ok (s, after, p) => .ok (.string s, after, p)
     | '\'' :: '\'' :: '\'' :: rest =>
@@ -571,7 +669,7 @@ def parseValueFuel :
     | '{' :: rest =>
       match skipHorizWs (pos + 1) rest with
       | ('}' :: afterClose, p) => .ok (.table #[], afterClose, p + 1)
-      | (other, p) => parseInlineTableFuel fuel p other []
+      | (other, p) => parseInlineTableFuel fuel p other emptyTable
     | _ =>
       let (tok, after, p) := takeUnquotedTokenChars pos cs
       match classifyScalar pos tok with
@@ -595,11 +693,11 @@ where
           | (']' :: afterClose, p3) => .ok (.array nextAcc.reverse.toArray, afterClose, p3 + 1)
           | (_, p3) => .error (mkErr .parseError p3)
   parseInlineTableFuel :
-      Nat → Nat → List Char → List (String × Node) → Except TomlError (TomlValue × List Char × Nat)
+      Nat → Nat → List Char → TableEntries → Except TomlError (TomlValue × List Char × Nat)
     | 0, pos, _, _ => .error (mkErr .parseError pos)
     | fuel + 1, pos, cs, entries =>
       let (cs1, keyPos) := skipHorizWs pos cs
-      match parseDottedKey keyPos cs1 with
+      match parseDottedKeyFuel (fuel + 1) keyPos [] cs1 with
       | .error e => .error e
       | .ok (relPath, r1, p1) =>
         match skipHorizWs p1 r1 with
@@ -617,80 +715,65 @@ where
                 | ('}' :: _, p6) => .error (mkErr .parseError p6)
                 | (nextCs, p6) => parseInlineTableFuel fuel p6 nextCs nextEntries
               | ('}' :: afterClose, p5) =>
-                .ok (.table (nodeToTomlValue.entriesToTomlList nextEntries).toArray, afterClose, p5 + 1)
+                .ok (.table (entriesToTomlList nextEntries.1 nextEntries.2).toArray, afterClose, p5 + 1)
               | (_, p5) => .error (mkErr .parseError p5)
         | (_, p2) => .error (mkErr .parseError p2)
 
-def parseValue (pos : Nat) (cs : List Char) : Except TomlError (TomlValue × List Char × Nat) :=
-  parseValueFuel (2 * cs.length + 1) pos cs
-
-private def mapLastAot (errPos : Nat)
-    (f : List (String × Node) → Except TomlError (List (String × Node))) :
-    List (List (String × Node)) → Except TomlError (List (List (String × Node)))
-  | [] => .error (mkErr .parseError errPos)
-  | [last] =>
-    match f last with
-    | .error e => .error e
-    | .ok updated => .ok [updated]
-  | hd :: tl =>
-    match mapLastAot errPos f tl with
-    | .error e => .error e
-    | .ok rest => .ok (hd :: rest)
-
-private inductive HeaderMode where
+inductive HeaderMode where
   | table
   | aot
   deriving BEq, DecidableEq
 
-private def applyHeaderLeaf (mode : HeaderMode) (errPos : Nat)
-    (entries : List (String × Node)) (k : String) : Except TomlError (List (String × Node)) :=
-  match mode, assocLookupNode k entries with
-  | .table, none => .ok (assocSetNode k (.table .explicit []) entries)
-  | .table, some (.table .subtableImplicit sub) => .ok (assocSetNode k (.table .explicit sub) entries)
-  | .table, some (.table .inline _) =>
-    .error (mkErr .immutableInlineTable errPos)
+def applyHeaderLeaf (mode : HeaderMode) (errPos : Nat)
+    (tbl : TableEntries) (k : String) : Except TomlError TableEntries :=
+  let (revKeys, values) := tbl
+  match mode, values.get? k with
+  | .table, none => .ok (k :: revKeys, values.insert k (.table .explicit [] ∅))
+  | .table, some (.table .subtableImplicit subKeys subVals) =>
+    .ok (revKeys, values.insert k (.table .explicit subKeys subVals))
+  | .table, some (.table .inline _ _) => .error (mkErr .immutableInlineTable errPos)
   | .table, some _ => .error (mkErr .redefinedTable errPos)
-  | .aot, none => .ok (assocSetNode k (.aot [[]]) entries)
-  | .aot, some (.aot elems) => .ok (assocSetNode k (.aot (elems ++ [[]])) entries)
-  | .aot, some (.table .inline _) =>
-    .error (mkErr .immutableInlineTable errPos)
+  | .aot, none => .ok (k :: revKeys, values.insert k (.aot [emptyTable]))
+  | .aot, some (.aot revElems) => .ok (revKeys, values.insert k (.aot (emptyTable :: revElems)))
+  | .aot, some (.table .inline _ _) => .error (mkErr .immutableInlineTable errPos)
   | .aot, some _ => .error (mkErr .redefinedTable errPos)
 
-private def applyHeader (mode : HeaderMode) (errPos : Nat) :
-    List (String × Node) → List String → Except TomlError (List (String × Node))
+def applyHeader (mode : HeaderMode) (errPos : Nat) :
+    TableEntries → List String → Except TomlError TableEntries
   | _, [] => .error (mkErr .parseError errPos)
-  | entries, [k] => applyHeaderLeaf mode errPos entries k
-  | entries, k :: k' :: rest =>
-    match assocLookupNode k entries with
+  | tbl, [k] => applyHeaderLeaf mode errPos tbl k
+  | (revKeys, values), k :: k' :: rest =>
+    match values.get? k with
     | none =>
-      match applyHeader mode errPos [] (k' :: rest) with
+      match applyHeader mode errPos emptyTable (k' :: rest) with
       | .error e => .error e
-      | .ok sub => .ok (assocSetNode k (.table .subtableImplicit sub) entries)
-    | some (.table .inline _) =>
-      .error (mkErr .immutableInlineTable errPos)
-    | some (.table kind sub) =>
-      match applyHeader mode errPos sub (k' :: rest) with
+      | .ok (subKeys, subVals) =>
+        .ok (k :: revKeys, values.insert k (.table .subtableImplicit subKeys subVals))
+    | some (.table .inline _ _) => .error (mkErr .immutableInlineTable errPos)
+    | some (.table kind subKeys subVals) =>
+      match applyHeader mode errPos (subKeys, subVals) (k' :: rest) with
       | .error e => .error e
-      | .ok nextSub => .ok (assocSetNode k (.table kind nextSub) entries)
-    | some (.aot elems) =>
-      match mapLastAot errPos (fun elem => applyHeader mode errPos elem (k' :: rest)) elems with
+      | .ok (nextKeys, nextVals) => .ok (revKeys, values.insert k (.table kind nextKeys nextVals))
+    | some (.aot (last :: older)) =>
+      match applyHeader mode errPos last (k' :: rest) with
       | .error e => .error e
-      | .ok nextElems => .ok (assocSetNode k (.aot nextElems) entries)
+      | .ok updated => .ok (revKeys, values.insert k (.aot (updated :: older)))
+    | some (.aot []) => .error (mkErr .parseError errPos)
     | some (.leaf _) => .error (mkErr .redefinedTable errPos)
 
 def insertAtActivePath (errPos : Nat) :
-    List (String × Node) → List String → List String → Node → Except TomlError (List (String × Node))
-  | entries, [], relPath, valNode => insertDottedEntries errPos entries relPath valNode
-  | entries, k :: rest, relPath, valNode =>
-    match assocLookupNode k entries with
-    | some (.table kind sub) =>
-      match insertAtActivePath errPos sub rest relPath valNode with
+    TableEntries → List String → List String → Node → Except TomlError TableEntries
+  | tbl, [], relPath, valNode => insertDottedEntries errPos tbl relPath valNode
+  | (revKeys, values), k :: rest, relPath, valNode =>
+    match values.get? k with
+    | some (.table kind subKeys subVals) =>
+      match insertAtActivePath errPos (subKeys, subVals) rest relPath valNode with
       | .error e => .error e
-      | .ok nextSub => .ok (assocSetNode k (.table kind nextSub) entries)
-    | some (.aot elems) =>
-      match mapLastAot errPos (fun elem => insertAtActivePath errPos elem rest relPath valNode) elems with
+      | .ok (nextKeys, nextVals) => .ok (revKeys, values.insert k (.table kind nextKeys nextVals))
+    | some (.aot (last :: older)) =>
+      match insertAtActivePath errPos last rest relPath valNode with
       | .error e => .error e
-      | .ok nextElems => .ok (assocSetNode k (.aot nextElems) entries)
+      | .ok updated => .ok (revKeys, values.insert k (.aot (updated :: older)))
     | _ => .error (mkErr .parseError errPos)
 
 def consumeStatementEnd (pos : Nat) (cs : List Char) : Except TomlError (List Char × Nat) :=
@@ -701,8 +784,7 @@ def consumeStatementEnd (pos : Nat) (cs : List Char) : Except TomlError (List Ch
   | (_, p) => .error (mkErr .parseError p)
 
 def parseDocumentFuel :
-    Nat → Nat → List Char → List String → List (String × Node) →
-      Except TomlError (List (String × Node))
+    Nat → Nat → List Char → List String → TableEntries → Except TomlError TableEntries
   | 0, pos, cs, _, root =>
     match skipTriviaNewlines pos cs with
     | ([], _) => .ok root
@@ -712,7 +794,7 @@ def parseDocumentFuel :
     | ([], _) => .ok root
     | ('[' :: '[' :: rest, hdrPos) =>
       let (r0, p0) := skipHorizWs (hdrPos + 2) rest
-      match parseDottedKey p0 r0 with
+      match parseDottedKeyFuel (fuel + 1) p0 [] r0 with
       | .error e => .error e
       | .ok (path, r1, p1) =>
         match skipHorizWs p1 r1 with
@@ -726,7 +808,7 @@ def parseDocumentFuel :
         | (_, p2) => .error (mkErr .parseError p2)
     | ('[' :: rest, hdrPos) =>
       let (r0, p0) := skipHorizWs (hdrPos + 1) rest
-      match parseDottedKey p0 r0 with
+      match parseDottedKeyFuel (fuel + 1) p0 [] r0 with
       | .error e => .error e
       | .ok (path, r1, p1) =>
         match skipHorizWs p1 r1 with
@@ -739,13 +821,13 @@ def parseDocumentFuel :
             | .ok nextRoot => parseDocumentFuel fuel nextPos nextCs path nextRoot
         | (_, p2) => .error (mkErr .parseError p2)
     | (cs1, keyPos) =>
-      match parseDottedKey keyPos cs1 with
+      match parseDottedKeyFuel (fuel + 1) keyPos [] cs1 with
       | .error e => .error e
       | .ok (relPath, r1, p1) =>
         match skipHorizWs p1 r1 with
         | ('=' :: r2, p2) =>
           let (r3, p3) := skipHorizWs (p2 + 1) r2
-          match parseValue p3 r3 with
+          match parseValueFuel fuel p3 r3 with
           | .error e => .error e
           | .ok (val, r4, p4) =>
             match consumeStatementEnd p4 r4 with
@@ -761,9 +843,9 @@ def parse (input : String) : Except TomlError TomlTable :=
   match checkControl 0 cs with
   | some err => .error err
   | none =>
-    match parseDocumentFuel (cs.length + 1) 0 cs [] [] with
+    match parseDocumentFuel (2 * cs.length + 1) 0 cs [] emptyTable with
     | .error e => .error e
-    | .ok root => .ok (nodeToTomlValue.entriesToTomlList root).toArray
+    | .ok root => .ok (entriesToTomlList root.1 root.2).toArray
 
 def digitChar (d : Nat) : Char :=
   Char.ofNat (0x30 + d)
@@ -771,33 +853,35 @@ def digitChar (d : Nat) : Char :=
 def hexUpperChar (d : Nat) : Char :=
   Char.ofNat (if d < 10 then 0x30 + d else 0x41 + (d - 10))
 
-def escapeBasicChar (c : Char) : List Char :=
+def pushEscapedBasicChar (revAcc : List Char) (c : Char) : List Char :=
   let n := c.toNat
-  if c == '\\' then ['\\', '\\']
-  else if c == '"' then ['\\', '"']
-  else if n == 0x08 then ['\\', 'b']
-  else if n == 0x09 then ['\\', 't']
-  else if n == 0x0A then ['\\', 'n']
-  else if n == 0x0C then ['\\', 'f']
-  else if n == 0x0D then ['\\', 'r']
+  if c == '\\' then '\\' :: '\\' :: revAcc
+  else if c == '"' then '"' :: '\\' :: revAcc
+  else if n == 0x08 then 'b' :: '\\' :: revAcc
+  else if n == 0x09 then 't' :: '\\' :: revAcc
+  else if n == 0x0A then 'n' :: '\\' :: revAcc
+  else if n == 0x0C then 'f' :: '\\' :: revAcc
+  else if n == 0x0D then 'r' :: '\\' :: revAcc
   else if n < 0x20 || n == 0x7F then
-    ['\\', 'u', '0', '0', hexUpperChar (n / 16), hexUpperChar (n % 16)]
-  else [c]
+    hexUpperChar (n % 16) :: hexUpperChar (n / 16) :: '0' :: '0' :: 'u' :: '\\' :: revAcc
+  else c :: revAcc
 
-def escapeBasicChars : List Char → List Char
-  | [] => []
-  | c :: rest => escapeBasicChar c ++ escapeBasicChars rest
+def pushEscapedBasicChars (revAcc : List Char) : List Char → List Char
+  | [] => revAcc
+  | c :: rest => pushEscapedBasicChars (pushEscapedBasicChar revAcc c) rest
 
-def renderKeyChars (k : String) : List Char :=
-  if isValidBareKey k then k.toList else '"' :: escapeBasicChars k.toList ++ ['"']
+def pushKeyChars (revAcc : List Char) (k : String) : List Char :=
+  if isValidBareKey k then k.toList.reverseAux revAcc
+  else '"' :: pushEscapedBasicChars ('"' :: revAcc) k.toList
 
-def renderFloatChars : TomlFloat → List Char
-  | .posInf => ['i', 'n', 'f']
-  | .negInf => ['-', 'i', 'n', 'f']
-  | .nan => ['n', 'a', 'n']
+def pushFloatChars (revAcc : List Char) : TomlFloat → List Char
+  | .posInf => 'f' :: 'n' :: 'i' :: revAcc
+  | .negInf => 'f' :: 'n' :: 'i' :: '-' :: revAcc
+  | .nan => 'n' :: 'a' :: 'n' :: revAcc
   | .finite neg m e =>
-    (if neg then ['-'] else []) ++ (LeanSwe.Pure.NumParse.formatInt (Int.ofNat m)).toList ++
-      'e' :: (LeanSwe.Pure.NumParse.formatInt e).toList
+    let revAcc := if neg then '-' :: revAcc else revAcc
+    let revAcc := (LeanSwe.Pure.NumParse.formatInt (Int.ofNat m)).toList.reverseAux revAcc
+    (LeanSwe.Pure.NumParse.formatInt e).toList.reverseAux ('e' :: revAcc)
 
 def pad2Chars (n : Nat) : List Char :=
   [digitChar (n / 10 % 10), digitChar (n % 10)]
@@ -833,40 +917,83 @@ def renderOffsetChars (o : Std.Time.TimeZone.Offset) : List Char :=
     let mins := s.natAbs / 60
     sign :: pad2Chars (mins / 60) ++ ':' :: pad2Chars (mins % 60)
 
-def renderValueChars : TomlValue → List Char
-  | .string s => '"' :: escapeBasicChars s.toList ++ ['"']
-  | .int n => (LeanSwe.Pure.NumParse.formatInt n.toInt).toList
-  | .float f => renderFloatChars f
-  | .bool true => ['t', 'r', 'u', 'e']
-  | .bool false => ['f', 'a', 'l', 's', 'e']
-  | .offsetDateTime dt =>
-    renderDateChars dt.dateTime.date ++ 'T' :: renderTimeChars dt.dateTime.time ++ renderOffsetChars dt.offset
-  | .localDateTime dt => renderDateChars dt.date ++ 'T' :: renderTimeChars dt.time
-  | .localDate d => renderDateChars d
-  | .localTime t => renderTimeChars t
-  | .array items => '[' :: renderArrayItemsChars items.toList ++ [']']
-  | .table entries =>
-    let body := renderInlineEntriesChars entries.toList
-    if body.isEmpty then ['{', '}'] else '{' :: ' ' :: body ++ [' ', '}']
-where
-  renderArrayItemsChars : List TomlValue → List Char
-    | [] => []
-    | [v] => renderValueChars v
-    | v :: vs => renderValueChars v ++ ',' :: ' ' :: renderArrayItemsChars vs
-  renderInlineEntriesChars : List (String × TomlValue) → List Char
-    | [] => []
-    | [(k, v)] => renderKeyChars k ++ ' ' :: '=' :: ' ' :: renderValueChars v
-    | (k, v) :: rest =>
-      renderKeyChars k ++ ' ' :: '=' :: ' ' :: renderValueChars v ++
-        ',' :: ' ' :: renderInlineEntriesChars rest
+inductive RenderTask where
+  | val (v : TomlValue)
+  | arrRest (items : List TomlValue) (first : Bool)
+  | inlineRest (entries : List (String × TomlValue)) (first : Bool)
+  | docRest (entries : List (String × TomlValue)) (started : Bool)
 
-def renderDocChars : List (String × TomlValue) → List Char
-  | [] => []
-  | (k, v) :: rest =>
-    renderKeyChars k ++ ' ' :: '=' :: ' ' :: renderValueChars v ++ '\n' :: renderDocChars rest
+private def tomlWeight : TomlValue → Nat
+  | .array items => 1 + goArr items.toList
+  | .table entries => 1 + goTbl entries.toList
+  | _ => 1
+where
+  goArr : List TomlValue → Nat
+    | [] => 1
+    | x :: xs => tomlWeight x + 1 + goArr xs
+  goTbl : List (String × TomlValue) → Nat
+    | [] => 1
+    | (_, v) :: xs => tomlWeight v + 1 + goTbl xs
+
+private def taskWeight : RenderTask → Nat
+  | .val v => tomlWeight v
+  | .arrRest items _ => tomlWeight.goArr items
+  | .inlineRest entries _ => tomlWeight.goTbl entries
+  | .docRest entries _ => tomlWeight.goTbl entries
+
+private def tasksWeight : List RenderTask → Nat
+  | [] => 0
+  | t :: ts => taskWeight t + tasksWeight ts
+
+def renderGo (tasks : List RenderTask) (revAcc : List Char) : List Char :=
+  match tasks with
+  | [] => revAcc
+  | .val (.string s) :: ts => renderGo ts ('"' :: pushEscapedBasicChars ('"' :: revAcc) s.toList)
+  | .val (.int n) :: ts => renderGo ts ((LeanSwe.Pure.NumParse.formatInt n.toInt).toList.reverseAux revAcc)
+  | .val (.float f) :: ts => renderGo ts (pushFloatChars revAcc f)
+  | .val (.bool true) :: ts => renderGo ts ('e' :: 'u' :: 'r' :: 't' :: revAcc)
+  | .val (.bool false) :: ts => renderGo ts ('e' :: 's' :: 'l' :: 'a' :: 'f' :: revAcc)
+  | .val (.offsetDateTime dt) :: ts =>
+    let revAcc := (renderDateChars dt.dateTime.date).reverseAux revAcc
+    let revAcc := (renderTimeChars dt.dateTime.time).reverseAux ('T' :: revAcc)
+    renderGo ts ((renderOffsetChars dt.offset).reverseAux revAcc)
+  | .val (.localDateTime dt) :: ts =>
+    let revAcc := (renderDateChars dt.date).reverseAux revAcc
+    renderGo ts ((renderTimeChars dt.time).reverseAux ('T' :: revAcc))
+  | .val (.localDate d) :: ts => renderGo ts ((renderDateChars d).reverseAux revAcc)
+  | .val (.localTime t) :: ts => renderGo ts ((renderTimeChars t).reverseAux revAcc)
+  | .val (.array items) :: ts => renderGo (.arrRest items.toList true :: ts) ('[' :: revAcc)
+  | .val (.table entries) :: ts =>
+    match _h : entries.toList with
+    | [] => renderGo ts ('}' :: '{' :: revAcc)
+    | kv :: rest => renderGo (.inlineRest (kv :: rest) true :: ts) (' ' :: '{' :: revAcc)
+  | .arrRest [] _ :: ts => renderGo ts (']' :: revAcc)
+  | .arrRest (v :: vs) first :: ts =>
+    let revAcc' := if first then revAcc else ' ' :: ',' :: revAcc
+    renderGo (.val v :: .arrRest vs false :: ts) revAcc'
+  | .inlineRest [] _ :: ts => renderGo ts ('}' :: ' ' :: revAcc)
+  | .inlineRest ((k, v) :: rest) first :: ts =>
+    let revAcc' := if first then revAcc else ' ' :: ',' :: revAcc
+    renderGo (.val v :: .inlineRest rest false :: ts) (' ' :: '=' :: ' ' :: pushKeyChars revAcc' k)
+  | .docRest [] false :: ts => renderGo ts revAcc
+  | .docRest [] true :: ts => renderGo ts ('\n' :: revAcc)
+  | .docRest ((k, v) :: rest) started :: ts =>
+    let revAcc' := if started then '\n' :: revAcc else revAcc
+    renderGo (.val v :: .docRest rest true :: ts) (' ' :: '=' :: ' ' :: pushKeyChars revAcc' k)
+termination_by tasksWeight tasks
+decreasing_by
+  all_goals
+    simp_wf
+    simp only [tasksWeight, taskWeight]
+    first
+    | omega
+    | (simp only [tomlWeight]; omega)
+    | (simp only [tomlWeight, tomlWeight.goArr]; omega)
+    | (simp only [tomlWeight, tomlWeight.goTbl]; omega)
+    | (simp_all only [tomlWeight]; omega)
 
 def render (doc : TomlTable) : String :=
-  String.ofList (renderDocChars doc.toList)
+  String.ofList (renderGo [.docRest doc.toList false] []).reverse
 
 def getFieldList (key : String) : List (String × TomlValue) → Option TomlValue
   | [] => none
