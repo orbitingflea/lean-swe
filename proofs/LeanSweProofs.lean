@@ -5,6 +5,7 @@ import LeanSweProofs.Io.EnvVars.Model
 import LeanSweProofs.Io.Fs.Model
 import LeanSweProofs.Io.Process.Model
 import LeanSweProofs.Io.Random.Model
+import LeanSweProofs.Io.SlotPool.Model
 import LeanSweProofs.Io.Stdio.Model
 import LeanSweProofs.Io.TempDir.Model
 import LeanSweProofs.Pure.Base64.Proofs

@@ -68,6 +68,13 @@ target process.o pkg : System.FilePath :=
 extern_lib libleanswe_process pkg := do
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_process") #[← process.o.fetch]
 
+target slotpool.o pkg : System.FilePath :=
+  buildCObj pkg "slotpool.o" (pkg.dir / "LeanSwe" / "Io" / "SlotPool" / "slotpool.c")
+
+@[default_target]
+extern_lib libleanswe_slotpool pkg := do
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_slotpool") #[← slotpool.o.fetch]
+
 target stdio.o pkg : System.FilePath :=
   buildCObj pkg "stdio.o" (pkg.dir / "LeanSwe" / "Io" / "Stdio" / "stdio.c")
 

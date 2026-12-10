@@ -31,6 +31,11 @@
       "external_boundary": true,
       "fuzz_suite": "random"
     },
+    "LeanSwe.Io.SlotPool": {
+      "deps": ["LeanSwe.Io.Fs"],
+      "external_boundary": true,
+      "fuzz_suite": "slotpool"
+    },
     "LeanSwe.Io.Stdio": {
       "deps": [],
       "external_boundary": true,
