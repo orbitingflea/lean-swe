@@ -3,8 +3,15 @@ namespace LeanSwe.Pure.RegExp
 /-- Maximum repetition count accepted in `{m}`, `{m,}`, and `{m,n}` quantifiers. -/
 def maxRepetitionCount : Nat := 1000
 
-/-- Maximum number of compiled NFA instructions permitted, including the terminal accept instruction. -/
-def maxInstructions : Nat := 10000
+/--
+Maximum expanded syntax-tree node count accepted for a parsed pattern.
+
+Measured on the unsimplified syntax tree with parentheses adding no node: empty, atom, `^`, and
+`$` count as `1`; binary concatenation `seq a b` and alternation `alt a b` count as
+`1 + size a + size b`; and repetition `rep body min max?` counts as `1 + count * size body`, where
+`count` is `maxVal` for `some maxVal` and `if min == 0 then 1 else min` for `none`.
+-/
+def maxExpandedNodes : Nat := 10000
 
 /-- Contiguous match slice using 0-based Unicode scalar half-open bounds `[start, stop)`. -/
 structure MatchSpan where
@@ -33,7 +40,7 @@ inductive RegexError where
   | unmatchedCloseParen (offset : Nat)
   /-- Quantifier starting at `offset` is unattached (including after `^` or `$`), stacked on another quantifier, an unescaped lone `{` or `}`, a malformed or end-of-pattern-truncated `{...}` specifier, has `m > n`, or exceeds `maxRepetitionCount`. -/
   | invalidQuantifier (offset : Nat)
-  /-- Compiling the pattern requires more than `maxInstructions` NFA instructions. -/
+  /-- Syntactically valid pattern has expanded syntax-tree node count greater than `maxExpandedNodes`. -/
   | patternTooLarge
   deriving BEq, DecidableEq, Hashable, Ord, Repr, Inhabited
 

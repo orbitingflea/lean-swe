@@ -62,6 +62,19 @@ inductive RegexExpr where
   | alt (lhs rhs : RegexExpr)
   | rep (body : RegexExpr) (min : Nat) (max? : Option Nat)
 
+def regexExpandedSize : RegexExpr → Nat
+  | .empty => 1
+  | .atom _ => 1
+  | .anchorStart => 1
+  | .anchorEnd => 1
+  | .seq lhs rhs => 1 + regexExpandedSize lhs + regexExpandedSize rhs
+  | .alt lhs rhs => 1 + regexExpandedSize lhs + regexExpandedSize rhs
+  | .rep body min max? =>
+    let count := match max? with
+      | some maxVal => maxVal
+      | none => if min == 0 then 1 else min
+    1 + count * regexExpandedSize body
+
 inductive RegexSyntaxKind where
   | expr
   | branch
@@ -143,9 +156,13 @@ inductive RegexSyntax : RegexSyntaxKind → List Char → RegexExpr → Prop whe
       RegexSyntax .expr s2 e2 →
       RegexSyntax .expr (s1 ++ '|' :: s2) (.alt e1 e2)
   | empty : RegexSyntax .branch [] .empty
+  | single {s : List Char} {e : RegexExpr} :
+      RegexSyntax .piece s e →
+      RegexSyntax .branch s e
   | seq {s1 s2 : List Char} {e1 e2 : RegexExpr} :
       RegexSyntax .piece s1 e1 →
       RegexSyntax .branch s2 e2 →
+      s2 ≠ [] →
       RegexSyntax .branch (s1 ++ s2) (.seq e1 e2)
   | anchorStart : RegexSyntax .piece ['^'] .anchorStart
   | anchorEnd : RegexSyntax .piece ['$'] .anchorEnd
@@ -213,6 +230,37 @@ def RegexMatch (cs : List Char) : RegexExpr → Nat → Nat → Prop
 
 def RegexSpanMatch (pattern haystack : String) (start stop : Nat) : Prop :=
   ∃ e, RegexSyntax .expr pattern.toList e ∧ RegexMatch haystack.toList e start stop
+
+def LeftmostLongestFrom (pattern haystack : String) (fromPos : Nat) (sp : MatchSpan) : Prop :=
+  fromPos ≤ sp.start ∧
+    RegexSpanMatch pattern haystack sp.start sp.stop ∧
+    sp.start ≤ sp.stop ∧
+    sp.stop ≤ haystack.length ∧
+    sp.matched = String.ofList ((haystack.toList.drop sp.start).take (sp.stop - sp.start)) ∧
+    (∀ s' e', fromPos ≤ s' → s' < sp.start → ¬ RegexSpanMatch pattern haystack s' e') ∧
+    (∀ e', e' > sp.stop → ¬ RegexSpanMatch pattern haystack sp.start e')
+
+def FindAllSpec (pattern haystack : String) (spans : Array MatchSpan) : Prop :=
+  (∀ i (hi : i < spans.size),
+    let fromPos :=
+      if h0 : i = 0 then 0
+      else
+        let prev := spans[i - 1]'(Nat.lt_trans (Nat.sub_lt (Nat.pos_of_ne_zero h0) Nat.zero_lt_one) hi)
+        if prev.start = prev.stop then prev.stop + 1 else prev.stop
+    LeftmostLongestFrom pattern haystack fromPos spans[i]) ∧
+  let endPos :=
+    if h0 : spans.size = 0 then 0
+    else
+      let last := spans[spans.size - 1]'(Nat.sub_lt (Nat.pos_of_ne_zero h0) Nat.zero_lt_one)
+      if last.start = last.stop then last.stop + 1 else last.stop
+  ∀ s e, endPos ≤ s → ¬ RegexSpanMatch pattern haystack s e
+
+def SplitBySpec (haystack : String) (spans : Array MatchSpan) (parts : Array String) : Prop :=
+  parts.size = spans.size + 1 ∧
+    ∀ k (hk : k < parts.size),
+      let prevEnd := if k = 0 then 0 else (spans[k - 1]?.map MatchSpan.stop).getD 0
+      let nextStart := (spans[k]?.map MatchSpan.start).getD haystack.length
+      parts[k] = String.ofList ((haystack.toList.drop prevEnd).take (nextStart - prevEnd))
 
 private theorem getElem?_push_inv {α : Type} {xs : Array α} {x y : α} {i : Nat}
     (h : (xs.push x)[i]? = some y) : xs[i]? = some y ∨ y = x := by
@@ -857,17 +905,30 @@ private theorem regexPiece_head {s : List Char} {e : RegexExpr}
     rcases regexAtom_head ha with ⟨c, r, rfl, h1, h2, _, _, h5, h6, h7, h8⟩
     exact ⟨c, r ++ _, rfl, h1, h2, h5, h6, h7, h8⟩
 
+private theorem regexBranch_head {s : List Char} {e : RegexExpr}
+    (h : RegexSyntax .branch s e) (hne : s ≠ []) :
+    ∃ c rest, s = c :: rest ∧ c ≠ ')' ∧ c ≠ '|' ∧
+      c ≠ '*' ∧ c ≠ '+' ∧ c ≠ '?' ∧ c ≠ '{' := by
+  cases h with
+  | empty => exact absurd rfl hne
+  | single hp => exact regexPiece_head hp
+  | seq hp _ _ =>
+    rcases regexPiece_head hp with ⟨c, r, rfl, h1, h2, h3, h4, h5, h6⟩
+    exact ⟨c, r ++ _, rfl, h1, h2, h3, h4, h5, h6⟩
+
+private theorem syntaxFollow_branch_not_startsQuant {r : List Char}
+    (hf : SyntaxFollow .branch r) : ¬ StartsQuant r := by
+  rcases hf with rfl | h | h
+  · simp [StartsQuant]
+  · simp [StartsQuant, h]
+  · simp [StartsQuant, h]
+
 private theorem regexBranch_not_startsQuant {s r : List Char} {e : RegexExpr}
     (hb : RegexSyntax .branch s e) (hf : SyntaxFollow .branch r) :
     ¬ StartsQuant (s ++ r) := by
-  cases hb with
-  | empty =>
-    rcases hf with rfl | h | h
-    · simp [StartsQuant]
-    · simp [StartsQuant, h]
-    · simp [StartsQuant, h]
-  | seq hp _ =>
-    rcases regexPiece_head hp with ⟨c, rest, rfl, _, _, h1, h2, h3, h4⟩
+  by_cases hne : s = []
+  · subst hne; exact syntaxFollow_branch_not_startsQuant hf
+  · rcases regexBranch_head hb hne with ⟨c, rest, rfl, _, _, h1, h2, h3, h4⟩
     simp only [List.cons_append, StartsQuant, List.head?_cons]
     split <;> simp_all
 
@@ -909,14 +970,37 @@ private theorem regexSyntax_unique {k : RegexSyntaxKind} {s1 s2 r1 r2 : List Cha
   | empty =>
     cases h2 with
     | empty => exact ⟨rfl, rfl⟩
-    | seq hp2 _ =>
+    | single hp2 | seq hp2 _ _ =>
       rcases regexPiece_head hp2 with ⟨c, rest, rfl, h1, h2, _, _, _, _⟩
       simp only [List.nil_append, List.cons_append] at heq
       rcases hf1 with rfl | h | h
       · cases heq
       · rw [heq] at h; exact absurd (Option.some.inj h) h1
       · rw [heq] at h; exact absurd (Option.some.inj h) h2
-  | seq hp1 hb1 ihp ihb =>
+  | single hp1 ihp =>
+    cases h2 with
+    | empty =>
+      rcases regexPiece_head hp1 with ⟨c, rest, rfl, h1, h2, _, _, _, _⟩
+      simp only [List.nil_append, List.cons_append] at heq
+      rcases hf2 with rfl | h | h
+      · cases heq
+      · rw [← heq] at h; exact absurd (Option.some.inj h) h1
+      · rw [← heq] at h; exact absurd (Option.some.inj h) h2
+    | single hp2 =>
+      exact ihp hp2 (syntaxFollow_branch_not_startsQuant hf1)
+        (syntaxFollow_branch_not_startsQuant hf2) heq
+    | seq hp2 hb2 hne2 =>
+      simp only [List.append_assoc] at heq
+      rcases ihp hp2 (syntaxFollow_branch_not_startsQuant hf1)
+        (regexBranch_not_startsQuant hb2 hf2) heq with ⟨rfl, _⟩
+      have ht := List.append_cancel_left heq
+      rcases regexBranch_head hb2 hne2 with ⟨c, rest, hc, h1, h2, _, _, _, _⟩
+      rw [hc] at ht
+      rcases hf1 with rfl | h | h
+      · cases ht
+      · rw [ht] at h; exact absurd (Option.some.inj h) h1
+      · rw [ht] at h; exact absurd (Option.some.inj h) h2
+  | seq hp1 hb1 hne1 ihp ihb =>
     simp only [List.append_assoc] at heq
     cases h2 with
     | empty =>
@@ -926,7 +1010,17 @@ private theorem regexSyntax_unique {k : RegexSyntaxKind} {s1 s2 r1 r2 : List Cha
       · cases heq
       · rw [← heq] at h; exact absurd (Option.some.inj h) h1
       · rw [← heq] at h; exact absurd (Option.some.inj h) h2
-    | seq hp2 hb2 =>
+    | single hp2 =>
+      rcases ihp hp2 (regexBranch_not_startsQuant hb1 hf1)
+        (syntaxFollow_branch_not_startsQuant hf2) heq with ⟨rfl, _⟩
+      have ht := List.append_cancel_left heq
+      rcases regexBranch_head hb1 hne1 with ⟨c, rest, hc, h1, h2, _, _, _, _⟩
+      rw [hc] at ht
+      rcases hf2 with rfl | h | h
+      · cases ht
+      · rw [← ht] at h; exact absurd (Option.some.inj h) h1
+      · rw [← ht] at h; exact absurd (Option.some.inj h) h2
+    | seq hp2 hb2 _ =>
       simp only [List.append_assoc] at heq
       rcases ihp hp2 (regexBranch_not_startsQuant hb1 hf1) (regexBranch_not_startsQuant hb2 hf2) heq with ⟨rfl, rfl⟩
       rcases ihb hb2 hf1 hf2 (List.append_cancel_left heq) with ⟨rfl, rfl⟩
@@ -1427,23 +1521,92 @@ private theorem parseBraceQuantifier_sound {cs : Array Char} {braceIdx minVal ne
                     RegexQuantifier.between hdig1 hdig2 (Nat.le_of_not_gt hmn)
           · simp [hrb, hcm] at h
 
-private def SeqSrc (src : List Char) (seqRev : List Impl.Expr) : Prop :=
-  (∀ e ∈ seqRev, ImplExprWf e) ∧
-    ∀ cSrc cExpr, ImplExprWf cExpr →
-      (∃ sc, RegexSyntax .branch cSrc sc ∧ MatchEquiv sc (toSpecExpr cExpr)) →
-      ∃ sb, RegexSyntax .branch (src ++ cSrc) sb ∧
-        MatchEquiv sb (toSpecExpr (Impl.foldSeqGo cExpr seqRev))
+private def capSize (n : Nat) : Nat :=
+  min (maxExpandedNodes + 1) n
 
-private def AltsSrc (src : List Char) (altsRev : List Impl.Expr) : Prop :=
-  (∀ e ∈ altsRev, ImplExprWf e) ∧
-    ∀ cSrc cExpr, ImplExprWf cExpr →
-      (∃ sc, RegexSyntax .expr cSrc sc ∧ MatchEquiv sc (toSpecExpr cExpr)) →
-      ∃ se, RegexSyntax .expr (src ++ cSrc) se ∧
-        MatchEquiv se (toSpecExpr (Impl.foldAltGo cExpr altsRev))
+private theorem capSize_one : capSize 1 = 1 := by
+  decide
 
-private def LastSrc (src : List Char) : Option Impl.Expr → Prop
+private theorem addCap_eq (a b : Nat) :
+    Impl.addCap (capSize a) (capSize b) = capSize (a + b) := by
+  unfold Impl.addCap capSize; omega
+
+private theorem addCap_one_eq (a : Nat) :
+    Impl.addCap 1 (capSize a) = capSize (1 + a) := by
+  unfold Impl.addCap capSize maxExpandedNodes; omega
+
+private theorem mulCap_eq (k a : Nat) :
+    Impl.mulCap k (capSize a) = capSize (k * a) := by
+  unfold Impl.mulCap capSize
+  cases k with
+  | zero => simp
+  | succ m =>
+    have hne : (Nat.succ m == 0) = false := rfl
+    rw [hne]
+    simp only [Bool.false_eq_true, ite_false]
+    by_cases ha : a ≤ maxExpandedNodes + 1
+    · rw [Nat.min_eq_right ha]
+    · have hgt : maxExpandedNodes + 1 ≤ a := Nat.le_of_not_ge ha
+      rw [Nat.min_eq_left hgt]
+      have h1 : maxExpandedNodes + 1 ≤ (m + 1) * (maxExpandedNodes + 1) :=
+        Nat.le_mul_of_pos_left _ (Nat.succ_pos m)
+      have h2 : maxExpandedNodes + 1 ≤ (m + 1) * a :=
+        Nat.le_trans h1 (Nat.mul_le_mul_left _ hgt)
+      rw [Nat.min_eq_left h1, Nat.min_eq_left h2]
+
+private theorem repCap_eq (a minVal : Nat) (max? : Option Nat) :
+    Impl.repCap (capSize a) minVal max? =
+      capSize (1 + (match max? with | some maxVal => maxVal | none => if minVal == 0 then 1 else minVal) * a) := by
+  unfold Impl.repCap Impl.repCount
+  rw [mulCap_eq, addCap_one_eq]
+  rfl
+
+private theorem combineSeq_size {a b : Impl.Expr × Nat} {sa sb : RegexExpr}
+    (ha : a.2 = capSize (regexExpandedSize sa)) (hb : b.2 = capSize (regexExpandedSize sb)) :
+    (Impl.combineSeq a b).2 = capSize (regexExpandedSize (.seq sa sb)) := by
+  simp only [Impl.combineSeq, regexExpandedSize, ha, hb, addCap_eq, addCap_one_eq]
+  exact congrArg capSize (Nat.add_assoc ..).symm
+
+private theorem combineAlt_size {a b : Impl.Expr × Nat} {sa sb : RegexExpr}
+    (ha : a.2 = capSize (regexExpandedSize sa)) (hb : b.2 = capSize (regexExpandedSize sb)) :
+    (Impl.combineAlt a b).2 = capSize (regexExpandedSize (.alt sa sb)) := by
+  simp only [Impl.combineAlt, regexExpandedSize, ha, hb, addCap_eq, addCap_one_eq]
+  exact congrArg capSize (Nat.add_assoc ..).symm
+
+private theorem combineRep_size {a : Impl.Expr × Nat} {sa : RegexExpr}
+    (minVal : Nat) (max? : Option Nat)
+    (ha : a.2 = capSize (regexExpandedSize sa)) :
+    (Impl.combineRep a minVal max?).2 = capSize (regexExpandedSize (.rep sa minVal max?)) := by
+  simp only [Impl.combineRep, regexExpandedSize, ha]
+  exact repCap_eq (regexExpandedSize sa) minVal max?
+
+private def SeqSrc : List Char → List (Impl.Expr × Nat) → Prop
+  | src, [] => src = []
+  | src, p :: rest =>
+    ∃ rSrc pSrc sp,
+      src = rSrc ++ pSrc ∧
+      SeqSrc rSrc rest ∧
+      ImplExprWf p.1 ∧
+      RegexSyntax .piece pSrc sp ∧
+      MatchEquiv sp (toSpecExpr p.1) ∧
+      p.2 = capSize (regexExpandedSize sp)
+
+private def AltsSrc : List Char → List (Impl.Expr × Nat) → Prop
+  | src, [] => src = []
+  | src, b :: rest =>
+    ∃ rSrc bSrc sb,
+      src = rSrc ++ bSrc ++ ['|'] ∧
+      AltsSrc rSrc rest ∧
+      ImplExprWf b.1 ∧
+      RegexSyntax .branch bSrc sb ∧
+      MatchEquiv sb (toSpecExpr b.1) ∧
+      b.2 = capSize (regexExpandedSize sb)
+
+private def LastSrc (src : List Char) : Option (Impl.Expr × Nat) → Prop
   | none => src = []
-  | some e => ImplExprWf e ∧ ∃ sa, RegexSyntax .atom src sa ∧ MatchEquiv sa (toSpecExpr e)
+  | some p =>
+    ImplExprWf p.1 ∧ ∃ sa, RegexSyntax .atom src sa ∧
+      MatchEquiv sa (toSpecExpr p.1) ∧ p.2 = capSize (regexExpandedSize sa)
 
 private def FramesSrc (src : List Char) : List Impl.GroupFrame → Prop
   | [] => src = []
@@ -1454,79 +1617,105 @@ private def FramesSrc (src : List Char) : List Impl.GroupFrame → Prop
       AltsSrc aSrc f.altsRev ∧
       SeqSrc sSrc f.seqRev
 
-private theorem foldSeqGo_wf {acc : Impl.Expr} {xs : List Impl.Expr}
-    (ha : ImplExprWf acc) (hxs : ∀ e ∈ xs, ImplExprWf e) :
-    ImplExprWf (Impl.foldSeqGo acc xs) := by
-  induction xs generalizing acc with
-  | nil => exact ha
-  | cons e rest ih =>
-    exact ih (mkSeq_wf (hxs e (List.mem_cons_self ..)) ha)
-      (fun x hx => hxs x (List.mem_cons_of_mem _ hx))
+private theorem seqSrc_snoc {sSrc pSrc : List Char} {seqRev : List (Impl.Expr × Nat)}
+    {p : Impl.Expr × Nat} {sp : RegexExpr} (hs : SeqSrc sSrc seqRev)
+    (hwf : ImplExprWf p.1) (hp : RegexSyntax .piece pSrc sp)
+    (heq : MatchEquiv sp (toSpecExpr p.1)) (hsz : p.2 = capSize (regexExpandedSize sp)) :
+    SeqSrc (sSrc ++ pSrc) (p :: seqRev) :=
+  ⟨sSrc, pSrc, sp, rfl, hs, hwf, hp, heq, hsz⟩
 
-private theorem foldAltGo_wf {acc : Impl.Expr} {xs : List Impl.Expr}
-    (ha : ImplExprWf acc) (hxs : ∀ e ∈ xs, ImplExprWf e) :
-    ImplExprWf (Impl.foldAltGo acc xs) := by
-  induction xs generalizing acc with
-  | nil => exact ha
-  | cons e rest ih =>
-    exact ih (mkAlt_wf (hxs e (List.mem_cons_self ..)) ha)
-      (fun x hx => hxs x (List.mem_cons_of_mem _ hx))
-
-private theorem seqSrc_nil : SeqSrc [] [] :=
-  ⟨(fun _ h => by cases h), (fun _ _ _ h => h)⟩
-
-private theorem altsSrc_nil : AltsSrc [] [] :=
-  ⟨(fun _ h => by cases h), (fun _ _ _ h => h)⟩
-
-private theorem seqSrc_snoc {sSrc pSrc : List Char} {seqRev : List Impl.Expr} {p : Impl.Expr}
-    {sp : RegexExpr} (hs : SeqSrc sSrc seqRev) (hwf : ImplExprWf p)
-    (hp : RegexSyntax .piece pSrc sp) (heq : MatchEquiv sp (toSpecExpr p)) :
-    SeqSrc (sSrc ++ pSrc) (p :: seqRev) := by
-  refine ⟨fun x hx => by rcases List.mem_cons.mp hx with rfl | hm; exact hwf; exact hs.1 x hm, ?_⟩
-  intro cSrc cExpr hcwf ⟨sc, hsc, hceq⟩
-  rw [List.append_assoc]
-  exact hs.2 (pSrc ++ cSrc) (Impl.mkSeq p cExpr) (mkSeq_wf hwf hcwf)
-    ⟨.seq sp sc, .seq hp hsc, mkSeq_equiv heq hceq⟩
-
-private theorem flushLast_src {sSrc lSrc : List Char} {seqRev : List Impl.Expr}
-    {lastQuant : Option Impl.Expr} (hs : SeqSrc sSrc seqRev) (hl : LastSrc lSrc lastQuant) :
+private theorem flushLast_src {sSrc lSrc : List Char} {seqRev : List (Impl.Expr × Nat)}
+    {lastQuant : Option (Impl.Expr × Nat)} (hs : SeqSrc sSrc seqRev) (hl : LastSrc lSrc lastQuant) :
     SeqSrc (sSrc ++ lSrc) (Impl.flushLast seqRev lastQuant) := by
   cases lastQuant with
   | none => subst hl; simpa [Impl.flushLast] using hs
-  | some e =>
-    rcases hl with ⟨hwf, sa, hsa, heq⟩
-    exact seqSrc_snoc hs hwf (.atom hsa) heq
+  | some p =>
+    rcases hl with ⟨hwf, sa, hsa, heq, hsz⟩
+    exact seqSrc_snoc hs hwf (.atom hsa) heq hsz
 
-private theorem finishSeq_src {sSrc lSrc : List Char} {seqRev : List Impl.Expr}
-    {lastQuant : Option Impl.Expr} (hs : SeqSrc sSrc seqRev) (hl : LastSrc lSrc lastQuant) :
-    ImplExprWf (Impl.finishSeq seqRev lastQuant) ∧
+private theorem foldSeqGo_src {sSrc cSrc : List Char} {seqRev : List (Impl.Expr × Nat)}
+    {cPair : Impl.Expr × Nat} {sc : RegexExpr}
+    (hs : SeqSrc sSrc seqRev) (hcne : cSrc ≠ []) (hcwf : ImplExprWf cPair.1)
+    (hsc : RegexSyntax .branch cSrc sc) (hceq : MatchEquiv sc (toSpecExpr cPair.1))
+    (hcsz : cPair.2 = capSize (regexExpandedSize sc)) :
+    ImplExprWf (Impl.foldSeqGo cPair seqRev).1 ∧
+      ∃ sb, RegexSyntax .branch (sSrc ++ cSrc) sb ∧
+        MatchEquiv sb (toSpecExpr (Impl.foldSeqGo cPair seqRev).1) ∧
+        (Impl.foldSeqGo cPair seqRev).2 = capSize (regexExpandedSize sb) := by
+  induction seqRev generalizing sSrc cSrc cPair sc with
+  | nil =>
+    subst hs
+    exact ⟨hcwf, sc, by simpa using hsc, hceq, hcsz⟩
+  | cons p rest ih =>
+    rcases hs with ⟨rSrc, pSrc, sp, rfl, hr, hpwf, hp, hpeq, hpsz⟩
+    rw [List.append_assoc]
+    exact ih hr (by simp [hcne]) (mkSeq_wf hpwf hcwf) (.seq hp hsc hcne)
+      (mkSeq_equiv hpeq hceq) (combineSeq_size hpsz hcsz)
+
+private theorem finishSeq_src {sSrc lSrc : List Char} {seqRev : List (Impl.Expr × Nat)}
+    {lastQuant : Option (Impl.Expr × Nat)} (hs : SeqSrc sSrc seqRev) (hl : LastSrc lSrc lastQuant) :
+    ImplExprWf (Impl.finishSeq seqRev lastQuant).1 ∧
       ∃ sb, RegexSyntax .branch (sSrc ++ lSrc) sb ∧
-        MatchEquiv sb (toSpecExpr (Impl.finishSeq seqRev lastQuant)) := by
+        MatchEquiv sb (toSpecExpr (Impl.finishSeq seqRev lastQuant).1) ∧
+        (Impl.finishSeq seqRev lastQuant).2 = capSize (regexExpandedSize sb) := by
   have hfl := flushLast_src hs hl
-  refine ⟨foldSeqGo_wf trivial hfl.1, ?_⟩
-  simpa [Impl.finishSeq] using hfl.2 [] .empty trivial ⟨.empty, .empty, fun _ _ _ => Iff.rfl⟩
+  unfold Impl.finishSeq
+  cases hf : Impl.flushLast seqRev lastQuant with
+  | nil =>
+    rw [hf] at hfl
+    exact ⟨trivial, .empty, hfl ▸ .empty, fun _ _ _ => Iff.rfl, capSize_one.symm⟩
+  | cons last rest =>
+    rw [hf] at hfl
+    rcases hfl with ⟨rSrc, pSrc, sp, heq, hr, hpwf, hp, hpeq, hpsz⟩
+    have hpNe : pSrc ≠ [] := by
+      rcases regexPiece_head hp with ⟨_, _, hcons, _⟩
+      simp [hcons]
+    rw [heq]
+    exact foldSeqGo_src hr hpNe hpwf (.single hp) hpeq hpsz
 
-private theorem finishAlt_src {aSrc sSrc lSrc : List Char} {altsRev seqRev : List Impl.Expr}
-    {lastQuant : Option Impl.Expr} (ha : AltsSrc aSrc altsRev)
+private theorem foldAltGo_src {aSrc cSrc : List Char} {altsRev : List (Impl.Expr × Nat)}
+    {cPair : Impl.Expr × Nat} {sc : RegexExpr}
+    (ha : AltsSrc aSrc altsRev) (hcwf : ImplExprWf cPair.1)
+    (hsc : RegexSyntax .expr cSrc sc) (hceq : MatchEquiv sc (toSpecExpr cPair.1))
+    (hcsz : cPair.2 = capSize (regexExpandedSize sc)) :
+    ImplExprWf (Impl.foldAltGo cPair altsRev).1 ∧
+      ∃ se, RegexSyntax .expr (aSrc ++ cSrc) se ∧
+        MatchEquiv se (toSpecExpr (Impl.foldAltGo cPair altsRev).1) ∧
+        (Impl.foldAltGo cPair altsRev).2 = capSize (regexExpandedSize se) := by
+  induction altsRev generalizing aSrc cSrc cPair sc with
+  | nil =>
+    subst ha
+    exact ⟨hcwf, sc, by simpa using hsc, hceq, hcsz⟩
+  | cons b rest ih =>
+    rcases ha with ⟨rSrc, bSrc, sb, rfl, hr, hbwf, hb, hbeq, hbsz⟩
+    have hsrc : rSrc ++ bSrc ++ ['|'] ++ cSrc = rSrc ++ (bSrc ++ '|' :: cSrc) := by
+      simp [List.append_assoc]
+    rw [hsrc]
+    exact ih hr (mkAlt_wf hbwf hcwf) (.alt hb hsc)
+      (mkAlt_equiv hbeq hceq) (combineAlt_size hbsz hcsz)
+
+private theorem finishAlt_src {aSrc sSrc lSrc : List Char} {altsRev seqRev : List (Impl.Expr × Nat)}
+    {lastQuant : Option (Impl.Expr × Nat)} (ha : AltsSrc aSrc altsRev)
     (hs : SeqSrc sSrc seqRev) (hl : LastSrc lSrc lastQuant) :
-    ImplExprWf (Impl.foldAltGo (Impl.finishSeq seqRev lastQuant) altsRev) ∧
+    ImplExprWf (Impl.foldAltGo (Impl.finishSeq seqRev lastQuant) altsRev).1 ∧
       ∃ se, RegexSyntax .expr (aSrc ++ sSrc ++ lSrc) se ∧
-        MatchEquiv se (toSpecExpr (Impl.foldAltGo (Impl.finishSeq seqRev lastQuant) altsRev)) := by
-  rcases finishSeq_src hs hl with ⟨hwf, sb, hsb, heq⟩
-  refine ⟨foldAltGo_wf hwf ha.1, ?_⟩
+        MatchEquiv se (toSpecExpr (Impl.foldAltGo (Impl.finishSeq seqRev lastQuant) altsRev).1) ∧
+        (Impl.foldAltGo (Impl.finishSeq seqRev lastQuant) altsRev).2 = capSize (regexExpandedSize se) := by
+  rcases finishSeq_src hs hl with ⟨hwf, sb, hsb, heq, hsz⟩
   rw [List.append_assoc]
-  exact ha.2 (sSrc ++ lSrc) _ hwf ⟨sb, .branch hsb, heq⟩
+  exact foldAltGo_src ha hwf (.branch hsb) heq hsz
 
 private theorem parseLoop_sound {cs : Array Char} {i fuel : Nat}
-    {frames : List Impl.GroupFrame} {altsRev seqRev : List Impl.Expr}
-    {lastQuant : Option Impl.Expr} {expr : Impl.Expr}
+    {frames : List Impl.GroupFrame} {altsRev seqRev : List (Impl.Expr × Nat)}
+    {lastQuant : Option (Impl.Expr × Nat)} {res : Impl.Expr × Nat}
     (fSrc aSrc sSrc lSrc : List Char)
     (hi : i ≤ cs.size)
     (htake : fSrc ++ aSrc ++ sSrc ++ lSrc = cs.toList.take i)
     (hf : FramesSrc fSrc frames) (ha : AltsSrc aSrc altsRev)
     (hs : SeqSrc sSrc seqRev) (hl : LastSrc lSrc lastQuant)
-    (h : Impl.parseLoop cs i frames altsRev seqRev lastQuant fuel = .ok expr) :
-    ImplExprWf expr ∧ ∃ se, RegexSyntax .expr cs.toList se ∧ MatchEquiv se (toSpecExpr expr) := by
+    (h : Impl.parseLoop cs i frames altsRev seqRev lastQuant fuel = .ok res) :
+    ImplExprWf res.1 ∧ ∃ se, RegexSyntax .expr cs.toList se ∧
+      MatchEquiv se (toSpecExpr res.1) ∧ res.2 = capSize (regexExpandedSize se) := by
   induction fuel generalizing i frames altsRev seqRev lastQuant fSrc aSrc sSrc lSrc with
   | zero => cases h
   | succ f ih =>
@@ -1556,98 +1745,93 @@ private theorem parseLoop_sound {cs : Array Char} {i fuel : Nat}
           (fSrc ++ aSrc ++ sSrc ++ lSrc ++ ['(']) [] [] [] hlt
           (by simpa [List.append_assoc] using htake1)
           ⟨fSrc, aSrc, sSrc ++ lSrc, by simp [List.append_assoc], hf, ha, flushLast_src hs hl⟩
-          altsSrc_nil seqSrc_nil rfl h
+          rfl rfl rfl h
       by_cases h2 : c = ')'
       · subst h2
         cases frames with
         | nil => cases h
         | cons fr rest =>
           rcases hf with ⟨rSrc, paSrc, psSrc, rfl, hrf, hpa, hps⟩
-          rcases finishAlt_src ha hs hl with ⟨gwf, ge, hge, hgeq⟩
+          rcases finishAlt_src ha hs hl with ⟨gwf, ge, hge, hgeq, hgsz⟩
           exact ih (frames := rest) (altsRev := fr.altsRev) (seqRev := fr.seqRev)
             (lastQuant := some (Impl.foldAltGo (Impl.finishSeq seqRev lastQuant) altsRev))
             rSrc paSrc psSrc ('(' :: (aSrc ++ sSrc ++ lSrc) ++ [')']) hlt
             (by simpa [List.append_assoc] using htake1)
-            hrf hpa hps ⟨gwf, ge, .group hge, hgeq⟩ h
+            hrf hpa hps ⟨gwf, ge, .group hge, hgeq, hgsz⟩ h
       by_cases h3 : c = '|'
       · subst h3
-        rcases finishSeq_src hs hl with ⟨bwf, sb, hsb, hbeq⟩
-        refine ih (frames := frames) (altsRev := Impl.finishSeq seqRev lastQuant :: altsRev)
+        rcases finishSeq_src hs hl with ⟨bwf, sb, hsb, hbeq, hbsz⟩
+        exact ih (frames := frames) (altsRev := Impl.finishSeq seqRev lastQuant :: altsRev)
           (seqRev := []) (lastQuant := none)
-          fSrc (aSrc ++ sSrc ++ lSrc ++ ['|']) [] [] hlt
-          (by simpa [List.append_assoc] using htake1) hf ?_ seqSrc_nil rfl h
-        refine ⟨(fun x hx => by rcases List.mem_cons.mp hx with rfl | hm; exact bwf; exact ha.1 x hm), ?_⟩
-        intro cSrc cExpr hcwf ⟨sc, hsc, hceq⟩
-        have hres := ha.2 (sSrc ++ lSrc ++ '|' :: cSrc)
-          (Impl.mkAlt (Impl.finishSeq seqRev lastQuant) cExpr) (mkAlt_wf bwf hcwf)
-          ⟨.alt sb sc, .alt hsb hsc, mkAlt_equiv hbeq hceq⟩
-        have hsrc : aSrc ++ (sSrc ++ lSrc ++ '|' :: cSrc) = aSrc ++ sSrc ++ lSrc ++ ['|'] ++ cSrc := by
-          simp [List.append_assoc]
-        rw [hsrc] at hres
-        exact hres
+          fSrc (aSrc ++ (sSrc ++ lSrc) ++ ['|']) [] [] hlt
+          (by simpa [List.append_assoc] using htake1) hf
+          ⟨aSrc, sSrc ++ lSrc, sb, rfl, ha, bwf, hsb, hbeq, hbsz⟩ rfl rfl h
       by_cases h4 : c = '^'
       · subst h4
         exact ih (frames := frames) (altsRev := altsRev)
-          (seqRev := .anchorStart :: Impl.flushLast seqRev lastQuant) (lastQuant := none)
+          (seqRev := (.anchorStart, 1) :: Impl.flushLast seqRev lastQuant) (lastQuant := none)
           fSrc aSrc (sSrc ++ lSrc ++ ['^']) [] hlt
           (by simpa [List.append_assoc] using htake1) hf ha
-          (seqSrc_snoc (flushLast_src hs hl) trivial .anchorStart fun _ _ _ => Iff.rfl) rfl h
+          (seqSrc_snoc (flushLast_src hs hl) trivial .anchorStart (fun _ _ _ => Iff.rfl) capSize_one.symm) rfl h
       by_cases h5 : c = '$'
       · subst h5
         exact ih (frames := frames) (altsRev := altsRev)
-          (seqRev := .anchorEnd :: Impl.flushLast seqRev lastQuant) (lastQuant := none)
+          (seqRev := (.anchorEnd, 1) :: Impl.flushLast seqRev lastQuant) (lastQuant := none)
           fSrc aSrc (sSrc ++ lSrc ++ ['$']) [] hlt
           (by simpa [List.append_assoc] using htake1) hf ha
-          (seqSrc_snoc (flushLast_src hs hl) trivial .anchorEnd fun _ _ _ => Iff.rfl) rfl h
+          (seqSrc_snoc (flushLast_src hs hl) trivial .anchorEnd (fun _ _ _ => Iff.rfl) capSize_one.symm) rfl h
       by_cases h6 : c = '.'
       · subst h6
         exact ih (frames := frames) (altsRev := altsRev)
-          (seqRev := Impl.flushLast seqRev lastQuant) (lastQuant := some (.atom .anyNonNewline))
+          (seqRev := Impl.flushLast seqRev lastQuant) (lastQuant := some (.atom .anyNonNewline, 1))
           fSrc aSrc (sSrc ++ lSrc) ['.'] hlt
           (by simpa [List.append_assoc] using htake1) hf ha (flushLast_src hs hl)
-          ⟨trivial, .atom .anyNonNewline, .any, fun _ _ _ => Iff.rfl⟩ h
+          ⟨trivial, .atom .anyNonNewline, .any, (fun _ _ _ => Iff.rfl), capSize_one.symm⟩ h
       by_cases h7 : c = '*'
       · subst h7
         cases lastQuant with
         | none => cases h
         | some e =>
-          rcases hl with ⟨ewf, sa, hsa, heq⟩
+          rcases hl with ⟨ewf, sa, hsa, heq, esz⟩
           exact ih (frames := frames) (altsRev := altsRev)
-            (seqRev := Impl.mkRepeat e 0 none :: seqRev) (lastQuant := none)
+            (seqRev := Impl.combineRep e 0 none :: seqRev) (lastQuant := none)
             fSrc aSrc (sSrc ++ (lSrc ++ ['*'])) [] hlt
             (by simpa [List.append_assoc] using htake1) hf ha
-            (seqSrc_snoc hs (mkRepeat_wf ewf fun _ hm => by cases hm)
-              (.quant hsa .star) (mkRepeat_equiv heq fun _ hm => by cases hm)) rfl h
+            (seqSrc_snoc hs (mkRepeat_wf (min := 0) (max? := none) ewf fun _ hm => by cases hm)
+              (.quant hsa .star) (mkRepeat_equiv (min := 0) (max? := none) heq fun _ hm => by cases hm)
+              (combineRep_size 0 none esz)) rfl h
       by_cases h8 : c = '+'
       · subst h8
         cases lastQuant with
         | none => cases h
         | some e =>
-          rcases hl with ⟨ewf, sa, hsa, heq⟩
+          rcases hl with ⟨ewf, sa, hsa, heq, esz⟩
           exact ih (frames := frames) (altsRev := altsRev)
-            (seqRev := Impl.mkRepeat e 1 none :: seqRev) (lastQuant := none)
+            (seqRev := Impl.combineRep e 1 none :: seqRev) (lastQuant := none)
             fSrc aSrc (sSrc ++ (lSrc ++ ['+'])) [] hlt
             (by simpa [List.append_assoc] using htake1) hf ha
-            (seqSrc_snoc hs (mkRepeat_wf ewf fun _ hm => by cases hm)
-              (.quant hsa .plus) (mkRepeat_equiv heq fun _ hm => by cases hm)) rfl h
+            (seqSrc_snoc hs (mkRepeat_wf (min := 1) (max? := none) ewf fun _ hm => by cases hm)
+              (.quant hsa .plus) (mkRepeat_equiv (min := 1) (max? := none) heq fun _ hm => by cases hm)
+              (combineRep_size 1 none esz)) rfl h
       by_cases h9 : c = '?'
       · subst h9
         cases lastQuant with
         | none => cases h
         | some e =>
-          rcases hl with ⟨ewf, sa, hsa, heq⟩
+          rcases hl with ⟨ewf, sa, hsa, heq, esz⟩
           exact ih (frames := frames) (altsRev := altsRev)
-            (seqRev := Impl.mkRepeat e 0 (some 1) :: seqRev) (lastQuant := none)
+            (seqRev := Impl.combineRep e 0 (some 1) :: seqRev) (lastQuant := none)
             fSrc aSrc (sSrc ++ (lSrc ++ ['?'])) [] hlt
             (by simpa [List.append_assoc] using htake1) hf ha
-            (seqSrc_snoc hs (mkRepeat_wf ewf fun _ hm => by injection hm with e; omega)
-              (.quant hsa .question) (mkRepeat_equiv heq fun _ hm => by injection hm with e; omega)) rfl h
+            (seqSrc_snoc hs (mkRepeat_wf (min := 0) (max? := some 1) ewf fun _ hm => by injection hm with e; omega)
+              (.quant hsa .question) (mkRepeat_equiv (min := 0) (max? := some 1) heq fun _ hm => by injection hm with e; omega)
+              (combineRep_size 0 (some 1) esz)) rfl h
       by_cases h10 : c = '{'
       · subst h10
         cases lastQuant with
         | none => cases h
         | some e =>
-          rcases hl with ⟨ewf, sa, hsa, heq⟩
+          rcases hl with ⟨ewf, sa, hsa, heq, esz⟩
           dsimp only at h
           cases hbq : Impl.parseBraceQuantifier cs i with
           | error err => rw [hbq] at h; cases h
@@ -1656,10 +1840,11 @@ private theorem parseLoop_sound {cs : Array Char} {i fuel : Nat}
             rw [hbq] at h
             rcases parseBraceQuantifier_sound hci hbq with ⟨hnlt, hnle, hle, hqs⟩
             exact ih (frames := frames) (altsRev := altsRev)
-              (seqRev := Impl.mkRepeat e mv mx :: seqRev) (lastQuant := none)
+              (seqRev := Impl.combineRep e mv mx :: seqRev) (lastQuant := none)
               fSrc aSrc (sSrc ++ (lSrc ++ (cs.toList.drop i).take (nxt - i))) [] hnle
               (by rw [take_eq_take_append_slice cs.toList (by omega : i ≤ nxt), ← htake]; simp [List.append_assoc])
-              hf ha (seqSrc_snoc hs (mkRepeat_wf ewf hle) (.quant hsa hqs) (mkRepeat_equiv heq hle)) rfl h
+              hf ha (seqSrc_snoc hs (mkRepeat_wf ewf hle) (.quant hsa hqs) (mkRepeat_equiv heq hle)
+                (combineRep_size mv mx esz)) rfl h
       by_cases h11 : c = '}'
       · subst h11; cases h
       by_cases h12 : c = '['
@@ -1671,11 +1856,12 @@ private theorem parseLoop_sound {cs : Array Char} {i fuel : Nat}
           rw [hcc] at h
           rcases parseCharClass_sound hci hcc with ⟨hnlt, hnle, hcs⟩
           exact ih (frames := frames) (altsRev := altsRev)
-            (seqRev := Impl.flushLast seqRev lastQuant) (lastQuant := some (.atom (.charClass cc)))
+            (seqRev := Impl.flushLast seqRev lastQuant) (lastQuant := some (.atom (.charClass cc), 1))
             fSrc aSrc (sSrc ++ lSrc) ((cs.toList.drop i).take (nxt - i)) hnle
             (by rw [take_eq_take_append_slice cs.toList (by omega : i ≤ nxt), ← htake]; simp [List.append_assoc])
             hf ha (flushLast_src hs hl)
-            ⟨trivial, .atom (.charClass (toSpecCharClass cc)), .charClass hcs, fun _ _ _ => Iff.rfl⟩ h
+            ⟨trivial, .atom (.charClass (toSpecCharClass cc)), .charClass hcs,
+              (fun _ _ _ => Iff.rfl), capSize_one.symm⟩ h
       by_cases h13 : c = '\\'
       · subst h13
         cases hesc : Impl.scanEscape cs i false with
@@ -1691,25 +1877,845 @@ private theorem parseLoop_sound {cs : Array Char} {i fuel : Nat}
           cases esc with
           | char ch =>
             exact ih (frames := frames) (altsRev := altsRev)
-              (seqRev := Impl.flushLast seqRev lastQuant) (lastQuant := some (.atom (.lit ch)))
+              (seqRev := Impl.flushLast seqRev lastQuant) (lastQuant := some (.atom (.lit ch), 1))
               fSrc aSrc (sSrc ++ lSrc) ((cs.toList.drop i).take (i + 2 - i)) hnle htk
               hf ha (flushLast_src hs hl)
-              ⟨trivial, .atom (.lit ch), .escChar hes, fun _ _ _ => Iff.rfl⟩ h
+              ⟨trivial, .atom (.lit ch), .escChar hes, (fun _ _ _ => Iff.rfl), capSize_one.symm⟩ h
           | shorthand sh =>
             exact ih (frames := frames) (altsRev := altsRev)
-              (seqRev := Impl.flushLast seqRev lastQuant) (lastQuant := some (.atom (.shorthand sh)))
+              (seqRev := Impl.flushLast seqRev lastQuant) (lastQuant := some (.atom (.shorthand sh), 1))
               fSrc aSrc (sSrc ++ lSrc) ((cs.toList.drop i).take (i + 2 - i)) hnle htk
               hf ha (flushLast_src hs hl)
-              ⟨trivial, .atom (.shorthand (toSpecShorthand sh)), .escShorthand hes, fun _ _ _ => Iff.rfl⟩ h
+              ⟨trivial, .atom (.shorthand (toSpecShorthand sh)), .escShorthand hes,
+                (fun _ _ _ => Iff.rfl), capSize_one.symm⟩ h
       · have hns : ¬ IsRegexSpecial c := by
           simp [IsRegexSpecial, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13]
-        have hstep : Impl.parseLoop cs (i + 1) frames altsRev (Impl.flushLast seqRev lastQuant) (some (.atom (.lit c))) f = .ok expr := by
+        have hstep : Impl.parseLoop cs (i + 1) frames altsRev (Impl.flushLast seqRev lastQuant) (some (.atom (.lit c), 1)) f = .ok res := by
           split at h <;> simp_all
         exact ih (frames := frames) (altsRev := altsRev)
-          (seqRev := Impl.flushLast seqRev lastQuant) (lastQuant := some (.atom (.lit c)))
+          (seqRev := Impl.flushLast seqRev lastQuant) (lastQuant := some (.atom (.lit c), 1))
           fSrc aSrc (sSrc ++ lSrc) [c] hlt
           (by simpa [List.append_assoc] using htake1) hf ha (flushLast_src hs hl)
-          ⟨trivial, .atom (.lit c), .lit c hns, fun _ _ _ => Iff.rfl⟩ hstep
+          ⟨trivial, .atom (.lit c), .lit c hns, (fun _ _ _ => Iff.rfl), capSize_one.symm⟩ hstep
+
+private theorem getElem?_of_drop_cons {cs : Array Char} {i : Nat} {c : Char} {rest : List Char}
+    (h : cs.toList.drop i = c :: rest) :
+    cs[i]? = some c ∧ i < cs.size ∧ cs.toList.drop (i + 1) = rest := by
+  have hlt : i < cs.size := by
+    by_cases hl : i < cs.size
+    · exact hl
+    · rw [List.drop_eq_nil_of_le (by simpa using Nat.le_of_not_lt hl)] at h; cases h
+  have hcons := List.drop_eq_getElem_cons (l := cs.toList) (i := i) (by simpa using hlt)
+  rw [hcons] at h
+  injection h with hc hrest
+  refine ⟨?_, hlt, hrest⟩
+  rw [Array.getElem?_eq_getElem hlt]
+  exact congrArg some hc
+
+private theorem drop_add_of_drop_append {cs : Array Char} {i : Nat} {s rest : List Char}
+    (h : cs.toList.drop i = s ++ rest) : cs.toList.drop (i + s.length) = rest := by
+  rw [← List.drop_drop, h, List.drop_left]
+
+private theorem scanEscape_complete {cs : Array Char} {i : Nat} {inClass : Bool}
+    {tok rest : List Char} {a : RegexClassAtom}
+    (he : RegexEscape inClass tok a) (hdrop : cs.toList.drop i = tok ++ rest) :
+    ∃ esc, Impl.scanEscape cs i inClass = .ok (esc, i + tok.length) ∧ toSpecClassAtom esc = a := by
+  cases he with
+  | digit =>
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have ⟨hc1, _, _⟩ := getElem?_of_drop_cons h1
+    exact ⟨.shorthand .digit, by simp [Impl.scanEscape, hc1], rfl⟩
+  | nonDigit =>
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have ⟨hc1, _, _⟩ := getElem?_of_drop_cons h1
+    exact ⟨.shorthand .nonDigit, by simp [Impl.scanEscape, hc1], rfl⟩
+  | word =>
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have ⟨hc1, _, _⟩ := getElem?_of_drop_cons h1
+    exact ⟨.shorthand .word, by simp [Impl.scanEscape, hc1], rfl⟩
+  | nonWord =>
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have ⟨hc1, _, _⟩ := getElem?_of_drop_cons h1
+    exact ⟨.shorthand .nonWord, by simp [Impl.scanEscape, hc1], rfl⟩
+  | space =>
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have ⟨hc1, _, _⟩ := getElem?_of_drop_cons h1
+    exact ⟨.shorthand .space, by simp [Impl.scanEscape, hc1], rfl⟩
+  | nonSpace =>
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have ⟨hc1, _, _⟩ := getElem?_of_drop_cons h1
+    exact ⟨.shorthand .nonSpace, by simp [Impl.scanEscape, hc1], rfl⟩
+  | newline =>
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have ⟨hc1, _, _⟩ := getElem?_of_drop_cons h1
+    exact ⟨.char '\n', by simp [Impl.scanEscape, hc1], rfl⟩
+  | carriage =>
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have ⟨hc1, _, _⟩ := getElem?_of_drop_cons h1
+    exact ⟨.char '\r', by simp [Impl.scanEscape, hc1], rfl⟩
+  | tab =>
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have ⟨hc1, _, _⟩ := getElem?_of_drop_cons h1
+    exact ⟨.char '\t', by simp [Impl.scanEscape, hc1], rfl⟩
+  | escapedMeta c hm =>
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have ⟨hc1, _, _⟩ := getElem?_of_drop_cons h1
+    refine ⟨.char c, ?_, rfl⟩
+    unfold RegexEscapableMeta at hm
+    rcases hm with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | ⟨rfl, rfl⟩ <;>
+      simp [Impl.scanEscape, Impl.isEscapableMeta, hc1]
+
+private theorem readClassAtom_complete {cs : Array Char} {i openIdx : Nat}
+    {tok rest : List Char} {a : RegexClassAtom}
+    (ha : RegexClassAtomSyntax tok a) (hdrop : cs.toList.drop i = tok ++ rest) :
+    ∃ esc, Impl.readClassAtom cs i openIdx = .ok (esc, i + tok.length) ∧ toSpecClassAtom esc = a := by
+  cases ha with
+  | esc he =>
+    have hbs : cs[i]? = some '\\' := by
+      cases he <;> exact (getElem?_of_drop_cons hdrop).1
+    simpa [Impl.readClassAtom, hbs] using scanEscape_complete he hdrop
+  | lit c _ _ =>
+    have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdrop
+    exact ⟨.char c, by simp [Impl.readClassAtom, hc], rfl⟩
+
+private theorem parseCharClassGo_complete {cs : Array Char} {openIdx i fuel : Nat}
+    {negated : Bool} {acc : List Impl.ClassItem} {body rest : List Char}
+    {items : List RegexClassItem}
+    (hitems : RegexClassItemsSyntax body items)
+    (hdrop : cs.toList.drop i = body ++ ']' :: rest)
+    (hne : acc = [] → items ≠ [])
+    (hfuel : body.length + 1 ≤ fuel) :
+    ∃ cc, Impl.parseCharClassGo cs openIdx i negated acc fuel = .ok (cc, i + body.length + 1) := by
+  induction hitems generalizing i acc fuel with
+  | nil =>
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdrop
+      have haccNe : acc.isEmpty = false := by
+        cases acc with
+        | nil => exact absurd rfl (hne rfl)
+        | cons _ _ => rfl
+      exact ⟨{ negated, items := acc.reverse }, by simp [Impl.parseCharClassGo, hc, haccNe]⟩
+  | trailingHyphen ha =>
+    rename_i tok a
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      rw [List.append_assoc, List.cons_append, List.nil_append] at hdrop
+      rcases regexClassAtom_head ha with ⟨c0, c0r, hc0tok, hc0ne⟩
+      have hdrop0 : cs.toList.drop i = c0 :: (c0r ++ '-' :: ']' :: rest) := by
+        simpa [hc0tok] using hdrop
+      have ⟨hc0, _, _⟩ := getElem?_of_drop_cons hdrop0
+      rcases readClassAtom_complete (openIdx := openIdx) ha hdrop with ⟨first, hra, _⟩
+      have hdrop1 : cs.toList.drop (i + tok.length) = '-' :: ']' :: rest :=
+        drop_add_of_drop_append hdrop
+      have ⟨hdash, _, hdrop2⟩ := getElem?_of_drop_cons hdrop1
+      have ⟨hclose, _, _⟩ := getElem?_of_drop_cons hdrop2
+      refine ⟨{ negated, items := (Impl.ClassItem.single '-' :: Impl.escapeToClassItem first :: acc).reverse }, ?_⟩
+      unfold Impl.parseCharClassGo
+      rw [hc0]
+      split
+      · cases ‹some c0 = none›
+      · exact absurd (Option.some.inj ‹some c0 = some ']'›) hc0ne
+      · rw [hra]; dsimp only; rw [hdash]
+        simp only [beq_self_eq_true, ite_true]
+        rw [hclose]
+        simp [Nat.add_assoc]
+  | range ha hb hlohi hr ih =>
+    rename_i tok1 tok2 tail lo hi restItems
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      simp only [List.append_assoc, List.cons_append] at hdrop
+      rcases regexClassAtom_head ha with ⟨c0, c0r, hc0tok, hc0ne⟩
+      have hdrop0 : cs.toList.drop i = c0 :: (c0r ++ '-' :: (tok2 ++ (tail ++ ']' :: rest))) := by
+        simpa [hc0tok] using hdrop
+      have ⟨hc0, _, _⟩ := getElem?_of_drop_cons hdrop0
+      rcases readClassAtom_complete (openIdx := openIdx) ha hdrop with ⟨first, hra, hfa⟩
+      have hfirst : first = .char lo := by
+        cases first with
+        | char x => injection hfa with hx; subst hx; rfl
+        | shorthand _ => cases hfa
+      subst hfirst
+      have hdrop1 : cs.toList.drop (i + tok1.length) = '-' :: (tok2 ++ (tail ++ ']' :: rest)) :=
+        drop_add_of_drop_append hdrop
+      have ⟨hdash, _, hdrop2⟩ := getElem?_of_drop_cons hdrop1
+      rcases regexClassAtom_head hb with ⟨c1, c1r, hc1tok, hc1ne⟩
+      have hdrop2' : cs.toList.drop (i + tok1.length + 1) = c1 :: (c1r ++ (tail ++ ']' :: rest)) := by
+        simpa [hc1tok] using hdrop2
+      have ⟨hc1, _, _⟩ := getElem?_of_drop_cons hdrop2'
+      rcases readClassAtom_complete (openIdx := openIdx) hb hdrop2 with ⟨second, hrb, hsb⟩
+      have hsecond : second = .char hi := by
+        cases second with
+        | char x => injection hsb with hx; subst hx; rfl
+        | shorthand _ => cases hsb
+      subst hsecond
+      have hdrop3 : cs.toList.drop (i + tok1.length + 1 + tok2.length) = tail ++ ']' :: rest :=
+        drop_add_of_drop_append hdrop2
+      have ht1pos : 1 ≤ tok1.length := by rw [hc0tok]; simp
+      rcases ih (acc := .range lo hi :: acc) (fuel := f) hdrop3 (fun h => by cases h) (by simp only [List.length_append, List.length_cons] at hfuel; omega) with ⟨cc, hcc⟩
+      refine ⟨cc, ?_⟩
+      unfold Impl.parseCharClassGo
+      rw [hc0]
+      split
+      · cases ‹some c0 = none›
+      · exact absurd (Option.some.inj ‹some c0 = some ']'›) hc0ne
+      · rw [hra]; dsimp only; rw [hdash]
+        simp only [beq_self_eq_true, ite_true]
+        rw [hc1]
+        split
+        · cases ‹some c1 = none›
+        · exact absurd (Option.some.inj ‹some c1 = some ']'›) hc1ne
+        · rw [hrb]
+          simp only [hlohi, ite_true, List.length_append, List.length_cons]
+          simpa [Nat.add_assoc, Nat.add_left_comm, Nat.add_comm] using hcc
+  | item ha hneDash hr ih =>
+    rename_i tok tail a restItems
+    cases fuel with
+    | zero => omega
+    | succ f =>
+      rw [List.append_assoc] at hdrop
+      rcases regexClassAtom_head ha with ⟨c0, c0r, hc0tok, hc0ne⟩
+      have hdrop0 : cs.toList.drop i = c0 :: (c0r ++ (tail ++ ']' :: rest)) := by
+        simpa [hc0tok] using hdrop
+      have ⟨hc0, _, _⟩ := getElem?_of_drop_cons hdrop0
+      rcases readClassAtom_complete (openIdx := openIdx) ha hdrop with ⟨first, hra, _⟩
+      have hdrop1 : cs.toList.drop (i + tok.length) = tail ++ ']' :: rest :=
+        drop_add_of_drop_append hdrop
+      have hnoDash : (cs[i + tok.length]? == some '-') = false := by
+        cases tail with
+        | nil =>
+          have ⟨hclose, _, _⟩ := getElem?_of_drop_cons hdrop1
+          simp [hclose]
+        | cons ch ct =>
+          have ⟨hch, _, _⟩ := getElem?_of_drop_cons hdrop1
+          have hne' : ch ≠ '-' := fun he => hneDash (congrArg some he)
+          simp [hch, hne']
+      have htpos : 1 ≤ tok.length := by rw [hc0tok]; simp
+      rcases ih (acc := Impl.escapeToClassItem first :: acc) (fuel := f) hdrop1 (fun h => by cases h) (by simp only [List.length_append] at hfuel; omega) with ⟨cc, hcc⟩
+      refine ⟨cc, ?_⟩
+      unfold Impl.parseCharClassGo
+      rw [hc0]
+      split
+      · cases ‹some c0 = none›
+      · exact absurd (Option.some.inj ‹some c0 = some ']'›) hc0ne
+      · rw [hra]
+        simp only [hnoDash, Bool.false_eq_true, ite_false, List.length_append]
+        simpa [Nat.add_assoc] using hcc
+
+private theorem parseCharClass_complete {cs : Array Char} {openIdx : Nat}
+    {tok rest : List Char} {cc : RegexCharClass}
+    (hcc : RegexClassSyntax tok cc) (hdrop : cs.toList.drop openIdx = tok ++ rest) :
+    ∃ icc, Impl.parseCharClass cs openIdx = .ok (icc, openIdx + tok.length) := by
+  rcases hcc with ⟨body, hne, hhead, hitems, rfl⟩
+  cases hneg : cc.negated with
+  | true =>
+    simp only [hneg, ite_true, List.cons_append, List.append_assoc, List.nil_append] at hdrop ⊢
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have ⟨hcar, _, h2⟩ := getElem?_of_drop_cons h1
+    have hlen : body.length + 1 + rest.length = cs.size - (openIdx + 2) := by
+      have := congrArg List.length h2
+      simp only [List.length_drop, Array.length_toList, List.length_append, List.length_cons] at this
+      omega
+    rcases parseCharClassGo_complete (openIdx := openIdx) (i := openIdx + 2)
+      (fuel := cs.size - (openIdx + 2) + 1) (negated := true) (acc := [])
+      (body := body) hitems h2 (fun _ => hne) (by omega) with ⟨icc, hicc⟩
+    refine ⟨icc, ?_⟩
+    simp only [Impl.parseCharClass, hcar, List.length_cons, List.length_append]
+    simpa [Nat.add_assoc, Nat.add_left_comm, Nat.add_comm] using hicc
+  | false =>
+    simp only [hneg, Bool.false_eq_true, ite_false, List.cons_append, List.append_assoc, List.nil_append] at hdrop ⊢
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have hnoCar : (cs[openIdx + 1]? == some '^') = false := by
+      cases body with
+      | nil =>
+        have ⟨hclose, _, _⟩ := getElem?_of_drop_cons h1
+        simp [hclose]
+      | cons ch ct =>
+        have ⟨hch, _, _⟩ := getElem?_of_drop_cons h1
+        have hne' : ch ≠ '^' := fun he => hhead hneg (congrArg some he)
+        simp [hch, hne']
+    have hlen : body.length + 1 + rest.length = cs.size - (openIdx + 1) := by
+      have := congrArg List.length h1
+      simp only [List.length_drop, Array.length_toList, List.length_append, List.length_cons] at this
+      omega
+    rcases parseCharClassGo_complete (openIdx := openIdx) (i := openIdx + 1)
+      (fuel := cs.size - (openIdx + 1) + 1) (negated := false) (acc := [])
+      (body := body) hitems h1 (fun _ => hne) (by omega) with ⟨icc, hicc⟩
+    refine ⟨icc, ?_⟩
+    simp only [Impl.parseCharClass, hnoCar, List.length_cons, List.length_append]
+    simpa [Nat.add_assoc, Nat.add_left_comm, Nat.add_comm] using hicc
+
+private theorem foldl_digits_ge_init (ds : List Char) (acc : Nat) :
+    acc ≤ ds.foldl (fun a c => a * 10 + (c.toNat - 0x30)) acc := by
+  induction ds generalizing acc with
+  | nil => exact Nat.le_refl _
+  | cons c tl ih =>
+    simp only [List.foldl_cons]
+    exact Nat.le_trans (by omega) (ih _)
+
+private theorem scanBoundDigitsGo_complete {cs : Array Char} {braceIdx i acc count fuel : Nat}
+    {ds rest : List Char} {term : Char}
+    (hdig : ∀ c ∈ ds, IsAsciiDigit c)
+    (hterm : ¬ IsAsciiDigit term)
+    (hle : ds.foldl (fun a c => a * 10 + (c.toNat - 0x30)) acc ≤ maxRepetitionCount)
+    (hdrop : cs.toList.drop i = ds ++ term :: rest)
+    (hfuel : ds.length ≤ fuel) :
+    Impl.scanBoundDigitsGo cs braceIdx i acc count fuel =
+      .ok (i + ds.length, ds.foldl (fun a c => a * 10 + (c.toNat - 0x30)) acc, count + ds.length) := by
+  induction ds generalizing i acc count fuel with
+  | nil =>
+    cases fuel with
+    | zero => simp [Impl.scanBoundDigitsGo]
+    | succ f =>
+      have ⟨ht, _, _⟩ := getElem?_of_drop_cons hdrop
+      have hnd : Impl.isAsciiDigit term = false := by
+        simp only [Impl.isAsciiDigit, Bool.and_eq_false_imp, decide_eq_true_eq, decide_eq_false_iff_not]
+        exact fun h1 h2 => hterm ⟨h1, h2⟩
+      simp [Impl.scanBoundDigitsGo, ht, hnd]
+  | cons c tl ih =>
+    cases fuel with
+    | zero => simp at hfuel
+    | succ f =>
+      have ⟨hc, _, h1⟩ := getElem?_of_drop_cons hdrop
+      have hcd : Impl.isAsciiDigit c = true := by
+        have ⟨hlo, hhi⟩ := hdig c (List.mem_cons_self ..)
+        simp [Impl.isAsciiDigit, hlo, hhi]
+      simp only [List.foldl_cons] at hle ⊢
+      have haccLe : acc * 10 + (c.toNat - 0x30) ≤ maxRepetitionCount :=
+        Nat.le_trans (foldl_digits_ge_init tl _) hle
+      have hng : ¬(acc * 10 + (c.toNat - 0x30) > maxRepetitionCount) := by omega
+      simp only [Impl.scanBoundDigitsGo, hc, hcd, ite_true, hng, ite_false]
+      have hrec := ih (count := count + 1) (fun x hx => hdig x (List.mem_cons_of_mem _ hx)) hle h1 (by simp at hfuel; omega)
+      simpa [List.length_cons, Nat.add_assoc, Nat.add_left_comm, Nat.add_comm] using hrec
+
+private theorem parseBraceQuantifier_complete {cs : Array Char} {braceIdx : Nat}
+    {sq rest : List Char} {minVal : Nat} {max? : Option Nat}
+    (hq : RegexQuantifier sq minVal max?)
+    (hbrace : sq.head? = some '{')
+    (hdrop : cs.toList.drop braceIdx = sq ++ rest) :
+    Impl.parseBraceQuantifier cs braceIdx = .ok (minVal, max?, braceIdx + sq.length) := by
+  cases hq with
+  | star | plus | question => cases hbrace
+  | @exact ds _ hd =>
+    rcases hd with ⟨hne, hdig, rfl, hle⟩
+    simp only [List.cons_append, List.append_assoc, List.nil_append] at hdrop ⊢
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have hlen : ds.length ≤ cs.size - (braceIdx + 1) := by
+      have := congrArg List.length h1
+      simp only [List.length_drop, Array.length_toList, List.length_append, List.length_cons] at this
+      omega
+    have hs1 := scanBoundDigitsGo_complete (braceIdx := braceIdx) (acc := 0) (count := 0)
+      hdig not_digit_rbrace hle h1 hlen
+    have ⟨hrb, _, _⟩ := getElem?_of_drop_cons (drop_add_of_drop_append h1)
+    have hlenNe : (ds.length == 0) = false := beq_false_of_ne (fun h0 => hne (List.eq_nil_of_length_eq_zero h0))
+    simp only [Impl.parseBraceQuantifier, hs1, Nat.zero_add, hlenNe, Bool.false_eq_true, ite_false, hrb]
+    congr 1
+    simp [Nat.add_assoc]
+    omega
+  | @atLeast ds _ hd =>
+    rcases hd with ⟨hne, hdig, rfl, hle⟩
+    simp only [List.cons_append, List.append_assoc, List.nil_append] at hdrop ⊢
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have hlen : ds.length ≤ cs.size - (braceIdx + 1) := by
+      have := congrArg List.length h1
+      simp only [List.length_drop, Array.length_toList, List.length_append, List.length_cons] at this
+      omega
+    have hs1 := scanBoundDigitsGo_complete (braceIdx := braceIdx) (acc := 0) (count := 0)
+      hdig not_digit_comma hle h1 hlen
+    have ⟨hcm, _, h2⟩ := getElem?_of_drop_cons (drop_add_of_drop_append h1)
+    have ⟨hrb, _, _⟩ := getElem?_of_drop_cons h2
+    have hlenNe : (ds.length == 0) = false := beq_false_of_ne (fun h0 => hne (List.eq_nil_of_length_eq_zero h0))
+    simp only [Impl.parseBraceQuantifier, hs1, Nat.zero_add, hlenNe, Bool.false_eq_true, ite_false,
+      hcm, hrb, beq_self_eq_true, ite_true]
+    congr 1
+    simp [Nat.add_assoc]
+    omega
+  | @between ds1 ds2 _ _ hd1 hd2 hmn =>
+    rcases hd1 with ⟨hne1, hdig1, rfl, hle1⟩
+    rcases hd2 with ⟨hne2, hdig2, rfl, hle2⟩
+    simp only [List.cons_append, List.append_assoc, List.nil_append] at hdrop ⊢
+    have ⟨_, _, h1⟩ := getElem?_of_drop_cons hdrop
+    have hlen1 : ds1.length ≤ cs.size - (braceIdx + 1) := by
+      have := congrArg List.length h1
+      simp only [List.length_drop, Array.length_toList, List.length_append, List.length_cons] at this
+      omega
+    have hs1 := scanBoundDigitsGo_complete (braceIdx := braceIdx) (acc := 0) (count := 0)
+      hdig1 not_digit_comma hle1 h1 hlen1
+    have ⟨hcm, _, h2⟩ := getElem?_of_drop_cons (drop_add_of_drop_append h1)
+    have hnoRb : (cs[braceIdx + 1 + ds1.length + 1]? == some '}') = false := by
+      cases ds2 with
+      | nil => exact absurd rfl hne2
+      | cons d dt =>
+        have ⟨hd0, _, _⟩ := getElem?_of_drop_cons h2
+        have hne' : d ≠ '}' := fun he => not_digit_rbrace (he ▸ hdig2 d (List.mem_cons_self ..))
+        simp [hd0, hne']
+    have hlen2 : ds2.length ≤ cs.size - (braceIdx + 1 + ds1.length + 1) := by
+      have := congrArg List.length h2
+      simp only [List.length_drop, Array.length_toList, List.length_append, List.length_cons] at this
+      omega
+    have hs2 := scanBoundDigitsGo_complete (braceIdx := braceIdx) (acc := 0) (count := 0)
+      hdig2 not_digit_rbrace hle2 h2 hlen2
+    have ⟨hrb, _, _⟩ := getElem?_of_drop_cons (drop_add_of_drop_append h2)
+    have hlenNe1 : (ds1.length == 0) = false := beq_false_of_ne (fun h0 => hne1 (List.eq_nil_of_length_eq_zero h0))
+    have hlenNe2 : (ds2.length == 0) = false := beq_false_of_ne (fun h0 => hne2 (List.eq_nil_of_length_eq_zero h0))
+    have hng : ¬(ds1.foldl (fun a c => a * 10 + (c.toNat - 0x30)) 0 >
+        ds2.foldl (fun a c => a * 10 + (c.toNat - 0x30)) 0) := by omega
+    simp only [Impl.parseBraceQuantifier, hs1, Nat.zero_add, hlenNe1, Bool.false_eq_true, ite_false,
+      hcm, hnoRb, hs2, hlenNe2, hrb, bne_self_eq_false, hng, decide_false, Bool.or_self]
+    congr 1
+    simp [Nat.add_assoc]
+    omega
+
+private def exprInstCost : Impl.Expr → Nat
+  | .empty => 0
+  | .atom _ | .anchorStart | .anchorEnd => 1
+  | .seq a b => exprInstCost a + exprInstCost b
+  | .alt a b => 2 + exprInstCost a + exprInstCost b
+  | .repeat body 0 none => 2 + exprInstCost body
+  | .repeat body (m + 1) none => (m + 1) * exprInstCost body + 1
+  | .repeat body minVal (some maxVal) =>
+    minVal * exprInstCost body + (maxVal - minVal) * (exprInstCost body + 1)
+
+private def exprFuelCost : Impl.Expr → Nat
+  | .empty | .atom _ | .anchorStart | .anchorEnd => 1
+  | .seq a b => 1 + exprFuelCost a + exprFuelCost b
+  | .alt a b => 3 + exprFuelCost a + exprFuelCost b
+  | .repeat body 0 none => 2 + exprFuelCost body
+  | .repeat body (m + 1) none => (m + 1) * (exprFuelCost body + 1) + 3
+  | .repeat body minVal (some maxVal) =>
+    minVal * (exprFuelCost body + 1) + (maxVal - minVal) * (exprFuelCost body + 2) + 3
+
+private def SizedOk (p : Impl.Expr × Nat) (e : RegexExpr) : Prop :=
+  exprInstCost p.1 + 1 ≤ 3 * regexExpandedSize e ∧
+    exprFuelCost p.1 + 2 ≤ 5 * regexExpandedSize e ∧
+    p.2 = capSize (regexExpandedSize e)
+
+private theorem sizedOk_leaf {e : Impl.Expr} {se : RegexExpr}
+    (hi : exprInstCost e ≤ 1) (hf : exprFuelCost e = 1) (hs : regexExpandedSize se = 1) :
+    SizedOk (e, 1) se :=
+  ⟨by dsimp only; omega, by dsimp only; omega, by rw [hs, capSize_one]⟩
+
+private theorem mkSeq_costs {a b : Impl.Expr} :
+    exprInstCost (Impl.mkSeq a b) ≤ exprInstCost a + exprInstCost b ∧
+      exprFuelCost (Impl.mkSeq a b) ≤ 1 + exprFuelCost a + exprFuelCost b := by
+  unfold Impl.mkSeq
+  cases a <;> cases b <;> simp [Impl.isEmptyExpr, exprInstCost, exprFuelCost] <;> omega
+
+private theorem mkAlt_costs {a b : Impl.Expr} :
+    exprInstCost (Impl.mkAlt a b) ≤ 2 + exprInstCost a + exprInstCost b ∧
+      exprFuelCost (Impl.mkAlt a b) ≤ 3 + exprFuelCost a + exprFuelCost b := by
+  unfold Impl.mkAlt
+  cases a <;> cases b <;> simp [Impl.isEmptyExpr, exprInstCost, exprFuelCost] <;> omega
+
+private theorem combineSeq_sizedOk {a b : Impl.Expr × Nat} {sa sb : RegexExpr}
+    (ha : SizedOk a sa) (hb : SizedOk b sb) :
+    SizedOk (Impl.combineSeq a b) (.seq sa sb) := by
+  have ⟨hi, hf⟩ := mkSeq_costs (a := a.1) (b := b.1)
+  refine ⟨?_, ?_, combineSeq_size ha.2.2 hb.2.2⟩
+  · simp only [Impl.combineSeq, regexExpandedSize]; have := ha.1; have := hb.1; omega
+  · simp only [Impl.combineSeq, regexExpandedSize]; have := ha.2.1; have := hb.2.1; omega
+
+private theorem combineAlt_sizedOk {a b : Impl.Expr × Nat} {sa sb : RegexExpr}
+    (ha : SizedOk a sa) (hb : SizedOk b sb) :
+    SizedOk (Impl.combineAlt a b) (.alt sa sb) := by
+  have ⟨hi, hf⟩ := mkAlt_costs (a := a.1) (b := b.1)
+  refine ⟨?_, ?_, combineAlt_size ha.2.2 hb.2.2⟩
+  · simp only [Impl.combineAlt, regexExpandedSize]; have := ha.1; have := hb.1; omega
+  · simp only [Impl.combineAlt, regexExpandedSize]; have := ha.2.1; have := hb.2.1; omega
+
+private theorem combineRep_sizedOk {a : Impl.Expr × Nat} {sa : RegexExpr}
+    {minVal : Nat} {max? : Option Nat}
+    (ha : SizedOk a sa) (hm : ∀ maxVal, max? = some maxVal → minVal ≤ maxVal) :
+    SizedOk (Impl.combineRep a minVal max?) (.rep sa minVal max?) := by
+  refine ⟨?_, ?_, combineRep_size minVal max? ha.2.2⟩
+  · simp only [Impl.combineRep, Impl.mkRepeat, regexExpandedSize]
+    split
+    · simp only [exprInstCost]; omega
+    · split
+      · simp only [exprInstCost]; omega
+      · have := ha.1; simp only [Nat.one_mul]; omega
+      · cases max? with
+        | none =>
+          cases minVal with
+          | zero =>
+            change (2 + exprInstCost a.1) + 1 ≤ 3 * (1 + 1 * regexExpandedSize sa)
+            have := ha.1; omega
+          | succ m =>
+            have hne : (Nat.succ m == 0) = false := rfl
+            dsimp only [exprInstCost]
+            rw [hne]
+            simp only [Bool.false_eq_true, ite_false]
+            have hmul : (m + 1) * (exprInstCost a.1 + 1) ≤ (m + 1) * (3 * regexExpandedSize sa) :=
+              Nat.mul_le_mul_left _ ha.1
+            rw [Nat.mul_add, Nat.mul_one, ← Nat.mul_assoc, Nat.mul_comm (m + 1) 3, Nat.mul_assoc] at hmul
+            omega
+        | some maxVal =>
+          have hle := hm maxVal rfl
+          dsimp only [exprInstCost]
+          have h1 : minVal * exprInstCost a.1 + (maxVal - minVal) * (exprInstCost a.1 + 1) ≤
+              maxVal * (exprInstCost a.1 + 1) := by
+            have hstep : minVal * exprInstCost a.1 ≤ minVal * (exprInstCost a.1 + 1) :=
+              Nat.mul_le_mul_left _ (Nat.le_succ _)
+            calc minVal * exprInstCost a.1 + (maxVal - minVal) * (exprInstCost a.1 + 1)
+                ≤ minVal * (exprInstCost a.1 + 1) + (maxVal - minVal) * (exprInstCost a.1 + 1) :=
+                  Nat.add_le_add_right hstep _
+              _ = (minVal + (maxVal - minVal)) * (exprInstCost a.1 + 1) := (Nat.add_mul ..).symm
+              _ = maxVal * (exprInstCost a.1 + 1) := by rw [Nat.add_sub_cancel' hle]
+          have h2 : maxVal * (exprInstCost a.1 + 1) ≤ maxVal * (3 * regexExpandedSize sa) :=
+            Nat.mul_le_mul_left _ ha.1
+          rw [← Nat.mul_assoc, Nat.mul_comm maxVal 3, Nat.mul_assoc] at h2
+          rw [exprInstCost]
+          omega
+  · simp only [Impl.combineRep, Impl.mkRepeat, regexExpandedSize]
+    split
+    · simp only [exprFuelCost]; omega
+    · split
+      · simp only [exprFuelCost]; omega
+      · have := ha.2.1; simp only [Nat.one_mul]; omega
+      · cases max? with
+        | none =>
+          cases minVal with
+          | zero =>
+            change (2 + exprFuelCost a.1) + 2 ≤ 5 * (1 + 1 * regexExpandedSize sa)
+            have := ha.2.1; omega
+          | succ m =>
+            have hne : (Nat.succ m == 0) = false := rfl
+            dsimp only [exprFuelCost]
+            rw [hne]
+            simp only [Bool.false_eq_true, ite_false]
+            have hmul : (m + 1) * (exprFuelCost a.1 + 2) ≤ (m + 1) * (5 * regexExpandedSize sa) :=
+              Nat.mul_le_mul_left _ ha.2.1
+            rw [show exprFuelCost a.1 + 2 = (exprFuelCost a.1 + 1) + 1 by omega, Nat.mul_add, Nat.mul_one,
+              ← Nat.mul_assoc, Nat.mul_comm (m + 1) 5, Nat.mul_assoc] at hmul
+            omega
+        | some maxVal =>
+          have hle := hm maxVal rfl
+          dsimp only [exprFuelCost]
+          have h1 : minVal * (exprFuelCost a.1 + 1) + (maxVal - minVal) * (exprFuelCost a.1 + 2) ≤
+              maxVal * (exprFuelCost a.1 + 2) := by
+            have hstep : minVal * (exprFuelCost a.1 + 1) ≤ minVal * (exprFuelCost a.1 + 2) :=
+              Nat.mul_le_mul_left _ (Nat.le_succ _)
+            calc minVal * (exprFuelCost a.1 + 1) + (maxVal - minVal) * (exprFuelCost a.1 + 2)
+                ≤ minVal * (exprFuelCost a.1 + 2) + (maxVal - minVal) * (exprFuelCost a.1 + 2) :=
+                  Nat.add_le_add_right hstep _
+              _ = (minVal + (maxVal - minVal)) * (exprFuelCost a.1 + 2) := (Nat.add_mul ..).symm
+              _ = maxVal * (exprFuelCost a.1 + 2) := by rw [Nat.add_sub_cancel' hle]
+          have h2 : maxVal * (exprFuelCost a.1 + 2) ≤ maxVal * (5 * regexExpandedSize sa) :=
+            Nat.mul_le_mul_left _ ha.2.1
+          rw [← Nat.mul_assoc, Nat.mul_comm maxVal 5, Nat.mul_assoc] at h2
+          rw [exprFuelCost]
+          omega
+
+private theorem foldSeqGo_append_singleton (acc x : Impl.Expr × Nat) (xs : List (Impl.Expr × Nat)) :
+    Impl.foldSeqGo acc (xs ++ [x]) = Impl.combineSeq x (Impl.foldSeqGo acc xs) := by
+  induction xs generalizing acc with
+  | nil => rfl
+  | cons y ys ih => exact ih (Impl.combineSeq y acc)
+
+private theorem foldAltGo_append_singleton (acc x : Impl.Expr × Nat) (xs : List (Impl.Expr × Nat)) :
+    Impl.foldAltGo acc (xs ++ [x]) = Impl.combineAlt x (Impl.foldAltGo acc xs) := by
+  induction xs generalizing acc with
+  | nil => rfl
+  | cons y ys ih => exact ih (Impl.combineAlt y acc)
+
+private def ParseCompleteGoal (cs : Array Char) :
+    RegexSyntaxKind → List Char → RegexExpr → Prop
+  | .atom, s, e =>
+    ∀ i rest frames altsRev seqRev lastQuant,
+      cs.toList.drop i = s ++ rest →
+      ∃ p d, d ≤ s.length ∧ SizedOk p e ∧
+        ∀ f, d ≤ f →
+          Impl.parseLoop cs i frames altsRev seqRev lastQuant f =
+            Impl.parseLoop cs (i + s.length) frames altsRev (Impl.flushLast seqRev lastQuant) (some p) (f - d)
+  | .piece, s, e =>
+    ∀ i rest frames altsRev seqRev lastQuant,
+      cs.toList.drop i = s ++ rest →
+      ∃ p d seqRev' lastQuant', d ≤ s.length ∧ SizedOk p e ∧
+        Impl.flushLast seqRev' lastQuant' = p :: Impl.flushLast seqRev lastQuant ∧
+        ∀ f, d ≤ f →
+          Impl.parseLoop cs i frames altsRev seqRev lastQuant f =
+            Impl.parseLoop cs (i + s.length) frames altsRev seqRev' lastQuant' (f - d)
+  | .branch, s, e =>
+    ∀ i rest frames altsRev seqRev lastQuant,
+      cs.toList.drop i = s ++ rest →
+      ∃ psRev d seqRev' lastQuant', d ≤ s.length ∧
+        Impl.flushLast seqRev' lastQuant' = psRev ++ Impl.flushLast seqRev lastQuant ∧
+        (s = [] → psRev = [] ∧ e = .empty) ∧
+        (s ≠ [] → match psRev with | [] => False | last :: pre => SizedOk (Impl.foldSeqGo last pre) e) ∧
+        ∀ f, d ≤ f →
+          Impl.parseLoop cs i frames altsRev seqRev lastQuant f =
+            Impl.parseLoop cs (i + s.length) frames altsRev seqRev' lastQuant' (f - d)
+  | .expr, s, e =>
+    ∀ i rest frames altsRev,
+      cs.toList.drop i = s ++ rest →
+      ∃ bPre d seqRev' lastQuant', d ≤ s.length ∧
+        SizedOk (Impl.foldAltGo (Impl.finishSeq seqRev' lastQuant') bPre) e ∧
+        ∀ f, d ≤ f →
+          Impl.parseLoop cs i frames altsRev [] none f =
+            Impl.parseLoop cs (i + s.length) frames (bPre ++ altsRev) seqRev' lastQuant' (f - d)
+
+private theorem parseLoop_complete {cs : Array Char} {k : RegexSyntaxKind} {s : List Char}
+    {e : RegexExpr} (hs : RegexSyntax k s e) : ParseCompleteGoal cs k s e := by
+  induction hs with
+  | branch hb ih =>
+    rename_i s e
+    intro i rest frames altsRev hdrop
+    rcases ih i rest frames altsRev [] none hdrop with ⟨psRev, d, seqRev', lastQuant', hd, hfl, hemp, hne, hrun⟩
+    refine ⟨[], d, seqRev', lastQuant', hd, ?_, by simpa using hrun⟩
+    unfold Impl.finishSeq
+    rw [hfl]
+    simp only [Impl.flushLast, List.append_nil, Impl.foldAltGo]
+    by_cases hs0 : s = []
+    · rcases hemp hs0 with ⟨rfl, rfl⟩
+      exact sizedOk_leaf (Nat.zero_le _) rfl rfl
+    · have hok := hne hs0
+      cases psRev with
+      | nil => cases hok
+      | cons last pre => exact hok
+  | alt hb he ihb ihe =>
+    rename_i s1 s2 e1 e2
+    intro i rest frames altsRev hdrop
+    simp only [List.append_assoc, List.cons_append] at hdrop
+    rcases ihb i ('|' :: s2 ++ rest) frames altsRev [] none hdrop with
+      ⟨psRev1, d1, seqRev1, lastQuant1, hd1, hfl1, hemp1, hne1, hrun1⟩
+    have hb1Ok : SizedOk (Impl.finishSeq seqRev1 lastQuant1) e1 := by
+      unfold Impl.finishSeq
+      rw [hfl1]
+      simp only [Impl.flushLast, List.append_nil]
+      by_cases hs0 : s1 = []
+      · rcases hemp1 hs0 with ⟨rfl, rfl⟩
+        exact sizedOk_leaf (Nat.zero_le _) rfl rfl
+      · have hok := hne1 hs0
+        cases psRev1 with
+        | nil => cases hok
+        | cons last pre => exact hok
+    have hdropMid : cs.toList.drop (i + s1.length) = '|' :: (s2 ++ rest) :=
+      drop_add_of_drop_append hdrop
+    have ⟨hbar, _, hdrop2⟩ := getElem?_of_drop_cons hdropMid
+    rcases ihe (i + s1.length + 1) rest frames (Impl.finishSeq seqRev1 lastQuant1 :: altsRev) hdrop2 with
+      ⟨bPre2, d2, seqRev2, lastQuant2, hd2, hok2, hrun2⟩
+    refine ⟨bPre2 ++ [Impl.finishSeq seqRev1 lastQuant1], d1 + 1 + d2, seqRev2, lastQuant2,
+      by simp only [List.length_append, List.length_cons]; omega, ?_, ?_⟩
+    · rw [foldAltGo_append_singleton]
+      exact combineAlt_sizedOk hb1Ok hok2
+    · intro f hf
+      rw [hrun1 f (by omega)]
+      have hpos : 1 ≤ f - d1 := by omega
+      obtain ⟨f1, hf1⟩ := Nat.exists_eq_add_of_le' hpos
+      rw [hf1]
+      simp only [Impl.parseLoop, hbar]
+      rw [hrun2 f1 (by omega)]
+      simp only [List.length_append, List.length_cons, List.append_assoc, List.cons_append, List.nil_append]
+      rw [show i + s1.length + 1 + s2.length = i + (s1.length + (s2.length + 1)) by omega,
+        show f1 - d2 = f - (d1 + 1 + d2) by omega]
+  | empty =>
+    intro i rest frames altsRev seqRev lastQuant _
+    exact ⟨[], 0, seqRev, lastQuant, Nat.le_refl _, rfl, fun _ => ⟨rfl, rfl⟩,
+      fun h => absurd rfl h, fun _ _ => rfl⟩
+  | single hp ih =>
+    rename_i s e
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    rcases ih i rest frames altsRev seqRev lastQuant hdrop with ⟨p, d, seqRev', lastQuant', hd, hok, hfl, hrun⟩
+    exact ⟨[p], d, seqRev', lastQuant', hd, by simpa using hfl,
+      (fun hs0 => by rcases regexPiece_head hp with ⟨_, _, hc, _⟩; rw [hc] at hs0; cases hs0),
+      (fun _ => hok), hrun⟩
+  | seq hp hb hne2 ihp ihb =>
+    rename_i s1 s2 e1 e2
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    rw [List.append_assoc] at hdrop
+    rcases ihp i (s2 ++ rest) frames altsRev seqRev lastQuant hdrop with
+      ⟨p1, d1, seqRev1, lastQuant1, hd1, hok1, hfl1, hrun1⟩
+    rcases ihb (i + s1.length) rest frames altsRev seqRev1 lastQuant1 (drop_add_of_drop_append hdrop) with
+      ⟨psRev2, d2, seqRev2, lastQuant2, hd2, hfl2, _, hneOk2, hrun2⟩
+    refine ⟨psRev2 ++ [p1], d1 + d2, seqRev2, lastQuant2,
+      by simp only [List.length_append]; omega,
+      by rw [hfl2, hfl1, List.append_assoc, List.singleton_append],
+      fun hs0 => by simp [hne2] at hs0, ?_, ?_⟩
+    · intro _
+      have hok2 := hneOk2 hne2
+      cases psRev2 with
+      | nil => cases hok2
+      | cons last pre =>
+        simp only [List.cons_append]
+        rw [foldSeqGo_append_singleton]
+        exact combineSeq_sizedOk hok1 hok2
+    · intro f hf
+      rw [hrun1 f (by omega), hrun2 (f - d1) (by omega), Nat.sub_sub, Nat.add_assoc, List.length_append]
+  | anchorStart =>
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdrop
+    refine ⟨(.anchorStart, 1), 1, (.anchorStart, 1) :: Impl.flushLast seqRev lastQuant, none,
+      Nat.le_refl _, sizedOk_leaf (Nat.le_refl _) rfl rfl, rfl, fun f hf => ?_⟩
+    obtain ⟨f1, rfl⟩ := Nat.exists_eq_add_of_le' hf
+    simp [Impl.parseLoop, hc]
+  | anchorEnd =>
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdrop
+    refine ⟨(.anchorEnd, 1), 1, (.anchorEnd, 1) :: Impl.flushLast seqRev lastQuant, none,
+      Nat.le_refl _, sizedOk_leaf (Nat.le_refl _) rfl rfl, rfl, fun f hf => ?_⟩
+    obtain ⟨f1, rfl⟩ := Nat.exists_eq_add_of_le' hf
+    simp [Impl.parseLoop, hc]
+  | atom ha ih =>
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    rcases ih i rest frames altsRev seqRev lastQuant hdrop with ⟨p, d, hd, hok, hrun⟩
+    exact ⟨p, d, Impl.flushLast seqRev lastQuant, some p, hd, hok, rfl, hrun⟩
+  | quant ha hq ih =>
+    rename_i sa sq ea minVal max?
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    rw [List.append_assoc] at hdrop
+    rcases ih i (sq ++ rest) frames altsRev seqRev lastQuant hdrop with ⟨pa, d1, hd1, hok1, hrun1⟩
+    have hdropQ : cs.toList.drop (i + sa.length) = sq ++ rest := drop_add_of_drop_append hdrop
+    cases hq with
+    | star =>
+      have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdropQ
+      refine ⟨Impl.combineRep pa 0 none, d1 + 1,
+        Impl.combineRep pa 0 none :: Impl.flushLast seqRev lastQuant, none,
+        by simp; omega, combineRep_sizedOk hok1 (fun _ h => by cases h), rfl, fun f hf => ?_⟩
+      rw [hrun1 f (by omega)]
+      obtain ⟨f1, hf1⟩ := Nat.exists_eq_add_of_le' (show 1 ≤ f - d1 by omega)
+      rw [hf1]
+      simp only [Impl.parseLoop, hc, List.length_append, List.length_singleton, Nat.add_assoc]
+      rw [show f1 = f - (d1 + 1) by omega]
+    | plus =>
+      have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdropQ
+      refine ⟨Impl.combineRep pa 1 none, d1 + 1,
+        Impl.combineRep pa 1 none :: Impl.flushLast seqRev lastQuant, none,
+        by simp; omega, combineRep_sizedOk hok1 (fun _ h => by cases h), rfl, fun f hf => ?_⟩
+      rw [hrun1 f (by omega)]
+      obtain ⟨f1, hf1⟩ := Nat.exists_eq_add_of_le' (show 1 ≤ f - d1 by omega)
+      rw [hf1]
+      simp only [Impl.parseLoop, hc, List.length_append, List.length_singleton, Nat.add_assoc]
+      rw [show f1 = f - (d1 + 1) by omega]
+    | question =>
+      have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdropQ
+      refine ⟨Impl.combineRep pa 0 (some 1), d1 + 1,
+        Impl.combineRep pa 0 (some 1) :: Impl.flushLast seqRev lastQuant, none,
+        by simp; omega, combineRep_sizedOk hok1 (fun _ h => by injection h with e; omega), rfl, fun f hf => ?_⟩
+      rw [hrun1 f (by omega)]
+      obtain ⟨f1, hf1⟩ := Nat.exists_eq_add_of_le' (show 1 ≤ f - d1 by omega)
+      rw [hf1]
+      simp only [Impl.parseLoop, hc, List.length_append, List.length_singleton, Nat.add_assoc]
+      rw [show f1 = f - (d1 + 1) by omega]
+    | exact hdg =>
+      have hq' := RegexQuantifier.exact hdg
+      have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdropQ
+      have hbq := parseBraceQuantifier_complete hq' rfl hdropQ
+      refine ⟨Impl.combineRep pa _ (some _), d1 + 1,
+        Impl.combineRep pa _ (some _) :: Impl.flushLast seqRev lastQuant, none,
+        by simp; omega, combineRep_sizedOk hok1 (fun _ h => by injection h with e; omega), rfl, fun f hf => ?_⟩
+      rw [hrun1 f (by omega)]
+      obtain ⟨f1, hf1⟩ := Nat.exists_eq_add_of_le' (show 1 ≤ f - d1 by omega)
+      rw [hf1]
+      simp only [Impl.parseLoop, hc, hbq, List.length_append, Nat.add_assoc]
+      rw [show f1 = f - (d1 + 1) by omega]
+    | atLeast hdg =>
+      have hq' := RegexQuantifier.atLeast hdg
+      have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdropQ
+      have hbq := parseBraceQuantifier_complete hq' rfl hdropQ
+      refine ⟨Impl.combineRep pa _ none, d1 + 1,
+        Impl.combineRep pa _ none :: Impl.flushLast seqRev lastQuant, none,
+        by simp; omega, combineRep_sizedOk hok1 (fun _ h => by cases h), rfl, fun f hf => ?_⟩
+      rw [hrun1 f (by omega)]
+      obtain ⟨f1, hf1⟩ := Nat.exists_eq_add_of_le' (show 1 ≤ f - d1 by omega)
+      rw [hf1]
+      simp only [Impl.parseLoop, hc, hbq, List.length_append, Nat.add_assoc]
+      rw [show f1 = f - (d1 + 1) by omega]
+    | between hdg1 hdg2 hmn =>
+      have hq' := RegexQuantifier.between hdg1 hdg2 hmn
+      have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdropQ
+      have hbq := parseBraceQuantifier_complete hq' rfl hdropQ
+      refine ⟨Impl.combineRep pa _ (some _), d1 + 1,
+        Impl.combineRep pa _ (some _) :: Impl.flushLast seqRev lastQuant, none,
+        by simp; omega, combineRep_sizedOk hok1 (fun _ h => by injection h with e; omega), rfl, fun f hf => ?_⟩
+      rw [hrun1 f (by omega)]
+      obtain ⟨f1, hf1⟩ := Nat.exists_eq_add_of_le' (show 1 ≤ f - d1 by omega)
+      rw [hf1]
+      simp only [Impl.parseLoop, hc, hbq, List.length_append, Nat.add_assoc]
+      rw [show f1 = f - (d1 + 1) by omega]
+  | lit c hns =>
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdrop
+    refine ⟨(.atom (.lit c), 1), 1, Nat.le_refl _, sizedOk_leaf (Nat.le_refl _) rfl rfl, fun f hf => ?_⟩
+    obtain ⟨f1, rfl⟩ := Nat.exists_eq_add_of_le' hf
+    rw [show Impl.parseLoop cs i frames altsRev seqRev lastQuant (f1 + 1) =
+        match cs[i]? with
+        | none => match frames with | f :: _ => .error (.unclosedGroup f.openIdx) | [] => .ok (Impl.foldAltGo (Impl.finishSeq seqRev lastQuant) altsRev)
+        | some '(' => Impl.parseLoop cs (i + 1) ({ openIdx := i, altsRev, seqRev := Impl.flushLast seqRev lastQuant } :: frames) [] [] none f1
+        | some ')' => match frames with | [] => .error (.unmatchedCloseParen i) | f :: rest => Impl.parseLoop cs (i + 1) rest f.altsRev f.seqRev (some (Impl.foldAltGo (Impl.finishSeq seqRev lastQuant) altsRev)) f1
+        | some '|' => Impl.parseLoop cs (i + 1) frames (Impl.finishSeq seqRev lastQuant :: altsRev) [] none f1
+        | some '^' => Impl.parseLoop cs (i + 1) frames altsRev ((.anchorStart, 1) :: Impl.flushLast seqRev lastQuant) none f1
+        | some '$' => Impl.parseLoop cs (i + 1) frames altsRev ((.anchorEnd, 1) :: Impl.flushLast seqRev lastQuant) none f1
+        | some '.' => Impl.parseLoop cs (i + 1) frames altsRev (Impl.flushLast seqRev lastQuant) (some (.atom .anyNonNewline, 1)) f1
+        | some '*' => match lastQuant with | none => .error (.invalidQuantifier i) | some e => Impl.parseLoop cs (i + 1) frames altsRev (Impl.combineRep e 0 none :: seqRev) none f1
+        | some '+' => match lastQuant with | none => .error (.invalidQuantifier i) | some e => Impl.parseLoop cs (i + 1) frames altsRev (Impl.combineRep e 1 none :: seqRev) none f1
+        | some '?' => match lastQuant with | none => .error (.invalidQuantifier i) | some e => Impl.parseLoop cs (i + 1) frames altsRev (Impl.combineRep e 0 (some 1) :: seqRev) none f1
+        | some '{' => match lastQuant with | none => .error (.invalidQuantifier i) | some e => match Impl.parseBraceQuantifier cs i with | .error err => .error err | .ok (minVal, max?, next) => Impl.parseLoop cs next frames altsRev (Impl.combineRep e minVal max? :: seqRev) none f1
+        | some '}' => .error (.invalidQuantifier i)
+        | some '[' => match Impl.parseCharClass cs i with | .error err => .error err | .ok (cc, next) => Impl.parseLoop cs next frames altsRev (Impl.flushLast seqRev lastQuant) (some (.atom (.charClass cc), 1)) f1
+        | some '\\' => match Impl.scanEscape cs i false with | .error err => .error err | .ok (esc, next) => Impl.parseLoop cs next frames altsRev (Impl.flushLast seqRev lastQuant) (some (.atom (match esc with | .char ch => .lit ch | .shorthand sh => .shorthand sh), 1)) f1
+        | some ch => Impl.parseLoop cs (i + 1) frames altsRev (Impl.flushLast seqRev lastQuant) (some (.atom (.lit ch), 1)) f1 from rfl]
+    rw [hc]
+    split <;> simp_all [IsRegexSpecial]
+  | any =>
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    have ⟨hc, _, _⟩ := getElem?_of_drop_cons hdrop
+    refine ⟨(.atom .anyNonNewline, 1), 1, Nat.le_refl _, sizedOk_leaf (Nat.le_refl _) rfl rfl, fun f hf => ?_⟩
+    obtain ⟨f1, rfl⟩ := Nat.exists_eq_add_of_le' hf
+    simp [Impl.parseLoop, hc]
+  | escChar he =>
+    rename_i tok ch
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    have hbs : cs[i]? = some '\\' := by cases he <;> exact (getElem?_of_drop_cons hdrop).1
+    have htlen : 1 ≤ tok.length := by cases he <;> simp
+    rcases scanEscape_complete he hdrop with ⟨esc, hesc, hsa⟩
+    have hch : esc = .char ch := by cases esc with | char x => injection hsa with e; subst e; rfl | shorthand _ => cases hsa
+    subst hch
+    refine ⟨(.atom (.lit ch), 1), 1, htlen, sizedOk_leaf (Nat.le_refl _) rfl rfl, fun f hf => ?_⟩
+    obtain ⟨f1, rfl⟩ := Nat.exists_eq_add_of_le' hf
+    simp [Impl.parseLoop, hbs, hesc]
+  | escShorthand he =>
+    rename_i tok sh
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    have hbs : cs[i]? = some '\\' := by cases he <;> exact (getElem?_of_drop_cons hdrop).1
+    have htlen : 1 ≤ tok.length := by cases he <;> simp
+    rcases scanEscape_complete he hdrop with ⟨esc, hesc, hsa⟩
+    cases esc with
+    | char _ => cases hsa
+    | shorthand ish =>
+      refine ⟨(.atom (.shorthand ish), 1), 1, htlen, sizedOk_leaf (Nat.le_refl _) rfl rfl, fun f hf => ?_⟩
+      obtain ⟨f1, rfl⟩ := Nat.exists_eq_add_of_le' hf
+      simp [Impl.parseLoop, hbs, hesc]
+  | charClass hcc =>
+    rename_i tok cc
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    have hob : cs[i]? = some '[' := by rcases hcc with ⟨_, _, _, _, rfl⟩; exact (getElem?_of_drop_cons hdrop).1
+    have htlen : 1 ≤ tok.length := by rcases hcc with ⟨_, _, _, _, rfl⟩; simp
+    rcases parseCharClass_complete hcc hdrop with ⟨icc, hicc⟩
+    refine ⟨(.atom (.charClass icc), 1), 1, htlen, sizedOk_leaf (Nat.le_refl _) rfl rfl, fun f hf => ?_⟩
+    obtain ⟨f1, rfl⟩ := Nat.exists_eq_add_of_le' hf
+    simp [Impl.parseLoop, hob, hicc]
+  | group hg ih =>
+    rename_i inner eg
+    intro i rest frames altsRev seqRev lastQuant hdrop
+    simp only [List.cons_append, List.append_assoc, List.nil_append] at hdrop
+    have ⟨hop, _, hdrop1⟩ := getElem?_of_drop_cons hdrop
+    let frame : Impl.GroupFrame := { openIdx := i, altsRev, seqRev := Impl.flushLast seqRev lastQuant }
+    rcases ih (i + 1) (')' :: rest) (frame :: frames) [] hdrop1 with
+      ⟨bPre, d1, seqRev1, lastQuant1, hd1, hok1, hrun1⟩
+    have ⟨hcl, _, _⟩ := getElem?_of_drop_cons (drop_add_of_drop_append hdrop1)
+    refine ⟨Impl.foldAltGo (Impl.finishSeq seqRev1 lastQuant1) bPre, 1 + d1 + 1,
+      by simp only [List.length_cons, List.length_append]; omega,
+      hok1, fun f hf => ?_⟩
+    obtain ⟨f1, rfl⟩ := Nat.exists_eq_add_of_le' (show 1 ≤ f by omega)
+    simp only [Impl.parseLoop, hop]
+    rw [hrun1 f1 (by omega)]
+    obtain ⟨f2, hf2⟩ := Nat.exists_eq_add_of_le' (show 1 ≤ f1 - d1 by omega)
+    rw [hf2]
+    simp only [Impl.parseLoop, hcl, List.append_nil, List.length_cons, List.length_append, List.length_nil, frame]
+    rw [show i + 1 + inner.length + 1 = i + (inner.length + 1 + (0 + 1)) by omega,
+      show f2 = f1 + 1 - (1 + d1 + 1) by omega]
 
 private def FitsRepReq (R : Nat → Nat → Prop) : Nat → Nat → Nat → Prop
   | 0, p, q => p = q
@@ -2233,6 +3239,175 @@ private theorem compileLoop_sound {tasks : List Impl.CompileTask} {progRev : Lis
                 rfl with
                 ⟨_, hsz, hacc, hp, hget, m, hb, hspl, q, hr, htf⟩
               exact ⟨hsz, hacc, hp, hget, q, ⟨m, hspl, hb, hr⟩, htf⟩
+
+private def taskInstCost : Impl.CompileTask → Nat
+  | .emit e => exprInstCost e
+  | .altMid _ rhs => 1 + exprInstCost rhs
+  | .patchJmp _ | .patchSplitSecond _ => 0
+  | .emitJmpAndPatchSplit _ _ => 1
+  | .startPlus body => exprInstCost body + 1
+  | .emitPlusSplit _ => 1
+  | .repReq body n => n * exprInstCost body
+  | .repOpt body n => n * (exprInstCost body + 1)
+
+private def taskFuelCost : Impl.CompileTask → Nat
+  | .emit e => exprFuelCost e
+  | .altMid _ rhs => 2 + exprFuelCost rhs
+  | .patchJmp _ | .patchSplitSecond _ => 1
+  | .emitJmpAndPatchSplit _ _ => 1
+  | .startPlus body => exprFuelCost body + 2
+  | .emitPlusSplit _ => 1
+  | .repReq body n => n * (exprFuelCost body + 1) + 1
+  | .repOpt body n => n * (exprFuelCost body + 2) + 1
+
+private def tasksInstCost : List Impl.CompileTask → Nat
+  | [] => 0
+  | t :: rest => taskInstCost t + tasksInstCost rest
+
+private def tasksFuelCost : List Impl.CompileTask → Nat
+  | [] => 0
+  | t :: rest => taskFuelCost t + tasksFuelCost rest
+
+private theorem compileLoop_complete (tasks : List Impl.CompileTask)
+    (progRev : List Impl.Inst) (progLen : Nat) (patches : List (Nat × Impl.Inst))
+    (fuel : Nat)
+    (hinst : progLen + tasksInstCost tasks < 4 * maxExpandedNodes + 1)
+    (hfuel : tasksFuelCost tasks < fuel) :
+    ∃ prog, Impl.compileLoop tasks progRev progLen patches fuel = .ok prog := by
+  induction fuel generalizing tasks progRev progLen patches with
+  | zero => omega
+  | succ f ih =>
+    unfold Impl.compileLoop
+    cases tasks with
+    | nil =>
+      simp only [Impl.pushInst, show progLen < 4 * maxExpandedNodes + 1 by simp [tasksInstCost] at hinst; omega, ite_true]
+      exact ⟨_, rfl⟩
+    | cons task rest =>
+      simp only [tasksInstCost, tasksFuelCost] at hinst hfuel
+      cases task with
+      | emit e =>
+        cases e with
+        | empty =>
+          exact ih rest progRev progLen patches (by simp only [taskInstCost, exprInstCost] at hinst; omega)
+            (by simp only [taskFuelCost, exprFuelCost] at hfuel; omega)
+        | atom pred =>
+          simp only [Impl.pushInst, show progLen < 4 * maxExpandedNodes + 1 by simp only [taskInstCost, exprInstCost] at hinst; omega, ite_true]
+          exact ih rest _ (progLen + 1) patches (by simp only [taskInstCost, exprInstCost] at hinst; omega)
+            (by simp only [taskFuelCost, exprFuelCost] at hfuel; omega)
+        | anchorStart =>
+          simp only [Impl.pushInst, show progLen < 4 * maxExpandedNodes + 1 by simp only [taskInstCost, exprInstCost] at hinst; omega, ite_true]
+          exact ih rest _ (progLen + 1) patches (by simp only [taskInstCost, exprInstCost] at hinst; omega)
+            (by simp only [taskFuelCost, exprFuelCost] at hfuel; omega)
+        | anchorEnd =>
+          simp only [Impl.pushInst, show progLen < 4 * maxExpandedNodes + 1 by simp only [taskInstCost, exprInstCost] at hinst; omega, ite_true]
+          exact ih rest _ (progLen + 1) patches (by simp only [taskInstCost, exprInstCost] at hinst; omega)
+            (by simp only [taskFuelCost, exprFuelCost] at hfuel; omega)
+        | seq a b =>
+          exact ih (.emit a :: .emit b :: rest) progRev progLen patches
+            (by simp only [tasksInstCost, taskInstCost, exprInstCost] at hinst ⊢; omega)
+            (by simp only [tasksFuelCost, taskFuelCost, exprFuelCost] at hfuel ⊢; omega)
+        | alt a b =>
+          simp only [Impl.pushInst, show progLen < 4 * maxExpandedNodes + 1 by simp only [taskInstCost, exprInstCost] at hinst; omega, ite_true]
+          exact ih (.emit a :: .altMid progLen b :: rest) _ (progLen + 1) patches
+            (by simp only [tasksInstCost, taskInstCost, exprInstCost] at hinst ⊢; omega)
+            (by simp only [tasksFuelCost, taskFuelCost, exprFuelCost] at hfuel ⊢; omega)
+        | «repeat» body minVal max? =>
+          cases max? with
+          | none =>
+            cases minVal with
+            | zero =>
+              simp only [Impl.pushInst, show progLen < 4 * maxExpandedNodes + 1 by simp only [taskInstCost, exprInstCost] at hinst; omega, ite_true]
+              exact ih (.emit body :: .emitJmpAndPatchSplit progLen progLen :: rest) _ (progLen + 1) patches
+                (by simp only [tasksInstCost, taskInstCost, exprInstCost] at hinst ⊢; omega)
+                (by simp only [tasksFuelCost, taskFuelCost, exprFuelCost] at hfuel ⊢; omega)
+            | succ m =>
+              simp only [taskInstCost, exprInstCost, Nat.succ_mul] at hinst
+              simp only [taskFuelCost, exprFuelCost, Nat.succ_mul] at hfuel
+              by_cases hm : m == 0
+              · simp only [hm, ite_true]
+                exact ih (.startPlus body :: rest) progRev progLen patches
+                  (by simp only [tasksInstCost, taskInstCost]; omega)
+                  (by simp only [tasksFuelCost, taskFuelCost]; omega)
+              · simp only [hm, Bool.false_eq_true, ite_false]
+                exact ih (.repReq body m :: .startPlus body :: rest) progRev progLen patches
+                  (by simp only [tasksInstCost, taskInstCost]; omega)
+                  (by simp only [tasksFuelCost, taskFuelCost]; omega)
+          | some maxVal =>
+            simp only [taskInstCost, exprInstCost] at hinst
+            simp only [taskFuelCost, exprFuelCost] at hfuel
+            by_cases hopt : maxVal - minVal == 0 <;> by_cases hmin : minVal == 0
+            · simp only [hopt, hmin, ite_true]
+              exact ih rest progRev progLen patches (by omega) (by omega)
+            · simp only [hopt, hmin, ite_true, Bool.false_eq_true, ite_false]
+              exact ih (.repReq body minVal :: rest) progRev progLen patches
+                (by simp only [tasksInstCost, taskInstCost]; omega)
+                (by simp only [tasksFuelCost, taskFuelCost]; omega)
+            · simp only [hopt, hmin, ite_true, Bool.false_eq_true, ite_false]
+              exact ih (.repOpt body (maxVal - minVal) :: rest) progRev progLen patches
+                (by simp only [tasksInstCost, taskInstCost]; omega)
+                (by simp only [tasksFuelCost, taskFuelCost]; omega)
+            · simp only [hopt, hmin, Bool.false_eq_true, ite_false]
+              exact ih (.repReq body minVal :: .repOpt body (maxVal - minVal) :: rest) progRev progLen patches
+                (by simp only [tasksInstCost, taskInstCost]; omega)
+                (by simp only [tasksFuelCost, taskFuelCost]; omega)
+      | altMid splitPc rhs =>
+        simp only [Impl.pushInst, show progLen < 4 * maxExpandedNodes + 1 by simp only [taskInstCost] at hinst; omega, ite_true]
+        exact ih (.emit rhs :: .patchJmp progLen :: rest) _ (progLen + 1) _
+          (by simp only [tasksInstCost, taskInstCost] at hinst ⊢; omega)
+          (by simp only [tasksFuelCost, taskFuelCost] at hfuel ⊢; omega)
+      | patchJmp jmpPc =>
+        exact ih rest progRev progLen _ (by simp only [taskInstCost] at hinst; omega)
+          (by simp only [taskFuelCost] at hfuel; omega)
+      | patchSplitSecond splitPc =>
+        exact ih rest progRev progLen _ (by simp only [taskInstCost] at hinst; omega)
+          (by simp only [taskFuelCost] at hfuel; omega)
+      | emitJmpAndPatchSplit loopPc splitPc =>
+        simp only [Impl.pushInst, show progLen < 4 * maxExpandedNodes + 1 by simp only [taskInstCost] at hinst; omega, ite_true]
+        exact ih rest _ (progLen + 1) _ (by simp only [taskInstCost] at hinst; omega)
+          (by simp only [taskFuelCost] at hfuel; omega)
+      | startPlus body =>
+        exact ih (.emit body :: .emitPlusSplit progLen :: rest) progRev progLen patches
+          (by simp only [tasksInstCost, taskInstCost] at hinst ⊢; omega)
+          (by simp only [tasksFuelCost, taskFuelCost] at hfuel ⊢; omega)
+      | emitPlusSplit bodyStart =>
+        simp only [Impl.pushInst, show progLen < 4 * maxExpandedNodes + 1 by simp only [taskInstCost] at hinst; omega, ite_true]
+        exact ih rest _ (progLen + 1) patches (by simp only [taskInstCost] at hinst; omega)
+          (by simp only [taskFuelCost] at hfuel; omega)
+      | repReq body n =>
+        cases n with
+        | zero =>
+          exact ih rest progRev progLen patches (by simp only [taskInstCost] at hinst; omega)
+            (by simp only [taskFuelCost] at hfuel; omega)
+        | succ k =>
+          simp only [taskInstCost, Nat.succ_mul] at hinst
+          simp only [taskFuelCost, Nat.succ_mul] at hfuel
+          by_cases hk : k == 0
+          · simp only [hk, ite_true]
+            exact ih (.emit body :: rest) progRev progLen patches
+              (by simp only [tasksInstCost, taskInstCost]; omega)
+              (by simp only [tasksFuelCost, taskFuelCost]; omega)
+          · simp only [hk, Bool.false_eq_true, ite_false]
+            exact ih (.emit body :: .repReq body k :: rest) progRev progLen patches
+              (by simp only [tasksInstCost, taskInstCost]; omega)
+              (by simp only [tasksFuelCost, taskFuelCost]; omega)
+      | repOpt body n =>
+        cases n with
+        | zero =>
+          exact ih rest progRev progLen patches (by simp only [taskInstCost] at hinst; omega)
+            (by simp only [taskFuelCost] at hfuel; omega)
+        | succ k =>
+          simp only [taskInstCost, Nat.succ_mul] at hinst
+          simp only [taskFuelCost, Nat.succ_mul] at hfuel
+          simp only [Impl.pushInst, show progLen < 4 * maxExpandedNodes + 1 by omega, ite_true]
+          by_cases hk : k == 0
+          · simp only [hk, ite_true]
+            exact ih (.emit body :: .patchSplitSecond progLen :: rest) _ (progLen + 1) patches
+              (by simp only [tasksInstCost, taskInstCost]; omega)
+              (by simp only [tasksFuelCost, taskFuelCost]; omega)
+          · simp only [hk, Bool.false_eq_true, ite_false]
+            exact ih (.emit body :: .patchSplitSecond progLen :: .repOpt body k :: rest) _ (progLen + 1) patches
+              (by simp only [tasksInstCost, taskInstCost]; omega)
+              (by simp only [tasksFuelCost, taskFuelCost]; omega)
 
 private def InstBounded (prog : Array Impl.Inst) (lo hi : Nat) : Prop :=
   ∀ pc, lo ≤ pc → pc < hi →
@@ -3671,20 +4846,20 @@ private def NfaMatch (prog : Array Impl.Inst) (input : Array Char) (s e : Nat) :
   s ≤ e ∧ e ≤ input.size ∧ CanReach prog input 0 s (prog.size - 1) e
 
 private theorem findFirstLoop_full {prog : Array Impl.Inst} {input : Array Char}
-    (hwf : ProgWf prog) (pos : Nat) (seeds : Array (Nat × Nat))
+    (hwf : ProgWf prog) (fromPos pos : Nat) (seeds : Array (Nat × Nat))
     (best : Option (Nat × Nat)) (fuel : Nat)
-    (hpos : pos ≤ input.size) (hfuel : fuel = input.size - pos + 1)
+    (hfrom : fromPos ≤ pos) (hpos : pos ≤ input.size) (hfuel : fuel = input.size - pos + 1)
     (hsort : SortedSeeds seeds)
     (hseeds : ∀ (i pc s : Nat), seeds[i]? = some (pc, s) →
-      pc < prog.size ∧ s ≤ pos ∧ CanReach prog input 0 s pc pos)
-    (hbestWf : ∀ bs be, best = some (bs, be) → NfaMatch prog input bs be ∧ be ≤ pos)
-    (hbestDone : ∀ s e, NfaMatch prog input s e → e < pos → OptBetterOrEq best (s, e))
-    (hcov : ∀ s pc, s ≤ pos → CanReach prog input 0 s pc pos →
+      pc < prog.size ∧ fromPos ≤ s ∧ s ≤ pos ∧ CanReach prog input 0 s pc pos)
+    (hbestWf : ∀ bs be, best = some (bs, be) → fromPos ≤ bs ∧ NfaMatch prog input bs be ∧ be ≤ pos)
+    (hbestDone : ∀ s e, fromPos ≤ s → NfaMatch prog input s e → e < pos → OptBetterOrEq best (s, e))
+    (hcov : ∀ s pc, fromPos ≤ s → s ≤ pos → CanReach prog input 0 s pc pos →
       (∃ b, best = some b ∧ b.1 < s) ∨
       (∃ pc0 s', s' ≤ s ∧ (pc0, s') ∈ seeds.toList ∧ EpsReach prog input.size pos pc0 pc)) :
     let res := Impl.findFirstLoop prog input pos seeds best fuel
-    (∀ bs be, res = some (bs, be) → NfaMatch prog input bs be) ∧
-    (∀ s e, NfaMatch prog input s e → OptBetterOrEq res (s, e)) := by
+    (∀ bs be, res = some (bs, be) → fromPos ≤ bs ∧ NfaMatch prog input bs be) ∧
+    (∀ s e, fromPos ≤ s → NfaMatch prog input s e → OptBetterOrEq res (s, e)) := by
   induction fuel generalizing pos seeds best with
   | zero => omega
   | succ f ih =>
@@ -3694,24 +4869,24 @@ private theorem findFirstLoop_full {prog : Array Impl.Inst} {input : Array Char}
     rw [hc] at heps
     dsimp only at heps ⊢
     rcases heps with ⟨haSort, haSound, hbMono, hbSound, heComp⟩
-    have hbest'Wf : ∀ bs be, best' = some (bs, be) → NfaMatch prog input bs be ∧ be ≤ pos := by
+    have hbest'Wf : ∀ bs be, best' = some (bs, be) → fromPos ≤ bs ∧ NfaMatch prog input bs be ∧ be ≤ pos := by
       intro bs be hb
       rcases hbSound bs be hb with h0 | ⟨rfl, k, pc0, _, hsk, he⟩
       · exact hbestWf bs be h0
-      · rcases hseeds k pc0 bs hsk with ⟨_, hsle, ⟨n1, r1⟩⟩
+      · rcases hseeds k pc0 bs hsk with ⟨_, hfs, hsle, ⟨n1, r1⟩⟩
         rcases canReach_of_eps hpos he with ⟨n2, r2⟩
-        exact ⟨⟨hsle, hpos, n1 + n2, nfaRun_trans r1 r2⟩, Nat.le_refl _⟩
+        exact ⟨hfs, ⟨hsle, hpos, n1 + n2, nfaRun_trans r1 r2⟩, Nat.le_refl _⟩
     have hltLift : ∀ s, (∃ b, best = some b ∧ b.1 < s) → ∃ b', best' = some b' ∧ b'.1 < s := by
       rintro s ⟨b, hb, hlt⟩
       rcases hbMono b ⟨b, hb, betterOrEq_refl _⟩ with ⟨b', hb', hbe⟩
       exact ⟨b', hb', by unfold BetterOrEq at hbe; omega⟩
-    have hbest'Done : ∀ s e, NfaMatch prog input s e → e ≤ pos → OptBetterOrEq best' (s, e) := by
-      intro s e hm he
+    have hbest'Done : ∀ s e, fromPos ≤ s → NfaMatch prog input s e → e ≤ pos → OptBetterOrEq best' (s, e) := by
+      intro s e hfs hm he
       by_cases hlt : e < pos
-      · exact hbMono (s, e) (hbestDone s e hm hlt)
+      · exact hbMono (s, e) (hbestDone s e hfs hm hlt)
       · have hpe : e = pos := by omega
         subst hpe
-        rcases hcov s (prog.size - 1) hm.1 hm.2.2 with hbeat | ⟨pc0, s', hsle, hm0, he0⟩
+        rcases hcov s (prog.size - 1) hfs hm.1 hm.2.2 with hbeat | ⟨pc0, s', hsle, hm0, he0⟩
         · rcases hltLift s hbeat with ⟨b', hb', hlt'⟩
           exact ⟨b', hb', Or.inl hlt'⟩
         · rcases mem_toList_iff_getElem?.mp hm0 with ⟨k, hk⟩
@@ -3722,8 +4897,8 @@ private theorem findFirstLoop_full {prog : Array Impl.Inst} {input : Array Char}
     cases hin : input[pos]? with
     | none =>
       have hge := getElem?_none_ge hin
-      exact ⟨fun bs be hb => (hbest'Wf bs be hb).1,
-        fun s e hm => hbest'Done s e hm (Nat.le_trans hm.2.1 hge)⟩
+      exact ⟨fun bs be hb => ⟨(hbest'Wf bs be hb).1, (hbest'Wf bs be hb).2.1⟩,
+        fun s e hfs hm => hbest'Done s e hfs hm (Nat.le_trans hm.2.1 hge)⟩
     | some c =>
       have hlt := getElem?_some_lt hin
       let stepped := Impl.stepChars prog c (best'.map Prod.fst) active
@@ -3737,56 +4912,56 @@ private theorem findFirstLoop_full {prog : Array Impl.Inst} {input : Array Char}
       rw [hstepEq] at hst
       rcases hst with ⟨hsSort, hsSound, hsComp⟩
       have hstepWf : ∀ (i pc s : Nat), stepped[i]? = some (pc, s) →
-          pc < prog.size ∧ s ≤ pos ∧ CanReach prog input 0 s pc (pos + 1) := by
+          pc < prog.size ∧ fromPos ≤ s ∧ s ≤ pos ∧ CanReach prog input 0 s pc (pos + 1) := by
         intro i pc s hi
         rcases hsSound i pc s hi with ⟨ap, pred, hma, hap, hmp, rfl, _⟩
         rcases mem_toList_iff_getElem?.mp hma with ⟨ja, hja⟩
         rcases haSound ja ap s hja with ⟨k, pc0, _, _, hsk, he, _⟩
-        rcases hseeds k pc0 s hsk with ⟨_, hsle, ⟨n1, r1⟩⟩
+        rcases hseeds k pc0 s hsk with ⟨_, hfs, hsle, ⟨n1, r1⟩⟩
         rcases canReach_of_eps hpos he with ⟨n2, r2⟩
         have hapLt : ap + 1 < prog.size := by
           by_cases hlast : ap = prog.size - 1
           · subst hlast; rw [hwf.2.1] at hap; cases hap
           · have hbd := hwf.2.2 ap (Nat.zero_le _) (by have := getElem?_some_lt hap; omega)
             rw [hap] at hbd; omega
-        exact ⟨hapLt, hsle, n1 + n2 + 1, nfaRun_trans (nfaRun_trans r1 r2)
+        exact ⟨hapLt, hfs, hsle, n1 + n2 + 1, nfaRun_trans (nfaRun_trans r1 r2)
           (.char hap hin hmp (.refl (ap + 1) (pos + 1) hlt))⟩
       have hnextSort : SortedSeeds nextSeeds := by
         dsimp only [nextSeeds]
         cases best'.isNone
         · exact hsSort
-        · exact sortedSeeds_push hsSort (fun i p hp => Nat.le_succ_of_le (hstepWf i p.1 p.2 hp).2.1)
+        · exact sortedSeeds_push hsSort (fun i p hp => Nat.le_succ_of_le (hstepWf i p.1 p.2 hp).2.2.1)
       have hnextWf : ∀ (i pc s : Nat), nextSeeds[i]? = some (pc, s) →
-          pc < prog.size ∧ s ≤ pos + 1 ∧ CanReach prog input 0 s pc (pos + 1) := by
+          pc < prog.size ∧ fromPos ≤ s ∧ s ≤ pos + 1 ∧ CanReach prog input 0 s pc (pos + 1) := by
         intro i pc s hi
         dsimp only [nextSeeds] at hi
         cases hbn : best'.isNone with
         | false =>
           rw [hbn] at hi
-          have ⟨h1, h2, h3⟩ := hstepWf i pc s hi
-          exact ⟨h1, Nat.le_succ_of_le h2, h3⟩
+          have ⟨h1, h2, h3, h4⟩ := hstepWf i pc s hi
+          exact ⟨h1, h2, Nat.le_succ_of_le h3, h4⟩
         | true =>
           rw [hbn] at hi
           rcases getElem?_push_inv hi with h0 | he
-          · have ⟨h1, h2, h3⟩ := hstepWf i pc s h0
-            exact ⟨h1, Nat.le_succ_of_le h2, h3⟩
+          · have ⟨h1, h2, h3, h4⟩ := hstepWf i pc s h0
+            exact ⟨h1, h2, Nat.le_succ_of_le h3, h4⟩
           · injection he with h1 h2; subst h1 h2
-            exact ⟨hwf.1, Nat.le_refl _, 0, .refl 0 (pos + 1) hlt⟩
+            exact ⟨hwf.1, by omega, Nat.le_refl _, 0, .refl 0 (pos + 1) hlt⟩
       have hstepSub : ∀ x ∈ stepped.toList, x ∈ nextSeeds.toList := by
         intro x hx
         dsimp only [nextSeeds]
         cases best'.isNone
         · exact hx
         · simp [hx]
-      have hnextCov : ∀ s pc, s ≤ pos + 1 → CanReach prog input 0 s pc (pos + 1) →
+      have hnextCov : ∀ s pc, fromPos ≤ s → s ≤ pos + 1 → CanReach prog input 0 s pc (pos + 1) →
           (∃ b, best' = some b ∧ b.1 < s) ∨
           (∃ pc0 s', s' ≤ s ∧ (pc0, s') ∈ nextSeeds.toList ∧ EpsReach prog input.size (pos + 1) pc0 pc) := by
-        intro s pc hsle hreach
+        intro s pc hfs hsle hreach
         by_cases hseq : s = pos + 1
         · subst hseq
           cases hb' : best' with
           | some b =>
-            have ⟨hm, hble⟩ := hbest'Wf b.1 b.2 hb'
+            have ⟨_, hm, hble⟩ := hbest'Wf b.1 b.2 hb'
             have h12 := hm.1
             exact Or.inl ⟨b, rfl, by omega⟩
           | none =>
@@ -3795,7 +4970,7 @@ private theorem findFirstLoop_full {prog : Array Impl.Inst} {input : Array Char}
         · rcases canReach_split_at (by omega : s ≤ pos) (Nat.lt_succ_self pos) hreach with
             ⟨ap, pred, c', hr1, hap, hc', hmp, hr2⟩
           rw [hin] at hc'; injection hc' with hce; subst hce
-          rcases hcov s ap (by omega) hr1 with hbeat | ⟨pc1, s1, hs1le, hm1, he1⟩
+          rcases hcov s ap hfs (by omega) hr1 with hbeat | ⟨pc1, s1, hs1le, hm1, he1⟩
           · exact Or.inl (hltLift s hbeat)
           · rcases mem_toList_iff_getElem?.mp hm1 with ⟨k, hk⟩
             rcases heComp k pc1 s1 ap hk he1 with ⟨b, hb, hblt⟩ | ⟨hat, _⟩
@@ -3810,20 +4985,20 @@ private theorem findFirstLoop_full {prog : Array Impl.Inst} {input : Array Char}
               · exact Or.inr ⟨ap + 1, s2, by omega, hstepSub _ hmem, (canReach_eq_pos_iff.mp hr2).2⟩
       show (let res := if nextSeeds.isEmpty = true then best'
           else Impl.findFirstLoop prog input (pos + 1) nextSeeds best' f
-        (∀ bs be, res = some (bs, be) → NfaMatch prog input bs be) ∧
-        (∀ s e, NfaMatch prog input s e → OptBetterOrEq res (s, e)))
+        (∀ bs be, res = some (bs, be) → fromPos ≤ bs ∧ NfaMatch prog input bs be) ∧
+        (∀ s e, fromPos ≤ s → NfaMatch prog input s e → OptBetterOrEq res (s, e)))
       dsimp only
       split
       · next hemp =>
-        refine ⟨fun bs be hb => (hbest'Wf bs be hb).1, fun s e hm => ?_⟩
+        refine ⟨fun bs be hb => ⟨(hbest'Wf bs be hb).1, (hbest'Wf bs be hb).2.1⟩, fun s e hfs hm => ?_⟩
         by_cases hle : e ≤ pos
-        · exact hbest'Done s e hm hle
+        · exact hbest'Done s e hfs hm hle
         · have hsz : nextSeeds.size = 0 := by simpa [Array.isEmpty, nextSeeds, stepped] using hemp
           by_cases hsgt : pos < s
           · cases hb' : best' with
             | none => simp [nextSeeds, hb'] at hsz
             | some b =>
-              have ⟨hmb, hble⟩ := hbest'Wf b.1 b.2 hb'
+              have ⟨_, hmb, hble⟩ := hbest'Wf b.1 b.2 hb'
               have h12 := hmb.1
               exact ⟨b, rfl, Or.inl (by omega)⟩
           · rcases canReach_split_at (by omega) (by omega : pos < e) hm.2.2 with
@@ -3831,64 +5006,104 @@ private theorem findFirstLoop_full {prog : Array Impl.Inst} {input : Array Char}
             rcases hr1 with ⟨n1, r1⟩
             have hrp : CanReach prog input 0 s (ap + 1) (pos + 1) :=
               ⟨n1 + 1, nfaRun_trans r1 (.char hap hc' hmp (.refl (ap + 1) (pos + 1) hlt))⟩
-            rcases hnextCov s (ap + 1) (by omega) hrp with ⟨b, hb, hblt⟩ | ⟨_, _, _, hm0, _⟩
+            rcases hnextCov s (ap + 1) hfs (by omega) hrp with ⟨b, hb, hblt⟩ | ⟨_, _, _, hm0, _⟩
             · exact ⟨b, hb, Or.inl hblt⟩
             · rcases mem_toList_iff_getElem?.mp hm0 with ⟨k, hk⟩
               have := getElem?_some_lt hk; omega
-      · exact ih (pos + 1) nextSeeds best' hlt (by omega) hnextSort hnextWf
-          (fun bs be hb => have ⟨h1, h2⟩ := hbest'Wf bs be hb; ⟨h1, Nat.le_succ_of_le h2⟩)
-          (fun s e hm he => hbest'Done s e hm (Nat.le_of_lt_succ he))
+      · exact ih (pos + 1) nextSeeds best' (by omega) hlt (by omega) hnextSort hnextWf
+          (fun bs be hb => have ⟨h1, h2, h3⟩ := hbest'Wf bs be hb; ⟨h1, h2, Nat.le_succ_of_le h3⟩)
+          (fun s e hfs hm he => hbest'Done s e hfs hm (Nat.le_of_lt_succ he))
           hnextCov
 
 private theorem compilePattern_sound {pattern : String} {prog : Array Impl.Inst}
     (h : Impl.compilePattern pattern = .ok prog) :
     ProgWf prog ∧
+      (∃ se, RegexSyntax .expr pattern.toList se ∧ regexExpandedSize se ≤ maxExpandedNodes) ∧
       ∀ haystack s e,
         CanReach prog haystack.toList.toArray 0 s (prog.size - 1) e ↔
           RegexSpanMatch pattern haystack s e := by
   unfold Impl.compilePattern at h
   let cs := pattern.toList.toArray
   dsimp only at h
-  change (match Impl.parseLoop cs 0 [] [] [] none (cs.size + 1) with
-    | Except.error e => Except.error e
-    | Except.ok expr => Impl.compileLoop [.emit expr] [] 0 [] (16 * maxInstructions + 16)) = Except.ok prog at h
   cases hp : Impl.parseLoop cs 0 [] [] [] none (cs.size + 1) with
   | error err => rw [hp] at h; cases h
-  | ok expr =>
+  | ok res =>
+    rcases res with ⟨expr, expandedNodes⟩
     rw [hp] at h
-    rcases parseLoop_sound (frames := []) (altsRev := []) (seqRev := []) (lastQuant := none)
-      [] [] [] [] (Nat.zero_le _) (by simp) rfl altsSrc_nil seqSrc_nil rfl hp with
-      ⟨hwfExpr, se, hse, hequiv⟩
-    have hse' : RegexSyntax .expr pattern.toList se := by simpa [cs] using hse
-    rcases compileLoop_sound (tasks := [.emit expr]) (progRev := []) (progLen := 0) (patches := [])
-      rfl (fun _ hx => by cases hx) (fun _ hx => by cases hx)
-      List.nodup_nil h with ⟨hsz, hacc, _, _, q, hfit, hqfin⟩
-    dsimp only [TasksFit] at hqfin
-    subst hqfin
-    have ⟨_, hbd⟩ := fitsAt_bounds hfit
-    refine ⟨⟨hsz, hacc, hbd⟩, fun haystack s e => ?_⟩
-    let input := haystack.toList.toArray
-    have hmatchIff : CanReach prog input 0 s (prog.size - 1) e ↔ RegexMatch haystack.toList (toSpecExpr expr) s e := by
+    dsimp only at h
+    split at h
+    · next hszLe =>
+      rcases parseLoop_sound (frames := []) (altsRev := []) (seqRev := []) (lastQuant := none)
+        [] [] [] [] (Nat.zero_le _) (by simp) rfl rfl rfl rfl hp with
+        ⟨hwfExpr, se, hse, hequiv, hcap⟩
+      have hse' : RegexSyntax .expr pattern.toList se := by simpa [cs] using hse
+      have hexpLe : regexExpandedSize se ≤ maxExpandedNodes := by
+        unfold capSize at hcap; dsimp only at hcap; omega
+      rcases compileLoop_sound (tasks := [.emit expr]) (progRev := []) (progLen := 0) (patches := [])
+        rfl (fun _ hx => by cases hx) (fun _ hx => by cases hx)
+        List.nodup_nil h with ⟨hsz, hacc, _, _, q, hfit, hqfin⟩
+      dsimp only [TasksFit] at hqfin
+      subst hqfin
+      have ⟨_, hbd⟩ := fitsAt_bounds hfit
+      refine ⟨⟨hsz, hacc, hbd⟩, ⟨se, hse', hexpLe⟩, fun haystack s e => ?_⟩
+      let input := haystack.toList.toArray
+      have hmatchIff : CanReach prog input 0 s (prog.size - 1) e ↔ RegexMatch haystack.toList (toSpecExpr expr) s e := by
+        constructor
+        · rintro ⟨n, hrun⟩
+          rcases fitsAt_sound hwfExpr hfit (Or.inr (Nat.le_refl (prog.size - 1))) hrun with ⟨k, n2, _, hm, hrem⟩
+          have hke : k = e := by
+            cases hrem with
+            | refl _ _ _ => rfl
+            | eps hs _ => cases hs <;> simp_all
+            | char hp' _ _ _ => rw [hacc] at hp'; cases hp'
+          subst hke
+          simpa [input] using hm
+        · intro hm
+          exact fitsAt_complete hfit (by simpa [input] using hm)
+      rw [hmatchIff]
       constructor
-      · rintro ⟨n, hrun⟩
-        rcases fitsAt_sound hwfExpr hfit (Or.inr (Nat.le_refl (prog.size - 1))) hrun with ⟨k, n2, _, hm, hrem⟩
-        have hke : k = e := by
-          cases hrem with
-          | refl _ _ _ => rfl
-          | eps hs _ => cases hs <;> simp_all
-          | char hp' _ _ _ => rw [hacc] at hp'; cases hp'
-        subst hke
-        simpa [input] using hm
       · intro hm
-        exact fitsAt_complete hfit (by simpa [input] using hm)
-    rw [hmatchIff]
-    constructor
-    · intro hm
-      exact ⟨se, hse', (hequiv haystack.toList s e).mpr hm⟩
-    · rintro ⟨se2, hse2, hm2⟩
-      have ⟨_, hEq⟩ := regexSyntax_unique hse' hse2 (Or.inl rfl) (Or.inl rfl) (by simp)
-      subst hEq
-      exact (hequiv haystack.toList s e).mp hm2
+        exact ⟨se, hse', (hequiv haystack.toList s e).mpr hm⟩
+      · rintro ⟨se2, hse2, hm2⟩
+        have ⟨_, hEq⟩ := regexSyntax_unique hse' hse2 (Or.inl rfl) (Or.inl rfl) (by simp)
+        subst hEq
+        exact (hequiv haystack.toList s e).mp hm2
+    · cases h
+
+private theorem compilePattern_complete {pattern : String} {e : RegexExpr}
+    (hs : RegexSyntax .expr pattern.toList e) (hsz : regexExpandedSize e ≤ maxExpandedNodes) :
+    ∃ prog, Impl.compilePattern pattern = .ok prog := by
+  unfold Impl.compilePattern
+  let cs := pattern.toList.toArray
+  have hdrop : cs.toList.drop 0 = pattern.toList ++ [] := by simp [cs]
+  rcases parseLoop_complete hs 0 [] [] [] hdrop with ⟨bPre, d, seqRev', lastQuant', hd, hok, hrun⟩
+  have hparse : Impl.parseLoop cs 0 [] [] [] none (cs.size + 1) =
+      .ok (Impl.foldAltGo (Impl.finishSeq seqRev' lastQuant') bPre) := by
+    rw [hrun (cs.size + 1) (by simp [cs]; omega)]
+    have hrem : 1 ≤ cs.size + 1 - d := by simp [cs]; omega
+    obtain ⟨f1, hf1⟩ := Nat.exists_eq_add_of_le' hrem
+    rw [hf1]
+    have hnone : cs[0 + pattern.toList.length]? = none :=
+      Array.getElem?_eq_none (by simp [cs])
+    simp only [Nat.zero_add, List.append_nil] at hnone ⊢
+    rw [show Impl.parseLoop cs pattern.toList.length [] bPre seqRev' lastQuant' (f1 + 1) =
+        match cs[pattern.toList.length]? with
+        | none => .ok (Impl.foldAltGo (Impl.finishSeq seqRev' lastQuant') bPre)
+        | some _ => Impl.parseLoop cs pattern.toList.length [] bPre seqRev' lastQuant' (f1 + 1) by
+      cases hq : cs[pattern.toList.length]? with
+      | none => rw [Impl.parseLoop.eq_def, hq]
+      | some _ => rfl]
+    rw [hnone]
+  dsimp only
+  rw [show Impl.parseLoop pattern.toList.toArray 0 [] [] [] none (pattern.toList.toArray.size + 1) =
+      .ok (Impl.foldAltGo (Impl.finishSeq seqRev' lastQuant') bPre) from hparse]
+  rcases hok with ⟨hinst, hfuel, hcap⟩
+  have hle : (Impl.foldAltGo (Impl.finishSeq seqRev' lastQuant') bPre).2 ≤ maxExpandedNodes := by
+    rw [hcap]; unfold capSize; omega
+  simp only [hle, ite_true]
+  exact compileLoop_complete [.emit _] [] 0 [] (8 * maxExpandedNodes + 1)
+    (by simp only [tasksInstCost, taskInstCost]; omega)
+    (by simp only [tasksFuelCost, taskFuelCost]; omega)
 
 private theorem updateBest_spec (startPos pos s : Nat) (best : Option (Nat × Nat))
     (hs : startPos ≤ s) (hsp : s ≤ pos)
@@ -4336,6 +5551,34 @@ theorem findFirst_bounds (pattern haystack : String) (span : MatchSpan)
       have hlen : e ≤ haystack.length := by simpa [String.length_toList] using he
       exact ⟨hse, hlen, mkSpan_matched haystack s e⟩
 
+theorem validate_iff_regexSyntax (pattern : String) :
+    validate pattern = .ok () ↔
+      ∃ e, RegexSyntax .expr pattern.toList e ∧ regexExpandedSize e ≤ maxExpandedNodes := by
+  unfold validate Impl.validate
+  constructor
+  · intro h
+    cases hc : Impl.compilePattern pattern with
+    | error e => rw [hc] at h; cases h
+    | ok prog => exact (compilePattern_sound hc).2.1
+  · rintro ⟨e, hs, hsz⟩
+    rcases compilePattern_complete hs hsz with ⟨prog, hc⟩
+    rw [hc]
+
+theorem entry_errors_eq_validate (pattern haystack replacement : String) (err : RegexError)
+    (h : validate pattern = .error err) :
+    isFullMatch pattern haystack = .error err ∧
+      isMatch pattern haystack = .error err ∧
+      findFirst pattern haystack = .error err ∧
+      findAll pattern haystack = .error err ∧
+      splitBy pattern haystack = .error err ∧
+      replaceAll pattern haystack replacement = .error err := by
+  unfold validate Impl.validate at h
+  unfold isFullMatch isMatch findFirst findAll splitBy replaceAll
+    Impl.isFullMatch Impl.isMatch Impl.findFirst Impl.findAll Impl.splitBy Impl.replaceAll
+  cases hc : Impl.compilePattern pattern with
+  | error e => rw [hc] at h; injection h with he; subst he; simp
+  | ok prog => rw [hc] at h; cases h
+
 theorem isFullMatch_iff (pattern haystack : String) (h : validate pattern = .ok ()) :
     isFullMatch pattern haystack = .ok true ↔ RegexSpanMatch pattern haystack 0 haystack.length := by
   unfold validate Impl.validate at h
@@ -4343,7 +5586,7 @@ theorem isFullMatch_iff (pattern haystack : String) (h : validate pattern = .ok 
   cases hc : Impl.compilePattern pattern with
   | error e => rw [hc] at h; cases h
   | ok prog =>
-    rcases compilePattern_sound hc with ⟨hwf, hreach⟩
+    rcases compilePattern_sound hc with ⟨hwf, _, hreach⟩
     simp only [Except.ok.injEq]
     have hloop := fullMatchLoop_iff (input := haystack.toList.toArray) hwf 0 #[(0, 0)]
       (haystack.toList.toArray.size + 1) (Nat.zero_le _) rfl
@@ -4357,6 +5600,95 @@ theorem isFullMatch_iff (pattern haystack : String) (h : validate pattern = .ok 
       (fun pc hr => ⟨0, by simp, (canReach_eq_pos_iff.mp hr).2⟩)
     rw [hloop]
     simpa [String.length_toList] using hreach haystack 0 haystack.length
+
+private theorem findFirstBounds_full {pattern haystack : String} {prog : Array Impl.Inst}
+    (hc : Impl.compilePattern pattern = .ok prog) (fromPos : Nat) :
+    let input := haystack.toList.toArray
+    (∀ s e, Impl.findFirstBounds prog input fromPos = some (s, e) →
+      LeftmostLongestFrom pattern haystack fromPos (Impl.mkSpan input (s, e))) ∧
+    (Impl.findFirstBounds prog input fromPos = none →
+      ∀ s e, fromPos ≤ s → ¬ RegexSpanMatch pattern haystack s e) := by
+  rcases compilePattern_sound hc with ⟨hwf, _, hreach⟩
+  let input := haystack.toList.toArray
+  have hnfaIff : ∀ s e, NfaMatch prog input s e ↔ RegexSpanMatch pattern haystack s e := by
+    intro s e
+    constructor
+    · intro hm; exact (hreach haystack s e).mp hm.2.2
+    · intro hsm
+      rcases hsm with ⟨se, hse, hmatch⟩
+      have ⟨h1, h2⟩ := regexMatch_bounds haystack.toList se hmatch
+      exact ⟨h1, by simpa [input, String.length_toList] using h2,
+        (hreach haystack s e).mpr ⟨se, hse, hmatch⟩⟩
+  by_cases hgt : fromPos > input.size
+  · have hnone : Impl.findFirstBounds prog input fromPos = none := by
+      simp [Impl.findFirstBounds, hgt]
+    refine ⟨(fun _ _ h => by rw [hnone] at h; cases h), (fun _ s e hfs hsm => ?_)⟩
+    have ⟨h1, h2, _⟩ := (hnfaIff s e).mpr hsm
+    omega
+  · have hle : fromPos ≤ input.size := Nat.le_of_not_gt hgt
+    have hfb : Impl.findFirstBounds prog input fromPos =
+        Impl.findFirstLoop prog input fromPos #[(0, fromPos)] none (input.size - fromPos + 1) := by
+      simp [Impl.findFirstBounds, hgt]
+    have hloop := findFirstLoop_full (input := input) hwf fromPos fromPos #[(0, fromPos)] none
+      (input.size - fromPos + 1) (Nat.le_refl _) hle rfl
+      (fun i j hij _ _ hi hj => by
+        cases i with
+        | zero => cases j with | zero => omega | succ _ => simp at hj
+        | succ _ => simp at hi)
+      (fun i pc s hi => by
+        cases i with
+        | zero =>
+          simp at hi; rcases hi with ⟨rfl, rfl⟩
+          exact ⟨hwf.1, Nat.le_refl _, Nat.le_refl _, 0, .refl 0 fromPos hle⟩
+        | succ _ => simp at hi)
+      (fun _ _ hb => by cases hb)
+      (fun s e hfs hm he => by have := hm.1; omega)
+      (fun s pc hfs hs hr => by
+        have hseq : s = fromPos := by omega
+        subst hseq
+        exact Or.inr ⟨0, s, Nat.le_refl _, by simp, (canReach_eq_pos_iff.mp hr).2⟩)
+    rw [← hfb] at hloop
+    rcases hloop with ⟨hresWf, hresOpt⟩
+    refine ⟨fun s e hf => ?_, fun hnone s e hfs hsm => ?_⟩
+    · have ⟨hfs, hm⟩ := hresWf s e hf
+      refine ⟨hfs, (hnfaIff s e).mp hm, hm.1,
+        by simpa [Impl.mkSpan, input, String.length_toList] using hm.2.1,
+        mkSpan_matched haystack s e, ?_, ?_⟩
+      · intro s' e' hfs' hlt hsm
+        rcases hresOpt s' e' hfs' ((hnfaIff s' e').mpr hsm) with ⟨b, hb, hbe⟩
+        rw [hf] at hb; injection hb with heq; subst heq
+        unfold BetterOrEq at hbe; simp only [Impl.mkSpan] at hlt; omega
+      · intro e' hgt' hsm
+        rcases hresOpt s e' hfs ((hnfaIff s e').mpr hsm) with ⟨b, hb, hbe⟩
+        rw [hf] at hb; injection hb with heq; subst heq
+        unfold BetterOrEq at hbe; simp only [Impl.mkSpan] at hgt'; omega
+    · rcases hresOpt s e hfs ((hnfaIff s e).mpr hsm) with ⟨_, hb, _⟩
+      rw [hnone] at hb; cases hb
+
+private theorem leftmostLongestFrom_unique {pattern haystack : String} {fromPos : Nat}
+    {sp1 sp2 : MatchSpan}
+    (h1 : LeftmostLongestFrom pattern haystack fromPos sp1)
+    (h2 : LeftmostLongestFrom pattern haystack fromPos sp2) : sp1 = sp2 := by
+  rcases sp1 with ⟨m1, s1, e1⟩
+  rcases sp2 with ⟨m2, s2, e2⟩
+  rcases h1 with ⟨hf1, hm1, _, _, hstr1, hlt1, hgt1⟩
+  rcases h2 with ⟨hf2, hm2, _, _, hstr2, hlt2, hgt2⟩
+  dsimp only at hf1 hm1 hstr1 hlt1 hgt1 hf2 hm2 hstr2 hlt2 hgt2
+  have hs : s1 = s2 := by
+    by_cases hlt : s1 < s2
+    · exact absurd hm1 (hlt2 s1 e1 hf1 hlt)
+    · by_cases hgt : s2 < s1
+      · exact absurd hm2 (hlt1 s2 e2 hf2 hgt)
+      · omega
+  subst hs
+  have he : e1 = e2 := by
+    by_cases hlt : e1 < e2
+    · exact absurd hm2 (hgt1 e2 hlt)
+    · by_cases hgt : e2 < e1
+      · exact absurd hm1 (hgt2 e1 hgt)
+      · omega
+  subst he
+  exact congrArg (MatchSpan.mk · s1 e1) (hstr1.trans hstr2.symm)
 
 theorem findFirst_spec (pattern haystack : String) (h : validate pattern = .ok ())
     (sp : MatchSpan) :
@@ -4372,85 +5704,27 @@ theorem findFirst_spec (pattern haystack : String) (h : validate pattern = .ok (
   cases hc : Impl.compilePattern pattern with
   | error e => rw [hc] at h; cases h
   | ok prog =>
-    rcases compilePattern_sound hc with ⟨hwf, hreach⟩
-    let input := haystack.toList.toArray
-    have hloop := findFirstLoop_full (input := input) hwf 0 #[(0, 0)] none (input.size + 1)
-      (Nat.zero_le _) rfl
-      (fun i j hij _ _ hi hj => by
-        cases i with
-        | zero => cases j with | zero => omega | succ _ => simp at hj
-        | succ _ => simp at hi)
-      (fun i pc s hi => by
-        cases i with
-        | zero =>
-          simp at hi; rcases hi with ⟨rfl, rfl⟩
-          exact ⟨hwf.1, Nat.le_refl _, 0, .refl 0 0 (Nat.zero_le _)⟩
-        | succ _ => simp at hi)
-      (fun _ _ hb => by cases hb)
-      (fun _ _ _ he => by omega)
-      (fun s pc hs hr => by
-        have hs0 : s = 0 := by omega
-        subst hs0
-        exact Or.inr ⟨0, 0, Nat.le_refl _, by simp, (canReach_eq_pos_iff.mp hr).2⟩)
-    have hfb : Impl.findFirstBounds prog input 0 =
-        Impl.findFirstLoop prog input 0 #[(0, 0)] none (input.size + 1) := by
-      simp [Impl.findFirstBounds]
-    rw [← hfb] at hloop
-    rcases hloop with ⟨hresWf, hresOpt⟩
-    have hnfaIff : ∀ s e, NfaMatch prog input s e ↔ RegexSpanMatch pattern haystack s e := by
-      intro s e
-      constructor
-      · intro hm; exact (hreach haystack s e).mp hm.2.2
-      · intro hsm
-        rcases hsm with ⟨se, hse, hmatch⟩
-        have ⟨h1, h2⟩ := regexMatch_bounds haystack.toList se hmatch
-        exact ⟨h1, by simpa [input, String.length_toList] using h2,
-          (hreach haystack s e).mpr ⟨se, hse, hmatch⟩⟩
-    dsimp only
+    have ⟨hsome, hnone⟩ := findFirstBounds_full (haystack := haystack) hc 0
+    dsimp only at hsome hnone ⊢
     constructor
     · intro hok
-      cases hf : Impl.findFirstBounds prog input 0 with
+      cases hf : Impl.findFirstBounds prog haystack.toList.toArray 0 with
       | none => rw [hf] at hok; cases hok
       | some b =>
         rcases b with ⟨s, e⟩
         rw [hf] at hok
         injection hok with hopt; injection hopt with hsp; subst hsp
-        have hm := hresWf s e hf
-        refine ⟨(hnfaIff s e).mp hm, hm.1, by simpa [Impl.mkSpan, input, String.length_toList] using hm.2.1,
-          mkSpan_matched haystack s e, ?_, ?_⟩
-        · intro s' e' hlt hsm
-          rcases hresOpt s' e' ((hnfaIff s' e').mpr hsm) with ⟨b, hb, hbe⟩
-          rw [hf] at hb; injection hb with heq; subst heq
-          simp only [Impl.mkSpan] at hlt
-          unfold BetterOrEq at hbe; omega
-        · intro e' hgt hsm
-          rcases hresOpt s e' ((hnfaIff s e').mpr hsm) with ⟨b, hb, hbe⟩
-          rw [hf] at hb; injection hb with heq; subst heq
-          simp only [Impl.mkSpan] at hgt
-          unfold BetterOrEq at hbe; omega
-    · rintro ⟨hsm, _, _, hmatched, hnoLt, hnoGt⟩
-      rcases hresOpt sp.start sp.stop ((hnfaIff sp.start sp.stop).mpr hsm) with ⟨⟨s, e⟩, hf, hbe⟩
-      have hm := (hnfaIff s e).mp (hresWf s e hf)
-      have hbe2 : BetterOrEq (sp.start, sp.stop) (s, e) := by
-        unfold BetterOrEq
-        by_cases hlt : sp.start < s
-        · exact Or.inl hlt
-        · by_cases hgt : s < sp.start
-          · exact absurd hm (hnoLt s e hgt)
-          · have hseq : s = sp.start := by omega
-            subst hseq
-            refine Or.inr ⟨rfl, ?_⟩
-            by_cases hgt2 : e ≤ sp.stop
-            · exact hgt2
-            · exact absurd hm (hnoGt e (by omega))
-      have heq := betterOrEq_antisymm hbe hbe2
-      injection heq with hs he
-      subst hs he
-      rw [hf]
-      simp only [Option.map_some, Except.ok.injEq, Option.some.injEq]
-      cases sp
-      simp only [Impl.mkSpan] at hmatched ⊢
-      exact congrArg (MatchSpan.mk · _ _) ((mkSpan_matched haystack _ _).trans hmatched.symm)
+        rcases hsome s e hf with ⟨_, h1, h2, h3, h4, h5, h6⟩
+        exact ⟨h1, h2, h3, h4, fun s' e' hlt => h5 s' e' (Nat.zero_le _) hlt, h6⟩
+    · rintro ⟨h1, h2, h3, h4, h5, h6⟩
+      have hll : LeftmostLongestFrom pattern haystack 0 sp :=
+        ⟨Nat.zero_le _, h1, h2, h3, h4, fun s' e' _ hlt => h5 s' e' hlt, h6⟩
+      cases hf : Impl.findFirstBounds prog haystack.toList.toArray 0 with
+      | none => exact absurd h1 (hnone hf sp.start sp.stop (Nat.zero_le _))
+      | some b =>
+        rcases b with ⟨s, e⟩
+        have heq := leftmostLongestFrom_unique (hsome s e hf) hll
+        simp [heq]
 
 theorem isMatch_iff (pattern haystack : String) (h : validate pattern = .ok ()) :
     isMatch pattern haystack = .ok true ↔ ∃ s e, RegexSpanMatch pattern haystack s e := by
@@ -4569,6 +5843,252 @@ theorem findAll_bounds_and_order (pattern haystack : String) (spans : Array Matc
     · intro i hi
       rw [Array.size_map] at hi
       simpa only [Array.getElem_map, Impl.mkSpan] using hord i hi
+
+private theorem findAllBoundsGo_full {pattern haystack : String} {prog : Array Impl.Inst}
+    (hc : Impl.compilePattern pattern = .ok prog)
+    (startPos : Nat) (acc : Array (Nat × Nat)) (fuel : Nat)
+    (hfuel : haystack.toList.toArray.size + 1 ≤ startPos + fuel)
+    (hacc : ∀ i (hi : i < acc.size),
+      let fromPos :=
+        if h0 : i = 0 then 0
+        else
+          let prev := acc[i - 1]'(Nat.lt_trans (Nat.sub_lt (Nat.pos_of_ne_zero h0) Nat.zero_lt_one) hi)
+          if prev.1 = prev.2 then prev.2 + 1 else prev.2
+      LeftmostLongestFrom pattern haystack fromPos (Impl.mkSpan haystack.toList.toArray acc[i]))
+    (hstart : startPos =
+      if h0 : acc.size = 0 then 0
+      else
+        let last := acc[acc.size - 1]'(Nat.sub_lt (Nat.pos_of_ne_zero h0) Nat.zero_lt_one)
+        if last.1 = last.2 then last.2 + 1 else last.2) :
+    FindAllSpec pattern haystack
+      ((Impl.findAllBoundsGo prog haystack.toList.toArray startPos acc fuel).map
+        (Impl.mkSpan haystack.toList.toArray)) := by
+  let input := haystack.toList.toArray
+  have hnoPastEnd : ∀ s e, input.size < s → ¬ RegexSpanMatch pattern haystack s e := by
+    rintro s e hgt ⟨se, _, hm⟩
+    have ⟨h1, h2⟩ := regexMatch_bounds haystack.toList se hm
+    have hlen : input.size = haystack.toList.length := List.size_toArray
+    omega
+  induction fuel generalizing startPos acc with
+  | zero =>
+    refine ⟨?_, ?_⟩
+    · intro i hi
+      simp only [Impl.findAllBoundsGo, Array.size_map] at hi
+      simpa [Impl.findAllBoundsGo, Impl.mkSpan] using hacc i hi
+    · dsimp only
+      intro s e hse
+      have hsp0 : input.size < startPos := by dsimp only [input]; omega
+      have hs' : startPos ≤ s := by
+        simpa [hstart, Impl.findAllBoundsGo, Impl.mkSpan] using hse
+      exact hnoPastEnd s e (by omega)
+  | succ f ih =>
+    unfold Impl.findAllBoundsGo
+    by_cases hgt : startPos > input.size
+    · simp only [show startPos > haystack.toList.toArray.size from hgt, ite_true]
+      refine ⟨fun i hi => ?_, ?_⟩
+      · rw [Array.size_map] at hi
+        simpa [Impl.mkSpan] using hacc i hi
+      · dsimp only
+        intro s e hs
+        have hs' : startPos ≤ s := by simpa [hstart, Impl.mkSpan] using hs
+        exact hnoPastEnd s e (by omega)
+    · simp only [show ¬(startPos > haystack.toList.toArray.size) from hgt, ite_false]
+      have ⟨hsome, hnone⟩ := findFirstBounds_full (haystack := haystack) hc startPos
+      cases hf : Impl.findFirstBounds prog haystack.toList.toArray startPos with
+      | none =>
+        refine ⟨fun i hi => ?_, ?_⟩
+        · rw [Array.size_map] at hi
+          simpa [Impl.mkSpan] using hacc i hi
+        · dsimp only
+          intro s e hs
+          have hs' : startPos ≤ s := by simpa [hstart, Impl.mkSpan] using hs
+          exact hnone hf s e hs'
+      | some p =>
+        rcases p with ⟨s, e⟩
+        have hll := hsome s e hf
+        have hstep : startPos < (if s == e then e + 1 else e) := by
+          have h1 := hll.1
+          have h2 := hll.2.2.1
+          simp only [Impl.mkSpan] at h1 h2
+          by_cases hse : s = e <;> simp [hse] <;> omega
+        refine ih (if s == e then e + 1 else e) (acc.push (s, e)) (by omega) ?_ ?_
+        · intro i hi
+          rw [Array.size_push] at hi
+          by_cases hlt : i < acc.size
+          · have hprev := hacc i hlt
+            by_cases h0 : i = 0
+            · subst h0; simpa [Array.getElem_push_lt hlt] using hprev
+            · simpa [h0, Array.getElem_push_lt hlt, Array.getElem_push_lt (by omega : i - 1 < acc.size)] using hprev
+          · have heq : i = acc.size := by omega
+            subst heq
+            by_cases h0 : acc.size = 0
+            · have hs0 : startPos = 0 := by simp [h0] at hstart; exact hstart
+              have hpush0 : (acc.push (s, e))[0]'(by simp) = (s, e) := by
+                have := Array.getElem_push_eq (xs := acc) (x := (s, e))
+                simpa [h0] using this
+              simpa [h0, hs0, hpush0] using hll
+            · simpa [h0, hstart, Array.getElem_push_lt (by omega : acc.size - 1 < acc.size)] using hll
+        · simp only [Array.size_push, Nat.succ_ne_zero, dite_false, Nat.add_sub_cancel, Array.getElem_push_eq]
+          by_cases hse : s = e <;> simp [hse]
+
+private theorem findAllSpec_unique {pattern haystack : String} {s1 s2 : Array MatchSpan}
+    (h1 : FindAllSpec pattern haystack s1) (h2 : FindAllSpec pattern haystack s2) : s1 = s2 := by
+  have hprefix : ∀ (i : Nat), s1[i]? = s2[i]? := by
+    intro i
+    induction i using Nat.strongRecOn with
+    | ind i ih =>
+      have hfromEq : (if h0 : i = 0 then 0 else
+            let prev := (s1[i - 1]?.map fun p => if p.start = p.stop then p.stop + 1 else p.stop).getD 0
+            prev) =
+          (if h0 : i = 0 then 0 else
+            let prev := (s2[i - 1]?.map fun p => if p.start = p.stop then p.stop + 1 else p.stop).getD 0
+            prev) := by
+        by_cases h0 : i = 0
+        · simp [h0]
+        · rw [ih (i - 1) (by omega)]
+      by_cases hi1 : i < s1.size <;> by_cases hi2 : i < s2.size
+      · have hl1 := h1.1 i hi1
+        have hl2 := h2.1 i hi2
+        have hfe : (if h0 : i = 0 then 0 else
+              let prev := s1[i - 1]'(Nat.lt_trans (Nat.sub_lt (Nat.pos_of_ne_zero h0) Nat.zero_lt_one) hi1)
+              if prev.start = prev.stop then prev.stop + 1 else prev.stop) =
+            (if h0 : i = 0 then 0 else
+              let prev := s2[i - 1]'(Nat.lt_trans (Nat.sub_lt (Nat.pos_of_ne_zero h0) Nat.zero_lt_one) hi2)
+              if prev.start = prev.stop then prev.stop + 1 else prev.stop) := by
+          by_cases h0 : i = 0
+          · simp [h0]
+          · simp only [h0, dite_false] at hfromEq ⊢
+            rw [Array.getElem?_eq_getElem (by omega : i - 1 < s1.size),
+              Array.getElem?_eq_getElem (by omega : i - 1 < s2.size)] at hfromEq
+            exact hfromEq
+        rw [hfe] at hl1
+        rw [Array.getElem?_eq_getElem hi1, Array.getElem?_eq_getElem hi2]
+        exact congrArg some (leftmostLongestFrom_unique hl1 hl2)
+      · have hle2 : s2.size ≤ i := Nat.le_of_not_lt hi2
+        have hl1 := h1.1 s2.size (by omega)
+        have hfe : (if h0 : s2.size = 0 then 0 else
+              let prev := s1[s2.size - 1]'(by omega)
+              if prev.start = prev.stop then prev.stop + 1 else prev.stop) =
+            (if h0 : s2.size = 0 then 0 else
+              let last := s2[s2.size - 1]'(Nat.sub_lt (Nat.pos_of_ne_zero h0) Nat.zero_lt_one)
+              if last.start = last.stop then last.stop + 1 else last.stop) := by
+          by_cases h0 : s2.size = 0
+          · simp [h0]
+          · have hprev := ih (s2.size - 1) (by omega)
+            rw [Array.getElem?_eq_getElem (by omega : s2.size - 1 < s1.size),
+              Array.getElem?_eq_getElem (by omega : s2.size - 1 < s2.size)] at hprev
+            have hpeq := Option.some.inj hprev
+            simp [h0, hpeq]
+        rw [hfe] at hl1
+        exact absurd hl1.2.1 (h2.2 _ _ hl1.1)
+      · have hle1 : s1.size ≤ i := Nat.le_of_not_lt hi1
+        have hl2 := h2.1 s1.size (by omega)
+        have hfe : (if h0 : s1.size = 0 then 0 else
+              let prev := s2[s1.size - 1]'(by omega)
+              if prev.start = prev.stop then prev.stop + 1 else prev.stop) =
+            (if h0 : s1.size = 0 then 0 else
+              let last := s1[s1.size - 1]'(Nat.sub_lt (Nat.pos_of_ne_zero h0) Nat.zero_lt_one)
+              if last.start = last.stop then last.stop + 1 else last.stop) := by
+          by_cases h0 : s1.size = 0
+          · simp [h0]
+          · have hprev := ih (s1.size - 1) (by omega)
+            rw [Array.getElem?_eq_getElem (by omega : s1.size - 1 < s1.size),
+              Array.getElem?_eq_getElem (by omega : s1.size - 1 < s2.size)] at hprev
+            have hpeq := Option.some.inj hprev
+            simp [h0, hpeq]
+        rw [hfe] at hl2
+        exact absurd hl2.2.1 (h1.2 _ _ hl2.1)
+      · rw [Array.getElem?_eq_none (Nat.le_of_not_lt hi1),
+          Array.getElem?_eq_none (Nat.le_of_not_lt hi2)]
+  exact Array.ext' (List.ext_getElem? (fun i => by simpa using hprefix i))
+
+theorem findAll_spec (pattern haystack : String) (h : validate pattern = .ok ())
+    (spans : Array MatchSpan) :
+    findAll pattern haystack = .ok spans ↔ FindAllSpec pattern haystack spans := by
+  unfold validate Impl.validate at h
+  unfold findAll Impl.findAll
+  cases hc : Impl.compilePattern pattern with
+  | error e => rw [hc] at h; cases h
+  | ok prog =>
+    dsimp only
+    rw [mapSpans_eq_map]
+    have hactual : FindAllSpec pattern haystack
+        ((Impl.findAllBounds prog haystack.toList.toArray).map
+          (Impl.mkSpan haystack.toList.toArray)) :=
+      findAllBoundsGo_full hc 0 #[] (haystack.toList.toArray.size + 1) (by omega)
+        (fun _ hi => by simp at hi) (by simp)
+    constructor
+    · intro hok
+      injection hok with heq
+      subst heq
+      exact hactual
+    · intro hspec
+      exact congrArg Except.ok (findAllSpec_unique hactual hspec)
+
+private theorem splitByGo_full (haystack : String) (bounds : Array (Nat × Nat))
+    (i cursor : Nat) (acc : Array String) (fuel : Nat)
+    (hfuel : i + fuel = bounds.size)
+    (haccSz : acc.size = i)
+    (hcur : cursor = if i = 0 then 0 else (bounds[i - 1]?.map Prod.snd).getD 0)
+    (hacc : ∀ k (hk : k < acc.size),
+      let prevEnd := if k = 0 then 0 else (bounds[k - 1]?.map Prod.snd).getD 0
+      let nextStart := (bounds[k]?.map Prod.fst).getD haystack.length
+      acc[k] = String.ofList ((haystack.toList.drop prevEnd).take (nextStart - prevEnd))) :
+    SplitBySpec haystack (bounds.map (Impl.mkSpan haystack.toList.toArray))
+      (Impl.splitByGo haystack.toList.toArray bounds i cursor acc fuel) := by
+  have hslice : ∀ a b, Impl.sliceChars haystack.toList.toArray a b =
+      String.ofList ((haystack.toList.drop a).take (b - a)) := fun a b => by
+    simpa [Impl.sliceChars] using sliceCharsGo_eq haystack.toList.toArray a (b - a) ""
+  induction fuel generalizing i cursor acc with
+  | zero =>
+    have hieq : i = bounds.size := by omega
+    subst hieq
+    unfold Impl.splitByGo
+    refine ⟨by simp [haccSz], fun k hk => ?_⟩
+    simp only [Array.size_push, haccSz] at hk
+    have hfst : MatchSpan.start ∘ Impl.mkSpan haystack.toList.toArray = Prod.fst := rfl
+    have hsnd : MatchSpan.stop ∘ Impl.mkSpan haystack.toList.toArray = Prod.snd := rfl
+    by_cases hlt : k < bounds.size
+    · have hprev := hacc k (haccSz ▸ hlt)
+      simp only [Array.getElem_push_lt (haccSz ▸ hlt), Array.getElem?_map, Option.map_map, hfst, hsnd]
+      exact hprev
+    · have hke : k = bounds.size := by omega
+      subst hke
+      simp only [← haccSz, Array.getElem_push_eq, Array.getElem?_map,
+        Array.getElem?_eq_none (by omega : acc.size ≥ bounds.size), Option.map_none, Option.getD_none,
+        Option.map_map, hsnd]
+      rw [hslice, hcur]
+      simp [String.length_toList, haccSz]
+  | succ f ih =>
+    have hlt : i < bounds.size := by omega
+    unfold Impl.splitByGo
+    rw [Array.getElem?_eq_getElem hlt]
+    dsimp only
+    refine ih (i + 1) bounds[i].2 (acc.push (Impl.sliceChars haystack.toList.toArray cursor bounds[i].1))
+      (by omega) (by simp [haccSz]) (by simp [Array.getElem?_eq_getElem hlt]) (fun k hk => ?_)
+    simp only [Array.size_push, haccSz] at hk
+    by_cases hkl : k < i
+    · simpa [Array.getElem_push_lt (haccSz ▸ hkl)] using hacc k (haccSz ▸ hkl)
+    · have hke : k = i := by omega
+      subst hke
+      simp only [← haccSz, Array.getElem_push_eq, Array.getElem?_eq_getElem (haccSz ▸ hlt),
+        Option.map_some, Option.getD_some]
+      rw [hslice, hcur]
+      simp [haccSz]
+
+theorem splitBy_spec (pattern haystack : String) (spans : Array MatchSpan)
+    (h : findAll pattern haystack = .ok spans) :
+    ∃ parts, splitBy pattern haystack = .ok parts ∧ SplitBySpec haystack spans parts := by
+  unfold findAll Impl.findAll at h
+  unfold splitBy Impl.splitBy Impl.splitByProg
+  cases hc : Impl.compilePattern pattern with
+  | error e => rw [hc] at h; cases h
+  | ok prog =>
+    rw [hc] at h
+    injection h with hspans
+    subst hspans
+    rw [mapSpans_eq_map]
+    refine ⟨_, rfl, splitByGo_full haystack _ 0 0 #[] _ (by omega) rfl (by simp) (fun _ hk => by simp at hk)⟩
 
 theorem splitBy_nonEmpty (pattern haystack : String) (parts : Array String)
     (h : splitBy pattern haystack = .ok parts) :
@@ -4750,6 +6270,9 @@ private theorem check_quantifier_errors :
     validate "(*)" = .error (.invalidQuantifier 1) := by decide +kernel
 
 private theorem check_pattern_too_large :
-    validate "(a{1000}){1000}" = .error .patternTooLarge := by decide +kernel
+    validate "(a{1000}){1000}" = .error .patternTooLarge ∧
+    validate "(a{100}){100}" = .error .patternTooLarge ∧
+    validate "(a{1000}){0}" = .ok () ∧
+    validate "()" = .ok () := by decide +kernel
 
 end LeanSweProofs.Pure.RegExp

@@ -43,8 +43,8 @@ inductive Expr where
 
 structure GroupFrame where
   openIdx : Nat
-  altsRev : List Expr
-  seqRev : List Expr
+  altsRev : List (Expr × Nat)
+  seqRev : List (Expr × Nat)
 
 inductive Inst where
   | atom (pred : AtomPred)
@@ -204,24 +204,49 @@ def mkRepeat (body : Expr) (min : Nat) (max? : Option Nat) : Expr :=
     | 1, some 1 => body
     | _, _ => .repeat body min max?
 
-def flushLast (seqRev : List Expr) : Option Expr → List Expr
+def addCap (a b : Nat) : Nat :=
+  min (maxExpandedNodes + 1) (a + b)
+
+def mulCap (k s : Nat) : Nat :=
+  if k == 0 then 0 else min (maxExpandedNodes + 1) (k * s)
+
+def repCount (minVal : Nat) (max? : Option Nat) : Nat :=
+  match max? with
+  | some maxVal => maxVal
+  | none => if minVal == 0 then 1 else minVal
+
+def repCap (bodySize minVal : Nat) (max? : Option Nat) : Nat :=
+  addCap 1 (mulCap (repCount minVal max?) bodySize)
+
+def combineSeq (lhs rhs : Expr × Nat) : Expr × Nat :=
+  (mkSeq lhs.1 rhs.1, addCap 1 (addCap lhs.2 rhs.2))
+
+def combineAlt (lhs rhs : Expr × Nat) : Expr × Nat :=
+  (mkAlt lhs.1 rhs.1, addCap 1 (addCap lhs.2 rhs.2))
+
+def combineRep (body : Expr × Nat) (minVal : Nat) (max? : Option Nat) : Expr × Nat :=
+  (mkRepeat body.1 minVal max?, repCap body.2 minVal max?)
+
+def flushLast (seqRev : List (Expr × Nat)) : Option (Expr × Nat) → List (Expr × Nat)
   | none => seqRev
   | some e => e :: seqRev
 
-def foldSeqGo (acc : Expr) : List Expr → Expr
+def foldSeqGo (acc : Expr × Nat) : List (Expr × Nat) → Expr × Nat
   | [] => acc
-  | e :: rest => foldSeqGo (mkSeq e acc) rest
+  | e :: rest => foldSeqGo (combineSeq e acc) rest
 
-def finishSeq (seqRev : List Expr) (lastQuant : Option Expr) : Expr :=
-  foldSeqGo .empty (flushLast seqRev lastQuant)
+def finishSeq (seqRev : List (Expr × Nat)) (lastQuant : Option (Expr × Nat)) : Expr × Nat :=
+  match flushLast seqRev lastQuant with
+  | [] => (.empty, 1)
+  | last :: rest => foldSeqGo last rest
 
-def foldAltGo (acc : Expr) : List Expr → Expr
+def foldAltGo (acc : Expr × Nat) : List (Expr × Nat) → Expr × Nat
   | [] => acc
-  | e :: rest => foldAltGo (mkAlt e acc) rest
+  | e :: rest => foldAltGo (combineAlt e acc) rest
 
 def parseLoop (cs : Array Char) (i : Nat) (frames : List GroupFrame)
-    (altsRev seqRev : List Expr) (lastQuant : Option Expr) :
-    Nat → Except RegexError Expr
+    (altsRev seqRev : List (Expr × Nat)) (lastQuant : Option (Expr × Nat)) :
+    Nat → Except RegexError (Expr × Nat)
   | 0 => .error .unexpectedEof
   | fuel + 1 =>
     match cs[i]? with
@@ -242,23 +267,23 @@ def parseLoop (cs : Array Char) (i : Nat) (frames : List GroupFrame)
       let branch := finishSeq seqRev lastQuant
       parseLoop cs (i + 1) frames (branch :: altsRev) [] none fuel
     | some '^' =>
-      parseLoop cs (i + 1) frames altsRev (.anchorStart :: flushLast seqRev lastQuant) none fuel
+      parseLoop cs (i + 1) frames altsRev ((.anchorStart, 1) :: flushLast seqRev lastQuant) none fuel
     | some '$' =>
-      parseLoop cs (i + 1) frames altsRev (.anchorEnd :: flushLast seqRev lastQuant) none fuel
+      parseLoop cs (i + 1) frames altsRev ((.anchorEnd, 1) :: flushLast seqRev lastQuant) none fuel
     | some '.' =>
-      parseLoop cs (i + 1) frames altsRev (flushLast seqRev lastQuant) (some (.atom .anyNonNewline)) fuel
+      parseLoop cs (i + 1) frames altsRev (flushLast seqRev lastQuant) (some (.atom .anyNonNewline, 1)) fuel
     | some '*' =>
       match lastQuant with
       | none => .error (.invalidQuantifier i)
-      | some e => parseLoop cs (i + 1) frames altsRev (mkRepeat e 0 none :: seqRev) none fuel
+      | some e => parseLoop cs (i + 1) frames altsRev (combineRep e 0 none :: seqRev) none fuel
     | some '+' =>
       match lastQuant with
       | none => .error (.invalidQuantifier i)
-      | some e => parseLoop cs (i + 1) frames altsRev (mkRepeat e 1 none :: seqRev) none fuel
+      | some e => parseLoop cs (i + 1) frames altsRev (combineRep e 1 none :: seqRev) none fuel
     | some '?' =>
       match lastQuant with
       | none => .error (.invalidQuantifier i)
-      | some e => parseLoop cs (i + 1) frames altsRev (mkRepeat e 0 (some 1) :: seqRev) none fuel
+      | some e => parseLoop cs (i + 1) frames altsRev (combineRep e 0 (some 1) :: seqRev) none fuel
     | some '{' =>
       match lastQuant with
       | none => .error (.invalidQuantifier i)
@@ -266,13 +291,13 @@ def parseLoop (cs : Array Char) (i : Nat) (frames : List GroupFrame)
         match parseBraceQuantifier cs i with
         | .error err => .error err
         | .ok (minVal, max?, next) =>
-          parseLoop cs next frames altsRev (mkRepeat e minVal max? :: seqRev) none fuel
+          parseLoop cs next frames altsRev (combineRep e minVal max? :: seqRev) none fuel
     | some '}' => .error (.invalidQuantifier i)
     | some '[' =>
       match parseCharClass cs i with
       | .error err => .error err
       | .ok (cc, next) =>
-        parseLoop cs next frames altsRev (flushLast seqRev lastQuant) (some (.atom (.charClass cc))) fuel
+        parseLoop cs next frames altsRev (flushLast seqRev lastQuant) (some (.atom (.charClass cc), 1)) fuel
     | some '\\' =>
       match scanEscape cs i false with
       | .error err => .error err
@@ -280,13 +305,13 @@ def parseLoop (cs : Array Char) (i : Nat) (frames : List GroupFrame)
         let pred : AtomPred := match esc with
           | .char c => .lit c
           | .shorthand s => .shorthand s
-        parseLoop cs next frames altsRev (flushLast seqRev lastQuant) (some (.atom pred)) fuel
+        parseLoop cs next frames altsRev (flushLast seqRev lastQuant) (some (.atom pred, 1)) fuel
     | some c =>
-      parseLoop cs (i + 1) frames altsRev (flushLast seqRev lastQuant) (some (.atom (.lit c))) fuel
+      parseLoop cs (i + 1) frames altsRev (flushLast seqRev lastQuant) (some (.atom (.lit c), 1)) fuel
 
 def pushInst (progRev : List Inst) (progLen : Nat) (inst : Inst) :
     Except RegexError (List Inst × Nat × Nat) :=
-  if progLen < maxInstructions then .ok (inst :: progRev, progLen + 1, progLen)
+  if progLen < 4 * maxExpandedNodes + 1 then .ok (inst :: progRev, progLen + 1, progLen)
   else .error .patternTooLarge
 
 def applyPatches (arr : Array Inst) : List (Nat × Inst) → Array Inst
@@ -379,7 +404,11 @@ def compilePattern (pattern : String) : Except RegexError (Array Inst) :=
   let cs := pattern.toList.toArray
   match parseLoop cs 0 [] [] [] none (cs.size + 1) with
   | .error e => .error e
-  | .ok expr => compileLoop [.emit expr] [] 0 [] (16 * maxInstructions + 16)
+  | .ok (expr, expandedNodes) =>
+    if expandedNodes ≤ maxExpandedNodes then
+      compileLoop [.emit expr] [] 0 [] (8 * maxExpandedNodes + 1)
+    else
+      .error .patternTooLarge
 
 def matchShorthand (s : Shorthand) (c : Char) : Bool :=
   match s with
