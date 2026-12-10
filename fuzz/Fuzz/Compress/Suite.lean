@@ -633,12 +633,9 @@ private def verifyTraces (seed : UInt64) (wBefore wAfter : LeanSweProofs.World)
   if !unbounded.isEmpty then
     for (k, v) in (← batchDecode unbounded).toList do
       table := table.insert k v
-  let lookup (c : Codec) (cap : Option Nat) (bs : ByteArray) : DecodeOutcome :=
-    table.getD (codecTag c, capKey cap, bs) .corrupt
   let env : Env := {
     available := fun _ => true
-    decode := lookup
-    decodeZstdBaseline := lookup .zstd none
+    decode := fun c cap bs => table.getD (codecTag c, capKey cap, bs) .corrupt
     maxWorkNs := some normalMaxWorkNs
   }
   for tr in traces do
@@ -1342,7 +1339,6 @@ private def checkProbeStep (label : String) (env : Env) (op : Op)
 private def unavailableEnv : Env := {
   available := fun _ => false
   decode := fun _ _ _ => .corrupt
-  decodeZstdBaseline := fun _ => .corrupt
   maxWorkNs := some 0
 }
 
@@ -1402,7 +1398,6 @@ def probeMain (args : List String) : IO UInt32 := do
     let timeoutEnv : Env := {
       available := fun _ => true
       decode := fun _ _ _ => .corrupt
-      decodeZstdBaseline := fun _ => .corrupt
       maxWorkNs := some 2_000_000_000
     }
     checkProbeStep "ns.timeout.gzip.comp" timeoutEnv
@@ -1419,7 +1414,6 @@ def probeMain (args : List String) : IO UInt32 := do
     let envFail : Env := {
       available := fun _ => true
       decode := fun _ _ _ => .ok hi
-      decodeZstdBaseline := fun _ => .ok hi
       hostFailure := true
     }
     let envStrict : Env := { envFail with hostFailure := false }

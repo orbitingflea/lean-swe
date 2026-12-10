@@ -10,9 +10,8 @@ and stdio logs), and leaked live or zombie child processes across all outcomes i
 `.error .outputTooLarge` and `.error .timedOut`.
 
 A host environment supplies codec availability, a codec decoder oracle parameterized by an optional
-byte output cap, an unbounded baseline `zstd` decoder oracle capped at a `2^27`-byte declared frame
-window (constrained by `Env.decodeConsistent` and the per-codec container contracts documented on
-`Env.decode` and `Env.decodeZstdBaseline`), deadline slack `timeoutSlackNs`, an optional upper bound `maxWorkNs`
+byte output cap (constrained by `Env.decodeConsistent` and the per-codec container contracts
+documented on `Env.decode`), deadline slack `timeoutSlackNs`, an optional upper bound `maxWorkNs`
 on completion work (defaulting to `some 0` so timeouts fail closed beyond scheduling slack), a
 codec-parameterized encoded-size bound `maxEncodedSize` (defaulting to `maxEncodedBound`), and a
 per-call environmental fault flag `hostFailure` (defaulting to `false`). `step` checks world
@@ -21,8 +20,8 @@ validity and preservation first, enforces `withinDeadline`, enforces mandatory i
 allows optional `.error .invalidInput` only when `threads` satisfies `mayRejectThreads`, delegates
 unavailable codecs to `stepUnavailable` (with zero workload budget `some 0`), and otherwise checks
 leading container framing via `hasCodecMagic` (and `hasCodecHeaderPrefix` for `.corruptAfterLimit`),
-round-trip equivalence (enforcing the `2^27`-byte baseline `zstd` window ceiling on `zstd`
-compression), `maxEncodedSize` headroom on compression
+the `2^27`-byte declared `zstd` window ceiling via `zstdWindowsWithinBaseline` on `zstd`
+compression, round-trip equivalence, `maxEncodedSize` headroom on compression
 `.error .outputTooLarge`, and decoder agreement on decompression.
 -/
 
@@ -94,6 +93,117 @@ def hasCodecMagic (codec : Codec) (bs : ByteArray) : Bool :=
     | .zstd => 8
   minSize ≤ bs.size && hasCodecHeaderPrefix codec bs
 
+private def zstdMaxWindowDesc : UInt8 := 0x88
+
+private def zstdMaxWindowBytes : Nat := 134_217_728
+
+private def readU32LE (bs : ByteArray) (pos : Nat) : Option Nat :=
+  if h : pos + 4 ≤ bs.size then
+    some (
+      bs[pos].toNat |||
+        (bs[pos + 1].toNat <<< 8) |||
+        (bs[pos + 2].toNat <<< 16) |||
+        (bs[pos + 3].toNat <<< 24)
+    )
+  else
+    none
+
+private def readU64LE (bs : ByteArray) (pos : Nat) : Option Nat := do
+  let lo ← readU32LE bs pos
+  let hi ← readU32LE bs (pos + 4)
+  some (lo ||| (hi <<< 32))
+
+private inductive ZstdScanState where
+  | frame
+  | blocks (hasChecksum : Bool)
+
+/-- Return `true` when `bs` is a non-empty concatenation of RFC 8878 `zstd` skippable frames
+(`50..5f 2a 4d 18` with a 4-byte little-endian length) and data frames (`28 b5 2f fd`, reserved
+frame header descriptor bit `0x08` clear, declared window at most `2^27` bytes via
+`Window_Descriptor ≤ 0x88` when `Single_Segment_Flag = 0` or `Frame_Content_Size ≤ 134_217_728`
+when `Single_Segment_Flag = 1`, optional dictionary ID, 3-byte non-reserved block headers, and
+optional 4-byte trailing content checksum) ending exactly at `bs.size`, without decompressing
+block payloads. -/
+def zstdWindowsWithinBaseline (bs : ByteArray) : Bool :=
+  let rec go (pos : Nat) (state : ZstdScanState) : Bool :=
+    match state with
+    | .frame =>
+      if pos == bs.size then
+        true
+      else if h : pos + 8 ≤ bs.size then
+        let b0 := bs[pos]
+        let b1 := bs[pos + 1]
+        let b2 := bs[pos + 2]
+        let b3 := bs[pos + 3]
+        if 0x50 ≤ b0 && b0 ≤ 0x5F && b1 == 0x2A && b2 == 0x4D && b3 == 0x18 then
+          match readU32LE bs (pos + 4) with
+          | some frameSize =>
+            let next := pos + 8 + frameSize
+            if next ≤ bs.size then go next .frame else false
+          | none => false
+        else if b0 == 0x28 && b1 == 0xB5 && b2 == 0x2F && b3 == 0xFD then
+          let fhd := bs[pos + 4]
+          if (fhd &&& 0x08) != 0 then
+            false
+          else
+            let fcsFlag := (fhd >>> 6).toNat
+            let singleSeg := (fhd &&& 0x20) != 0
+            let hasChecksum := (fhd &&& 0x04) != 0
+            let dictBytes := match (fhd &&& 0x03).toNat with
+              | 0 => 0
+              | 1 => 1
+              | 2 => 2
+              | _ => 4
+            let wndBytes := if singleSeg then 0 else 1
+            let fcsBytes := match fcsFlag with
+              | 0 => if singleSeg then 1 else 0
+              | 1 => 2
+              | 2 => 4
+              | _ => 8
+            let fcsPos := pos + 5 + wndBytes + dictBytes
+            let afterHdr := fcsPos + fcsBytes
+            if afterHdr ≤ bs.size then
+              let windowOk : Bool :=
+                if singleSeg then
+                  match fcsFlag with
+                  | 0 | 1 => true
+                  | 2 => (readU32LE bs fcsPos).any (· ≤ zstdMaxWindowBytes)
+                  | _ => (readU64LE bs fcsPos).any (· ≤ zstdMaxWindowBytes)
+                else
+                  decide (bs[pos + 5] ≤ zstdMaxWindowDesc)
+              if windowOk then go afterHdr (.blocks hasChecksum) else false
+            else
+              false
+        else
+          false
+      else
+        false
+    | .blocks hasChecksum =>
+      if h : pos + 3 ≤ bs.size then
+        let bh := bs[pos].toNat ||| (bs[pos + 1].toNat <<< 8) ||| (bs[pos + 2].toNat <<< 16)
+        let lastBlock := (bh &&& 1) != 0
+        let blockType := (bh >>> 1) &&& 3
+        let payload? := match blockType with
+          | 0 | 2 => some (bh >>> 3)
+          | 1 => some 1
+          | _ => none
+        match payload? with
+        | none => false
+        | some payload =>
+          let next := pos + 3 + payload
+          if next > bs.size then
+            false
+          else if lastBlock then
+            let frameEnd := next + if hasChecksum then 4 else 0
+            if frameEnd ≤ bs.size then go frameEnd .frame else false
+          else
+            go next (.blocks hasChecksum)
+      else
+        false
+    termination_by bs.size - pos
+    decreasing_by all_goals (try split) <;> omega
+  if bs.isEmpty then false else go 0 .frame
+
 /-- Abstract per-call environment parameterizing stream compression and decompression transitions. -/
 structure Env where
   available : Codec → Bool
@@ -110,14 +220,6 @@ structure Env where
   `.corrupt` and strictly more than `cap` uncompressed bytes are decoded before hitting truncation,
   corruption, or a trailer error. -/
   decode : Codec → Option Nat → ByteArray → DecodeOutcome
-  /-- Unbounded RFC 8878 `zstd` decoder oracle satisfying `Env.decodeConsistent` under the fixed
-  `2^27`-byte (128 MiB) declared window ceiling across every concatenated data frame
-  (`Window_Descriptor` when `Single_Segment_Flag = 0`, or `Frame_Content_Size` when
-  `Single_Segment_Flag = 1`). Accepts skippable frames, matches `decode .zstd none` whenever every
-  data frame declares a window of at most `2^27` bytes, and returns `.corrupt` for invalid streams,
-  trailing zero or non-zero bytes, or any data frame declaring a window strictly above `2^27` bytes,
-  so `stepCompress` admits only `zstd` outputs decodable by every conforming implementation. -/
-  decodeZstdBaseline : ByteArray → DecodeOutcome
   timeoutSlackNs : Nat := 10_000_000_000
   /-- Optional upper bound in nanoseconds on operation work excluding scheduling slack. Defaults to
   `some 0` so timeouts fail closed whenever `deadlineNs > timeoutSlackNs`. When `some work`,
@@ -132,28 +234,22 @@ structure Env where
   `false`, forbidding `.error .commandFailed` on normal calls. -/
   hostFailure : Bool := false
 
-/-- Consistency invariant linking unbounded and output-capped views of `env.decode` and the fixed
-`2^27`-byte baseline oracle `env.decodeZstdBaseline`, tying valid decoded streams to `hasCodecMagic`
-and `.corruptAfterLimit` prefixes to `hasCodecHeaderPrefix`. -/
-def Env.decodeConsistent (env : Env) : Prop :=
-  (∀ (c : Codec) (bs : ByteArray),
-    (∀ p, env.decode c none bs = .ok p →
+/-- Consistency invariant linking unbounded and output-capped views of `Env.decode`, tying valid
+decoded streams to `hasCodecMagic` and `.corruptAfterLimit` prefixes to `hasCodecHeaderPrefix`. -/
+def Env.decodeConsistent (decode : Codec → Option Nat → ByteArray → DecodeOutcome) : Prop :=
+  ∀ (c : Codec) (bs : ByteArray),
+    (∀ p, decode c none bs = .ok p →
       hasCodecMagic c bs = true ∧
-        ∀ cap, env.decode c (some cap) bs = if p.size ≤ cap then .ok p else .exceedsLimit) ∧
-    (env.decode c none bs = .corrupt →
+        ∀ cap, decode c (some cap) bs = if p.size ≤ cap then .ok p else .exceedsLimit) ∧
+    (decode c none bs = .corrupt →
       (∀ cap,
-        env.decode c (some cap) bs = .corrupt ∨
-          (env.decode c (some cap) bs = .corruptAfterLimit ∧
+        decode c (some cap) bs = .corrupt ∨
+          (decode c (some cap) bs = .corruptAfterLimit ∧
             hasCodecHeaderPrefix c bs = true ∧
-            ∀ cap', cap' ≤ cap → env.decode c (some cap') bs = .corruptAfterLimit)) ∧
-      ∃ bound, env.decode c (some bound) bs = .corrupt) ∧
-    env.decode c none bs ≠ .exceedsLimit ∧
-    env.decode c none bs ≠ .corruptAfterLimit) ∧
-  (∀ bs : ByteArray,
-    match env.decodeZstdBaseline bs with
-    | .ok p => hasCodecMagic .zstd bs = true ∧ env.decode .zstd none bs = .ok p
-    | .corrupt => True
-    | .exceedsLimit | .corruptAfterLimit => False)
+            ∀ cap', cap' ≤ cap → decode c (some cap') bs = .corruptAfterLimit)) ∧
+      ∃ bound, decode c (some bound) bs = .corrupt) ∧
+    decode c none bs ≠ .exceedsLimit ∧
+    decode c none bs ≠ .corruptAfterLimit
 
 /-- Operations modeled for `LeanSwe.Io.Compress`. -/
 inductive Op where
@@ -252,9 +348,9 @@ private def stepCompress (env : Env) (elapsedNs : Nat) (codec : Codec)
     match out with
     | .ok comp =>
       hasCodecMagic codec comp &&
+        (codec != .zstd || zstdWindowsWithinBaseline comp) &&
         opts.maxOutputBytes.all (comp.size ≤ ·) &&
-        env.decode codec none comp == .ok input &&
-        (codec != .zstd || env.decodeZstdBaseline comp == .ok input)
+        env.decode codec none comp == .ok input
     | .error .outputTooLarge =>
       match opts.maxOutputBytes with
       | some cap => cap < env.maxEncodedSize codec input.size
