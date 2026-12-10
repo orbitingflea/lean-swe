@@ -24,9 +24,9 @@ containing at least one printable ASCII non-whitespace byte outside `'"'`, `'\''
 `detach` with `newBranch?`, and requires at least one of `target?`, `newBranch?`, or `detach`.
 `GitOptions` rejects `maxOutputBytes = some 0`; `maxOutputBytes` bounds exit-0 `stdout` of the
 primary command with a `4096`-byte subprocess combined-pipe slack (saturated to `UInt64.size - 1`),
-while internal helper calls (`rev-parse`, `--show-toplevel`, `cat-file -t`, `for-each-ref`, and
-`worktree list` inside `diffNameStatus`, `showFile?`, `add`, `commit`, `switch`, `reset`, and
-`worktreeAdd`) and the `Unit`-returning `reset`
+while internal helper calls (`rev-parse`, `symbolic-ref`, `--show-toplevel`, `cat-file -t`,
+`diff --cached --quiet`, `for-each-ref`, and `worktree list` inside `diffNameStatus`, `showFile?`,
+`add`, `commit`, `switch`, `reset`, and `worktreeAdd`) and the `Unit`-returning `reset`
 command run without `maxOutputBytes` so they do not fail with `.outputTooLarge` on `Unit`-returning
 operations or after mutating state. Direct calls to `repoRoot`, `commonDir`, `headState`, and
 `revParseCommit` apply the caller's `opts.maxOutputBytes`. `timeoutMs = some 0` expires immediately
@@ -184,12 +184,8 @@ def commonDir (repoPath : ByteArray) (opts : GitOptions := {}) :
       | none => return .error .commandFailed
     | _ => return .error (classifyGitFailure res)
 
-/-- Inspect whether `HEAD` at `repoPath` is attached to a branch (born or unborn) or detached at a commit. -/
-def headState (repoPath : ByteArray) (opts : GitOptions := {}) :
-    IO (Except GitError HeadState) := do
-  if !validAbsPath repoPath || !validGitOptions opts then
-    return .error .invalidInput
-  let deadlineNs? ← startDeadline opts.timeoutMs
+private def headStateWithDeadline (repoPath : ByteArray) (opts : GitOptions)
+    (deadlineNs? : Option Nat) : IO (Except GitError HeadState) := do
   let symArgs := (#["symbolic-ref", "--quiet", "HEAD"]).map String.toUTF8
   match ← runRepo repoPath symArgs #[] ByteArray.empty opts deadlineNs? with
   | .error e => return .error e
@@ -209,6 +205,14 @@ def headState (repoPath : ByteArray) (opts : GitOptions := {}) :
         | .error e => return .error e
       else
         return .error (classifyGitFailure res)
+
+/-- Inspect whether `HEAD` at `repoPath` is attached to a branch (born or unborn) or detached at a commit. -/
+def headState (repoPath : ByteArray) (opts : GitOptions := {}) :
+    IO (Except GitError HeadState) := do
+  if !validAbsPath repoPath || !validGitOptions opts then
+    return .error .invalidInput
+  let deadlineNs? ← startDeadline opts.timeoutMs
+  headStateWithDeadline repoPath opts deadlineNs?
 
 /-- Resolve revision expression `rev` in `repoPath` to a full commit ID. -/
 def revParseCommit (repoPath : ByteArray) (rev : String) (opts : GitOptions := {}) :
@@ -366,19 +370,60 @@ def add (repoPath : ByteArray) (paths : Array ByteArray := #[]) (all : Bool := f
   | .error e => return .error e
   | .ok res => return expectUnit res
 
-/-- Create a commit with verbatim message and explicit author and committer environment bindings, returning the new commit ID. `committerName?` and `committerEmail?` fall back independently to `authorName` and `authorEmail`. -/
+private def hasBranchCollisionWithDeadline (repoPath : ByteArray) (branch : RefName)
+    (opts : GitOptions) (deadlineNs? : Option Nat) : IO (Except GitError Bool) := do
+  let args := (#["for-each-ref", "--format=%(refname)", "refs/heads"]).map String.toUTF8
+  match ← runRepo repoPath args #[] ByteArray.empty opts deadlineNs? with
+  | .error e => return .error e
+  | .ok res =>
+    match res.status with
+    | .exited 0 => return .ok (hasBranchPrefixCollision res.stdout branch)
+    | _ => return .error (classifyGitFailure res)
+
+private def checkUnbornHeadCollisionWithDeadline (repoPath : ByteArray) (opts : GitOptions)
+    (deadlineNs? : Option Nat) (skipIfEmptyIndex : Bool := false) :
+    IO (Except GitError Unit) := do
+  match ← headStateWithDeadline repoPath opts deadlineNs? with
+  | .ok (.attached br none) =>
+    if skipIfEmptyIndex then
+      let stagedArgs :=
+        (#["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv"]).map String.toUTF8
+      match ← runRepo repoPath stagedArgs #[] ByteArray.empty opts deadlineNs? with
+      | .error e => return .error e
+      | .ok res =>
+        match res.status with
+        | .exited 0 => return .ok ()
+        | .exited 1 =>
+          if !res.stderr.isEmpty then
+            return .error (classifyGitFailure res)
+        | _ => return .error (classifyGitFailure res)
+    match ← hasBranchCollisionWithDeadline repoPath br opts deadlineNs? with
+    | .ok true => return .error .alreadyExists
+    | .ok false => return .ok ()
+    | .error e => return .error e
+  | .ok _ => return .ok ()
+  | .error e => return .error e
+
+/-- Create a commit with verbatim message and explicit author and committer environment bindings, returning the new commit ID. `committerName?` and `committerEmail?` fall back independently to `authorName` and `authorEmail`. When `HEAD` is an unborn branch colliding with an existing local branch prefix (and either `allowEmpty = true` or changes are staged), fails with `.error .alreadyExists` before invoking `git commit` so no unreachable objects are written. -/
 def commit (repoPath : ByteArray) (commitOpts : CommitOptions) (opts : GitOptions := {}) :
     IO (Except GitError CommitId) := do
   if !validAbsPath repoPath || !validCommitOptions commitOpts || !validGitOptions opts then
     return .error .invalidInput
   let deadlineNs? ← startDeadline opts.timeoutMs
+  let helperOpts := uncappedOpts opts
+  let root ← match ← repoRootWithDeadline repoPath helperOpts deadlineNs? with
+    | .error e => return .error e
+    | .ok r => pure r
+  if let .error e ← checkUnbornHeadCollisionWithDeadline root helperOpts deadlineNs?
+      (!commitOpts.allowEmpty) then
+    return .error e
   let extra := commitEnv commitOpts
   let stdin := commitOpts.message.toUTF8
   match ← runRepo repoPath (commitArgs commitOpts.allowEmpty) extra stdin opts deadlineNs? with
   | .error e => return .error e
   | .ok res =>
     match res.status with
-    | .exited 0 => revParseCommitWithDeadline repoPath "HEAD" (uncappedOpts opts) deadlineNs?
+    | .exited 0 => revParseCommitWithDeadline repoPath "HEAD" helperOpts deadlineNs?
     | _ => return .error (classifyGitFailure res)
 
 /-- Create local branch `branch` at `startPoint?` (or `HEAD`), overwriting an unchecked-out branch when `force = true`. -/
@@ -404,16 +449,6 @@ def deleteBranch (repoPath : ByteArray) (branch : RefName) (force : Bool := fals
   | .error e => return .error e
   | .ok res => return expectUnit res
 
-private def hasBranchCollisionWithDeadline (repoPath : ByteArray) (branch : RefName)
-    (opts : GitOptions) (deadlineNs? : Option Nat) : IO (Except GitError Bool) := do
-  let args := (#["for-each-ref", "--format=%(refname)", "refs/heads"]).map String.toUTF8
-  match ← runRepo repoPath args #[] ByteArray.empty opts deadlineNs? with
-  | .error e => return .error e
-  | .ok res =>
-    match res.status with
-    | .exited 0 => return .ok (hasBranchPrefixCollision res.stdout branch)
-    | _ => return .error (classifyGitFailure res)
-
 /-- Switch the working tree at `repoPath` to an existing branch, newly created/reset branch, or detached revision. Creating a branch from an explicit start point fails with `.error .alreadyExists` before invoking Git when it collides with an existing local branch prefix so the index and working tree remain unchanged. -/
 def switch (repoPath : ByteArray) (target : SwitchTarget) (force : Bool := false)
     (opts : GitOptions := {}) : IO (Except GitError Unit) := do
@@ -435,7 +470,7 @@ def switch (repoPath : ByteArray) (target : SwitchTarget) (force : Bool := false
   | .error e => return .error e
   | .ok res => return expectUnit res
 
-/-- Reset `HEAD` (and index/working tree according to `mode`) at `repoPath` to commit revision `rev`. -/
+/-- Reset `HEAD` (and index/working tree according to `mode`) at `repoPath` to commit revision `rev`. When `HEAD` is an unborn branch colliding with an existing local branch prefix and `mode` is valid for the repository layout, fails with `.error .alreadyExists` before invoking `git reset` so the index and working tree remain unchanged. -/
 def reset (repoPath : ByteArray) (mode : ResetMode) (rev : String) (opts : GitOptions := {}) :
     IO (Except GitError Unit) := do
   if !validAbsPath repoPath || !validRev rev || !validGitOptions opts then
@@ -445,6 +480,24 @@ def reset (repoPath : ByteArray) (mode : ResetMode) (rev : String) (opts : GitOp
   let cid ← match ← revParseCommitWithDeadline repoPath rev helperOpts deadlineNs? with
     | .error e => return .error e
     | .ok c => pure c
+  let canReset ← match mode with
+    | .soft => pure true
+    | .mixed =>
+      match ← runRepo repoPath ((#["rev-parse", "--is-bare-repository"]).map String.toUTF8)
+          #[] ByteArray.empty helperOpts deadlineNs? with
+      | .error e => return .error e
+      | .ok res =>
+        match res.status with
+        | .exited 0 => pure (stripTrailingLf res.stdout == "false".toUTF8)
+        | _ => return .error (classifyGitFailure res)
+    | .hard =>
+      match ← repoRootWithDeadline repoPath helperOpts deadlineNs? with
+      | .ok _ => pure true
+      | .error .notARepo => pure false
+      | .error e => return .error e
+  if canReset then
+    if let .error e ← checkUnbornHeadCollisionWithDeadline repoPath helperOpts deadlineNs? then
+      return .error e
   match ← runRepo repoPath (resetArgs mode cid) #[] ByteArray.empty helperOpts deadlineNs? with
   | .error e => return .error e
   | .ok res => return expectUnit res

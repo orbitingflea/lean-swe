@@ -1049,6 +1049,91 @@ private def findAmbiguousPrefix4 (repo : ByteArray) : IO String := do
       seen := seen.insert pfx ()
   fail "failed to produce ambiguous 4-char commit prefix"
 
+private def runDirectedUnbornCollisions (root : ByteArray) (mainBr : RefName) : IO Unit := do
+  let packUnb := joinStr root "pack-unborn"
+  let packUnbCd := defaultCd packUnb false
+  let packUnbSide := joinStr root "pack-unborn-side"
+  expectOk "init packUnb" (← init packUnb false (some ⟨"pp"⟩))
+  expectOk "worktreeAdd packUnbSide"
+    (← worktreeAdd packUnb { path := packUnbSide, newBranch? := some ⟨"pp/good"⟩ })
+  writeBytes (joinStr packUnbSide "side.txt") "side\n".toUTF8
+  expectOk "add packUnbSide" (← add packUnbSide #["side.txt".toUTF8])
+  let packUnbCid ← expectOk "commit packUnbSide" (← commit packUnbSide (mkIdent "pack side"))
+  writeBytes (joinStr packUnb "staged.txt") "staged\n".toUTF8
+  writeBytes (joinStr packUnb "untracked.txt") "keep\n".toUTF8
+  let wPackUnbEmpty ← snapshotWorld #[packUnbCd] #[]
+  let (resPackEmpty, _) ← stepObserved "loose commit unborn pp empty" #[packUnbCd] #[] wPackUnbEmpty
+    (commit packUnb (mkIdent "pack unborn empty"))
+    (.commit packUnb (mkIdent "pack unborn empty") {}) Outcome.commit
+  expectErr "loose commit unborn pp empty" .nothingToCommit resPackEmpty
+  expectOk "add packUnb staged" (← add packUnb #["staged.txt".toUTF8])
+  let wPackUnbLoose ← snapshotWorld #[packUnbCd] #[]
+  for mode in #[ResetMode.soft, .mixed, .hard] do
+    let (resRst, _) ← stepObserved s!"loose reset unborn pp {repr mode}" #[packUnbCd] #[] wPackUnbLoose
+      (reset packUnb mode packUnbCid.hex)
+      (.reset packUnb mode packUnbCid.hex {}) Outcome.unit
+    expectErr s!"loose reset unborn pp {repr mode}" .alreadyExists resRst
+  let (resLooseCommit, _) ← stepObserved "loose commit unborn pp staged" #[packUnbCd] #[] wPackUnbLoose
+    (commit packUnb (mkIdent "pack unborn staged"))
+    (.commit packUnb (mkIdent "pack unborn staged") {}) Outcome.commit
+  expectErr "loose commit unborn pp staged" .alreadyExists resLooseCommit
+  discard <| runRawGit packUnb #["pack-refs", "--all", "--prune"]
+  let wPackUnb ← snapshotWorld #[packUnbCd] #[]
+  let (resPackCommit, _) ← stepObserved "packed commit unborn pp" #[packUnbCd] #[] wPackUnb
+    (commit packUnb (mkIdent "pack unborn" true))
+    (.commit packUnb (mkIdent "pack unborn" true) {}) Outcome.commit
+  expectErr "packed commit unborn pp" .alreadyExists resPackCommit
+  for mode in #[ResetMode.soft, .mixed, .hard] do
+    let (resRst, _) ← stepObserved s!"packed reset unborn pp {repr mode}" #[packUnbCd] #[] wPackUnb
+      (reset packUnb mode packUnbCid.hex)
+      (.reset packUnb mode packUnbCid.hex {}) Outcome.unit
+    expectErr s!"packed reset unborn pp {repr mode}" .alreadyExists resRst
+  for (mode, expected) in #[(ResetMode.soft, GitError.alreadyExists), (.mixed, .alreadyExists), (.hard, .notARepo)] do
+    let (resDgRst, _) ← stepObserved s!"dotgit reset unborn pp {repr mode}" #[packUnbCd] #[] wPackUnb
+      (reset packUnbCd mode packUnbCid.hex)
+      (.reset packUnbCd mode packUnbCid.hex {}) Outcome.unit
+    expectErr s!"dotgit reset unborn pp {repr mode}" expected resDgRst
+  let packChild := joinStr root "pack-unborn-child"
+  let packChildCd := defaultCd packChild false
+  let packChildSide := joinStr root "pack-unborn-child-side"
+  expectOk "init packChild" (← init packChild false (some ⟨"main/sub"⟩))
+  expectOk "worktreeAdd packChildSide"
+    (← worktreeAdd packChild { path := packChildSide, newBranch? := some mainBr })
+  let packChildCid ← expectOk "commit packChildSide" (← commit packChildSide (mkIdent "child side" true))
+  writeBytes (joinStr packChild "keep.txt") "keep\n".toUTF8
+  expectOk "add packChild keep" (← add packChild #["keep.txt".toUTF8])
+  let wChildLoose ← snapshotWorld #[packChildCd] #[]
+  let (resChildLoose, _) ← stepObserved "loose reset unborn main/sub hard" #[packChildCd] #[] wChildLoose
+    (reset packChild .hard packChildCid.hex)
+    (.reset packChild .hard packChildCid.hex {}) Outcome.unit
+  expectErr "loose reset unborn main/sub hard" .alreadyExists resChildLoose
+  discard <| runRawGit packChild #["pack-refs", "--all", "--prune"]
+  let wChildPacked ← snapshotWorld #[packChildCd] #[]
+  let (resChildPacked, _) ← stepObserved "packed reset unborn main/sub hard" #[packChildCd] #[] wChildPacked
+    (reset packChild .hard packChildCid.hex)
+    (.reset packChild .hard packChildCid.hex {}) Outcome.unit
+  expectErr "packed reset unborn main/sub hard" .alreadyExists resChildPacked
+  let (resChildCommit, _) ← stepObserved "packed commit unborn main/sub" #[packChildCd] #[] wChildPacked
+    (commit packChild (mkIdent "child unborn"))
+    (.commit packChild (mkIdent "child unborn") {}) Outcome.commit
+  expectErr "packed commit unborn main/sub" .alreadyExists resChildCommit
+  let packBare := joinStr root "pack-unborn-bare"
+  let packBareWt := joinStr root "pack-unborn-bare-wt"
+  expectOk "init packBare" (← init packBare true (some ⟨"pp"⟩))
+  expectOk "worktreeAdd packBareWt"
+    (← worktreeAdd packBare { path := packBareWt, newBranch? := some ⟨"pp/good"⟩ })
+  let packBareCid ← expectOk "commit packBareWt" (← commit packBareWt (mkIdent "bare side" true))
+  let wBareUnb ← snapshotWorld #[packBare] #[]
+  for (mode, expected) in #[(ResetMode.soft, GitError.alreadyExists), (.mixed, .notARepo), (.hard, .notARepo)] do
+    let (resBareRst, _) ← stepObserved s!"bare reset unborn pp {repr mode}" #[packBare] #[] wBareUnb
+      (reset packBare mode packBareCid.hex)
+      (.reset packBare mode packBareCid.hex {}) Outcome.unit
+    expectErr s!"bare reset unborn pp {repr mode}" expected resBareRst
+  let (resBareCommit, _) ← stepObserved "bare commit unborn pp" #[packBare] #[] wBareUnb
+    (commit packBare (mkIdent "bare unborn" true))
+    (.commit packBare (mkIdent "bare unborn" true) {}) Outcome.commit
+  expectErr "bare commit unborn pp" .notARepo resBareCommit
+
 private def runDirectedRegressions (root : ByteArray) (mainBr : RefName) : IO Unit := do
   let unbPeer := joinStr root "unborn-peer"
   let unbPeerCd := defaultCd unbPeer false
@@ -1296,17 +1381,7 @@ private def runDirectedRegressions (root : ByteArray) (mainBr : RefName) : IO Un
     let (resWt, _) ← stepObserved s!"packed worktreeAdd {colBr.raw}" #[packCd] #[] wPack
       (worktreeAdd packRepo wtOpts) (.worktreeAdd packRepo wtOpts {}) Outcome.unit
     expectErr s!"packed worktreeAdd {colBr.raw}" .alreadyExists resWt
-  let packUnb := joinStr root "pack-unborn"
-  let packUnbSide := joinStr root "pack-unborn-side"
-  expectOk "init packUnb" (← init packUnb false (some ⟨"pp"⟩))
-  expectOk "worktreeAdd packUnbSide"
-    (← worktreeAdd packUnb { path := packUnbSide, newBranch? := some ⟨"pp/good"⟩ })
-  discard <| expectOk "commit packUnbSide" (← commit packUnbSide (mkIdent "pack side" true))
-  discard <| runRawGit packUnb #["pack-refs", "--all", "--prune"]
-  expectErr "packed commit unborn pp" .alreadyExists
-    (← commit packUnb (mkIdent "pack unborn" true))
-  check ((← headState packUnb) == .ok (.attached ⟨"pp"⟩ none))
-    "packed commit unborn pp leaves HEAD unborn"
+  runDirectedUnbornCollisions root mainBr
   writeBytes (joinStr packRepo ".git/refs/heads/baz/bad\nfatal: not a git repository")
     (packCid.hex ++ "\n").toUTF8
   expectErr "packed createBranch newline collision stays commandFailed" .commandFailed

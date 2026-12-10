@@ -777,19 +777,22 @@ private def isRefExistsCollision (line : ByteArray) : Bool :=
         noSpaceColonOrNl r1 && noSpaceColonOrNl r2
     | none => false
 
+private def stripQuotedRefPrefix (line pfx : ByteArray) : Option ByteArray :=
+  if startsWithAsciiLower line pfx then
+    match findFirstAsciiLower? line cannotChangeSep with
+    | some idx =>
+      if idx > pfx.size && noSpaceColonOrNl (line.extract pfx.size idx) then
+        some (line.extract (idx + cannotChangeSep.size) line.size)
+      else
+        none
+    | none => none
+  else
+    some line
+
 private def isRefPrefixCollision (line : ByteArray) : Bool :=
-  let pfx := "cannot lock ref '".toUTF8
   let body :=
-    if startsWithAsciiLower line pfx then
-      match findFirstAsciiLower? line cannotChangeSep with
-      | some idx =>
-        if idx > pfx.size && noSpaceColonOrNl (line.extract pfx.size idx) then
-          some (line.extract (idx + cannotChangeSep.size) line.size)
-        else
-          none
-      | none => none
-    else
-      some line
+    (stripQuotedRefPrefix line "update_ref failed for ref '".toUTF8).bind
+      (stripQuotedRefPrefix · "cannot lock ref '".toUTF8)
   body.any isRefExistsCollision
 
 private def notRepoPrefixes : Array ByteArray :=

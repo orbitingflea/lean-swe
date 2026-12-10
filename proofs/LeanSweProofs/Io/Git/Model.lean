@@ -1452,6 +1452,8 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
             | some cid =>
               if (wt.isBare && mode != .soft) || (wt?.isNone && mode == .hard) then
                 checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
+              else if (match wt.head with | .attached br none => branchCollides r.branches br | _ => false) then
+                checkMut env opts (some cd) w w' res (fun _ => false) [.alreadyExists]
               else
                 let tgtTree := commitTree r cid
                 let r1 := match wt.head with
