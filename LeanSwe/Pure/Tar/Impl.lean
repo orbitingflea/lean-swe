@@ -6,49 +6,71 @@ def maxMode : Nat := 0o10000
 def maxOctal7 : Nat := 0o10000000
 def maxOctal11 : Nat := 0o100000000000
 
-def ustarMagic : List UInt8 := [0x75, 0x73, 0x74, 0x61, 0x72, 0x00]
-def ustarVersion : List UInt8 := [0x30, 0x30]
-
 def padLen (n : Nat) : Nat :=
   (512 - n % 512) % 512
 
-def revZeros : Nat → List UInt8 → List UInt8
+def pushZeros (out : ByteArray) : Nat → ByteArray
+  | 0 => out
+  | r + 1 => pushZeros (out.push 0x00) r
+
+def pushRange (src dst : ByteArray) (idx : Nat) : Nat → ByteArray
+  | 0 => dst
+  | rem + 1 =>
+    if h : idx < src.size then
+      pushRange src (dst.push src[idx]) (idx + 1) rem
+    else
+      dst
+
+def pushPadRight (src : ByteArray) (start len width : Nat) (out : ByteArray) : ByteArray :=
+  pushZeros (pushRange src out start len) (width - len)
+
+def pushOctalDigits (n : Nat) : Nat → ByteArray → ByteArray
+  | 0, out => out
+  | k + 1, out =>
+    pushOctalDigits n k (out.push (UInt8.ofNat (0x30 + (n / 8 ^ k) % 8)))
+
+def pushUstarMagic (out : ByteArray) : ByteArray :=
+  (((((out.push 0x75).push 0x73).push 0x74).push 0x61).push 0x72).push 0x00
+
+def pushUstarVersion (out : ByteArray) : ByteArray :=
+  (out.push 0x30).push 0x30
+
+def isZeroRange (bytes : ByteArray) (idx : Nat) : Nat → Bool
+  | 0 => true
+  | rem + 1 =>
+    if h : idx < bytes.size then
+      if bytes[idx] == 0x00 then isZeroRange bytes (idx + 1) rem else false
+    else
+      false
+
+def hasNoNulRange (bytes : ByteArray) (idx : Nat) : Nat → Bool
+  | 0 => true
+  | rem + 1 =>
+    if h : idx < bytes.size then
+      if bytes[idx] == 0x00 then false else hasNoNulRange bytes (idx + 1) rem
+    else
+      false
+
+def sumRange (bytes : ByteArray) (idx : Nat) : Nat → Nat → Nat
   | 0, acc => acc
-  | r + 1, acc => revZeros r (0x00 :: acc)
+  | rem + 1, acc =>
+    if h : idx < bytes.size then
+      sumRange bytes (idx + 1) rem (acc + bytes[idx].toNat)
+    else
+      acc
 
-def revConcatGo : List (List UInt8) → List UInt8 → List UInt8
-  | [], acc => acc
-  | xs :: rest, acc => revConcatGo rest (xs.reverseAux acc)
-
-def concatLists (xss : List (List UInt8)) : List UInt8 :=
-  (revConcatGo xss []).reverse
-
-def padRight (width : Nat) (xs : List UInt8) : List UInt8 :=
-  (revZeros (width - xs.length) (xs.reverseAux [])).reverse
-
-def octalDigitsGo (n : Nat) : Nat → List UInt8 → List UInt8
-  | 0, acc => acc
-  | k + 1, acc => octalDigitsGo (n / 8) k (UInt8.ofNat (0x30 + n % 8) :: acc)
-
-def sumList : List UInt8 → Nat → Nat
-  | [], acc => acc
-  | b :: rest, acc => sumList rest (acc + b.toNat)
-
-def isAllZero : List UInt8 → Bool
-  | [] => true
-  | b :: rest => if b == 0x00 then isAllZero rest else false
-
-def hasNoNul : List UInt8 → Bool
-  | [] => true
-  | b :: rest => if b == 0x00 then false else hasNoNul rest
-
-def splitExactGo : Nat → List UInt8 → List UInt8 → Option (List UInt8 × List UInt8)
-  | 0, xs, revAcc => some (revAcc.reverse, xs)
-  | n + 1, x :: xs, revAcc => splitExactGo n xs (x :: revAcc)
-  | _ + 1, [], _ => none
-
-def splitExact (n : Nat) (xs : List UInt8) : Option (List UInt8 × List UInt8) :=
-  splitExactGo n xs []
+def hasUstarMagicVersion (bytes : ByteArray) (off : Nat) : Bool :=
+  if h : off + 265 ≤ bytes.size then
+    bytes[off + 257] == 0x75 &&
+    bytes[off + 258] == 0x73 &&
+    bytes[off + 259] == 0x74 &&
+    bytes[off + 260] == 0x61 &&
+    bytes[off + 261] == 0x72 &&
+    bytes[off + 262] == 0x00 &&
+    bytes[off + 263] == 0x30 &&
+    bytes[off + 264] == 0x30
+  else
+    false
 
 inductive SegKind where
   | empty
@@ -62,142 +84,180 @@ def segValid (strict allowParent : Bool) : SegKind → Bool
   | .twoDots => allowParent
   | .other => true
 
-def scanSeg (strict allowParent : Bool) : SegKind → List UInt8 → Bool
-  | seg, [] => segValid strict allowParent seg
-  | seg, b :: rest =>
-    if b == 0x00 then
-      false
-    else if b == 0x2F then
-      if segValid strict allowParent seg then
-        scanSeg strict allowParent .empty rest
-      else
+def scanSegRange (strict allowParent : Bool) (bytes : ByteArray) (idx : Nat) :
+    Nat → SegKind → Bool
+  | 0, seg => segValid strict allowParent seg
+  | rem + 1, seg =>
+    if h : idx < bytes.size then
+      let b := bytes[idx]
+      if b == 0x00 then
         false
-    else if b == 0x2E then
-      let next := match seg with
-        | .empty => .oneDot
-        | .oneDot => .twoDots
-        | _ => .other
-      scanSeg strict allowParent next rest
-    else
-      scanSeg strict allowParent .other rest
-
-def validatePathList (allowAbsolute allowParentTraversal : Bool) : List UInt8 → Bool
-  | [] => false
-  | [0x2F] => false
-  | 0x2F :: rest => allowAbsolute && scanSeg true allowParentTraversal .empty rest
-  | bs => scanSeg true allowParentTraversal .empty bs
-
-def validateLinkTargetList (allowAbsolute allowParentTraversal : Bool) : List UInt8 → Bool
-  | [] => false
-  | bs@(0x2F :: _) => allowAbsolute && scanSeg false allowParentTraversal .empty bs
-  | bs => scanSeg false allowParentTraversal .empty bs
-
-def findRightSlash (total idx : Nat) (best : Option Nat) : List UInt8 → Option Nat
-  | [] => best
-  | b :: rest =>
-    let best' :=
-      if 1 ≤ idx && idx ≤ 155 && b == 0x2F && 1 ≤ total - idx - 1 && total - idx - 1 ≤ 100 then
-        some idx
+      else if b == 0x2F then
+        if segValid strict allowParent seg then
+          scanSegRange strict allowParent bytes (idx + 1) rem .empty
+        else
+          false
+      else if b == 0x2E then
+        let next := match seg with
+          | .empty => .oneDot
+          | .oneDot => .twoDots
+          | _ => .other
+        scanSegRange strict allowParent bytes (idx + 1) rem next
       else
-        best
-    findRightSlash total (idx + 1) best' rest
+        scanSegRange strict allowParent bytes (idx + 1) rem .other
+    else
+      false
 
-def splitPathList (bs : List UInt8) : Except TarError (List UInt8 × List UInt8) :=
-  let n := bs.length
+def validatePath (allowAbsolute allowParentTraversal : Bool) (bytes : ByteArray) : Bool :=
+  if h : 0 < bytes.size then
+    if bytes[0] == 0x2F then
+      bytes.size > 1 && allowAbsolute &&
+        scanSegRange true allowParentTraversal bytes 1 (bytes.size - 1) .empty
+    else
+      scanSegRange true allowParentTraversal bytes 0 bytes.size .empty
+  else
+    false
+
+def validateLinkTarget (allowAbsolute allowParentTraversal : Bool) (bytes : ByteArray) : Bool :=
+  if h : 0 < bytes.size then
+    if bytes[0] == 0x2F then
+      allowAbsolute && scanSegRange false allowParentTraversal bytes 0 bytes.size .empty
+    else
+      scanSegRange false allowParentTraversal bytes 0 bytes.size .empty
+  else
+    false
+
+def findRightSlashRange (bytes : ByteArray) (total idx : Nat) (best : Option Nat) :
+    Nat → Option Nat
+  | 0 => best
+  | rem + 1 =>
+    if h : idx < bytes.size then
+      let best' :=
+        if 1 ≤ idx && idx ≤ 155 && bytes[idx] == 0x2F &&
+            1 ≤ total - idx - 1 && total - idx - 1 ≤ 100 then
+          some idx
+        else
+          best
+      findRightSlashRange bytes total (idx + 1) best' rem
+    else
+      best
+
+def splitPathBounds (bs : ByteArray) : Except TarError (Nat × Nat) :=
+  let n := bs.size
   if n ≤ 100 then
-    .ok ([], bs)
+    .ok (0, 0)
   else if n > 256 then
     .error .fieldTooLong
   else
-    match findRightSlash n 0 none bs with
+    match findRightSlashRange bs n 0 none n with
     | none => .error .fieldTooLong
-    | some idx =>
-      match splitExact idx bs with
-      | some (pfx, _ :: name) => .ok (pfx, name)
-      | _ => .error .fieldTooLong
+    | some idx => .ok (idx, idx + 1)
 
-def revAppendHeader (revAcc nameBytes prefixBytes linkBytes unameBytes gnameBytes : List UInt8)
-    (mode uid gid size mtime : Nat) (typeflag : UInt8) : List UInt8 :=
-  let hdrPre := concatLists [
-    padRight 100 nameBytes,
-    octalDigitsGo mode 7 [0x00],
-    octalDigitsGo uid 7 [0x00],
-    octalDigitsGo gid 7 [0x00],
-    octalDigitsGo size 11 [0x00],
-    octalDigitsGo mtime 11 [0x00]
-  ]
-  let hdrPost := concatLists [
-    [typeflag],
-    padRight 100 linkBytes,
-    ustarMagic,
-    ustarVersion,
-    padRight 32 unameBytes,
-    padRight 32 gnameBytes,
-    revZeros 16 [],
-    padRight 155 prefixBytes,
-    revZeros 12 []
-  ]
-  let chksum := sumList hdrPost (sumList hdrPre 256)
-  revConcatGo [hdrPre, octalDigitsGo chksum 6 [0x00, 0x20], hdrPost] revAcc
+def appendHeader (out pathBytes : ByteArray) (nameStart nameLen prefixLen : Nat)
+    (linkBytes unameBytes gnameBytes : ByteArray)
+    (mode uid gid size mtime : Nat) (typeflag : UInt8) : ByteArray :=
+  let hdrPre := ByteArray.emptyWithCapacity 148
+    |> pushPadRight pathBytes nameStart nameLen 100
+    |> pushOctalDigits mode 7
+    |> (·.push 0x00)
+    |> pushOctalDigits uid 7
+    |> (·.push 0x00)
+    |> pushOctalDigits gid 7
+    |> (·.push 0x00)
+    |> pushOctalDigits size 11
+    |> (·.push 0x00)
+    |> pushOctalDigits mtime 11
+    |> (·.push 0x00)
+  let hdrPost := ByteArray.emptyWithCapacity 356
+    |> (·.push typeflag)
+    |> pushPadRight linkBytes 0 linkBytes.size 100
+    |> pushUstarMagic
+    |> pushUstarVersion
+    |> pushPadRight unameBytes 0 unameBytes.size 32
+    |> pushPadRight gnameBytes 0 gnameBytes.size 32
+    |> (pushZeros · 16)
+    |> pushPadRight pathBytes 0 prefixLen 155
+    |> (pushZeros · 12)
+  let chksum := sumRange hdrPost 0 356 (sumRange hdrPre 0 148 256)
+  (((pushOctalDigits chksum 6 (out.append hdrPre)).push 0x00).push 0x20).append hdrPost
 
-def packEntry (opts : PackOptions) (entry : TarEntry) (revAcc : List UInt8) :
-    Except TarError (List UInt8) :=
-  let pathBytes := entry.path.toByteArray.data.toList
-  if !validatePathList opts.allowAbsolute opts.allowParentTraversal pathBytes then
+def entryWireSize (entry : TarEntry) : Nat :=
+  match entry.payload with
+  | .regular data => if data.size < maxOctal11 then 512 + data.size + padLen data.size else 0
+  | .directory => 512
+  | .symlink _ => 512
+
+def archiveSizeGo (entries : Array TarEntry) (i : Nat) : Nat → Nat → Nat
+  | 0, acc => acc
+  | r + 1, acc =>
+    if h : i < entries.size then
+      archiveSizeGo entries (i + 1) r (acc + entryWireSize entries[i])
+    else
+      acc
+
+def packEntry (opts : PackOptions) (entry : TarEntry) (out : ByteArray) :
+    Except TarError ByteArray :=
+  let pathBytes := entry.path.toByteArray
+  if !validatePath opts.allowAbsolute opts.allowParentTraversal pathBytes then
     .error .invalidPath
   else
-    match splitPathList pathBytes with
+    match splitPathBounds pathBytes with
     | .error e => .error e
-    | .ok (prefixBytes, nameBytes) =>
+    | .ok (prefixLen, nameStart) =>
       if entry.mode.toNat ≥ maxMode then
         .error .invalidField
       else if entry.uid ≥ maxOctal7 || entry.gid ≥ maxOctal7 || entry.mtime ≥ maxOctal11 then
         .error .fieldTooLong
       else
-        let unameBytes := entry.uname.toByteArray.data.toList
-        let gnameBytes := entry.gname.toByteArray.data.toList
-        if !hasNoNul unameBytes || !hasNoNul gnameBytes then
+        let unameBytes := entry.uname.toByteArray
+        let gnameBytes := entry.gname.toByteArray
+        if !hasNoNulRange unameBytes 0 unameBytes.size ||
+            !hasNoNulRange gnameBytes 0 gnameBytes.size then
           .error .invalidField
-        else if unameBytes.length > 32 || gnameBytes.length > 32 then
+        else if unameBytes.size > 31 || gnameBytes.size > 31 then
           .error .fieldTooLong
         else
+          let nameLen := pathBytes.size - nameStart
           match entry.payload with
           | .regular data =>
-            let dataList := data.data.toList
-            if dataList.length ≥ maxOctal11 then
+            if data.size ≥ maxOctal11 then
               .error .fieldTooLong
             else
-              let revHdr := revAppendHeader revAcc nameBytes prefixBytes [] unameBytes gnameBytes
-                entry.mode.toNat entry.uid entry.gid dataList.length entry.mtime 0x30
-              .ok (revZeros (padLen dataList.length) (dataList.reverseAux revHdr))
+              let withHdr := appendHeader out pathBytes nameStart nameLen prefixLen
+                ByteArray.empty unameBytes gnameBytes
+                entry.mode.toNat entry.uid entry.gid data.size entry.mtime 0x30
+              .ok (pushZeros (withHdr.append data) (padLen data.size))
           | .directory =>
-            .ok (revAppendHeader revAcc nameBytes prefixBytes [] unameBytes gnameBytes
+            .ok (appendHeader out pathBytes nameStart nameLen prefixLen
+              ByteArray.empty unameBytes gnameBytes
               entry.mode.toNat entry.uid entry.gid 0 entry.mtime 0x35)
           | .symlink target =>
-            let linkBytes := target.toByteArray.data.toList
-            if !validateLinkTargetList opts.allowAbsolute opts.allowParentTraversal linkBytes then
+            let linkBytes := target.toByteArray
+            if !validateLinkTarget opts.allowAbsolute opts.allowParentTraversal linkBytes then
               .error .invalidLinkTarget
-            else if linkBytes.length > 100 then
+            else if linkBytes.size > 100 then
               .error .fieldTooLong
             else
-              .ok (revAppendHeader revAcc nameBytes prefixBytes linkBytes unameBytes gnameBytes
+              .ok (appendHeader out pathBytes nameStart nameLen prefixLen
+                linkBytes unameBytes gnameBytes
                 entry.mode.toNat entry.uid entry.gid 0 entry.mtime 0x32)
 
 def packEntriesGo (opts : PackOptions) (entries : Array TarEntry) (i : Nat) :
-    Nat → List UInt8 → Except TarError (List UInt8)
-  | 0, revAcc => .ok revAcc
-  | r + 1, revAcc =>
+    Nat → ByteArray → Except TarError ByteArray
+  | 0, out => .ok out
+  | r + 1, out =>
     if h : i < entries.size then
-      match packEntry opts entries[i] revAcc with
+      match packEntry opts entries[i] out with
       | .error e => .error e
-      | .ok revAcc' => packEntriesGo opts entries (i + 1) r revAcc'
+      | .ok out' => packEntriesGo opts entries (i + 1) r out'
     else
-      .ok revAcc
+      .ok out
 
 def packWith (opts : PackOptions) (entries : Array TarEntry) : Except TarError ByteArray :=
-  match packEntriesGo opts entries 0 entries.size [] with
+  let cap := archiveSizeGo entries 0 entries.size 1024
+  match packEntriesGo opts entries 0 entries.size (ByteArray.emptyWithCapacity cap) with
   | .error e => .error e
-  | .ok revBody => .ok (ByteArray.mk (Array.mk (revZeros 1024 revBody).reverse))
+  | .ok body => .ok (pushZeros body 1024)
 
 def pack (entries : Array TarEntry) : Except TarError ByteArray :=
   packWith {} entries
@@ -207,200 +267,177 @@ inductive OctalState where
   | digits (val : Nat)
   | trail (val : Nat)
 
-def parseOctalGo : OctalState → List UInt8 → Option Nat
-  | .lead, [] => none
-  | .digits val, [] => some val
-  | .trail val, [] => some val
-  | st, b :: rest =>
-    match st with
-    | .lead =>
-      if b == 0x20 then
-        parseOctalGo .lead rest
-      else if 0x30 ≤ b && b ≤ 0x37 then
-        parseOctalGo (.digits (b.toNat - 0x30)) rest
-      else
-        none
-    | .digits val =>
-      if 0x30 ≤ b && b ≤ 0x37 then
-        parseOctalGo (.digits (val * 8 + (b.toNat - 0x30))) rest
-      else if b == 0x20 || b == 0x00 then
-        parseOctalGo (.trail val) rest
-      else
-        none
-    | .trail val =>
-      if b == 0x20 || b == 0x00 then
-        parseOctalGo (.trail val) rest
-      else
-        none
+def parseOctalRangeGo (bytes : ByteArray) (idx : Nat) : Nat → OctalState → Option Nat
+  | 0, .lead => none
+  | 0, .digits val => some val
+  | 0, .trail val => some val
+  | rem + 1, st =>
+    if h : idx < bytes.size then
+      let b := bytes[idx]
+      match st with
+      | .lead =>
+        if b == 0x20 then
+          parseOctalRangeGo bytes (idx + 1) rem .lead
+        else if 0x30 ≤ b && b ≤ 0x37 then
+          parseOctalRangeGo bytes (idx + 1) rem (.digits (b.toNat - 0x30))
+        else
+          none
+      | .digits val =>
+        if 0x30 ≤ b && b ≤ 0x37 then
+          parseOctalRangeGo bytes (idx + 1) rem (.digits (val * 8 + (b.toNat - 0x30)))
+        else if b == 0x20 || b == 0x00 then
+          parseOctalRangeGo bytes (idx + 1) rem (.trail val)
+        else
+          none
+      | .trail val =>
+        if b == 0x20 || b == 0x00 then
+          parseOctalRangeGo bytes (idx + 1) rem (.trail val)
+        else
+          none
+    else
+      none
 
-def parseOctal (bs : List UInt8) : Option Nat :=
-  parseOctalGo .lead bs
+def parseOctalRange (bytes : ByteArray) (start len : Nat) : Option Nat :=
+  parseOctalRangeGo bytes start len .lead
 
-def readCStringGo : List UInt8 → List UInt8 → List UInt8
-  | [], revAcc => revAcc.reverse
-  | b :: rest, revAcc => if b == 0x00 then revAcc.reverse else readCStringGo rest (b :: revAcc)
+def cStringLenGo (bytes : ByteArray) (idx : Nat) : Nat → Nat → Nat
+  | 0, count => count
+  | rem + 1, count =>
+    if h : idx < bytes.size then
+      if bytes[idx] == 0x00 then count else cStringLenGo bytes (idx + 1) rem (count + 1)
+    else
+      count
 
-def readCString (bs : List UInt8) : List UInt8 :=
-  readCStringGo bs []
+def readCStringRange (bytes : ByteArray) (start len : Nat) : ByteArray :=
+  bytes.extract start (start + cStringLenGo bytes start len 0)
 
-def stripDirTrailingSlash (xs : List UInt8) : List UInt8 :=
-  match xs.reverse with
-  | 0x2F :: a :: rest => (a :: rest).reverse
-  | _ => xs
+def stripDirTrailingSlash (bs : ByteArray) : ByteArray :=
+  if h : 1 < bs.size then
+    if bs[bs.size - 1] == 0x2F then
+      bs.extract 0 (bs.size - 1)
+    else
+      bs
+  else
+    bs
 
-def decodePayload (opts : UnpackOptions) (afterHdr linkField : List UInt8)
-    (totalBytes size : Nat) (typeflag : UInt8) :
-    Except TarError (EntryPayload × List UInt8 × Nat × Bool) :=
+def decodePayload (opts : UnpackOptions) (bytes : ByteArray) (off totalBytes size : Nat)
+    (typeflag : UInt8) : Except TarError (EntryPayload × Nat × Nat × Bool) :=
+  let payloadStart := off + 512
   if typeflag == 0x30 || typeflag == 0x00 then
     if totalBytes + size > opts.maxTotalBytes then
       .error .tooManyBytes
     else
-      match splitExact size afterHdr with
-      | none => .error .missingTrailer
-      | some (dataList, afterData) =>
-        match splitExact (padLen size) afterData with
-        | none => .error .missingTrailer
-        | some (padList, nextRest) =>
-          if !isAllZero padList then
-            .error .nonZeroPadding
-          else
-            .ok (.regular (ByteArray.mk (Array.mk dataList)), nextRest, totalBytes + size, false)
+      let pad := padLen size
+      let nextOff := payloadStart + size + pad
+      if nextOff > bytes.size then
+        .error .missingTrailer
+      else if !isZeroRange bytes (payloadStart + size) pad then
+        .error .nonZeroPadding
+      else
+        .ok (.regular (bytes.extract payloadStart (payloadStart + size)),
+          nextOff, totalBytes + size, false)
   else if typeflag == 0x35 then
     if size != 0 then
       .error .nonZeroSize
     else
-      .ok (.directory, afterHdr, totalBytes, true)
+      .ok (.directory, payloadStart, totalBytes, true)
   else if typeflag == 0x32 then
     if size != 0 then
       .error .nonZeroSize
     else
-      let linkList := readCString linkField
-      if !validateLinkTargetList opts.allowAbsolute opts.allowParentTraversal linkList then
+      let linkBytes := readCStringRange bytes (off + 157) 100
+      if !validateLinkTarget opts.allowAbsolute opts.allowParentTraversal linkBytes then
         .error .invalidLinkTarget
       else
-        match String.fromUTF8? (ByteArray.mk (Array.mk linkList)) with
+        match String.fromUTF8? linkBytes with
         | none => .error .invalidUtf8
-        | some target => .ok (.symlink target, afterHdr, totalBytes, false)
+        | some target => .ok (.symlink target, payloadStart, totalBytes, false)
   else
     .error .unsupportedTypeFlag
 
-def decodeEntry (opts : UnpackOptions) (hdr afterHdr : List UInt8)
-    (totalBytes entryCount : Nat) : Except TarError (TarEntry × List UInt8 × Nat) :=
-  match splitExact 148 hdr with
-  | none => .error .invalidHeader
-  | some (hdrPre, r0) =>
-    match splitExact 8 r0 with
-    | none => .error .invalidHeader
-    | some (chksumField, hdrPost) =>
-      match splitExact 1 hdrPost with
-      | some ([typeflag], p0) =>
-        match splitExact 100 p0 with
-        | some (linkField, p1) =>
-          match splitExact 6 p1 with
-          | some (magicField, p2) =>
-            match splitExact 2 p2 with
-            | some (verField, p3) =>
-              if magicField != ustarMagic || verField != ustarVersion then
-                .error .invalidHeader
-              else
-                match parseOctal chksumField with
-                | none => .error .invalidField
-                | some expectedSum =>
-                  if sumList hdrPost (sumList hdrPre 256) != expectedSum then
-                    .error .checksumMismatch
-                  else if entryCount ≥ opts.maxEntries then
-                    .error .tooManyEntries
+def decodeEntry (opts : UnpackOptions) (bytes : ByteArray) (off totalBytes entryCount : Nat) :
+    Except TarError (TarEntry × Nat × Nat) :=
+  if h : off + 512 ≤ bytes.size then
+    if !hasUstarMagicVersion bytes off then
+      .error .invalidHeader
+    else
+      match parseOctalRange bytes (off + 148) 8 with
+      | none => .error .invalidField
+      | some expectedSum =>
+        let computedSum := sumRange bytes (off + 156) 356 (sumRange bytes off 148 256)
+        if computedSum != expectedSum then
+          .error .checksumMismatch
+        else if entryCount ≥ opts.maxEntries then
+          .error .tooManyEntries
+        else
+          match parseOctalRange bytes (off + 100) 8,
+              parseOctalRange bytes (off + 108) 8,
+              parseOctalRange bytes (off + 116) 8,
+              parseOctalRange bytes (off + 124) 12,
+              parseOctalRange bytes (off + 136) 12 with
+          | some modeNat, some uid, some gid, some size, some mtime =>
+            if modeNat ≥ maxMode then
+              .error .invalidField
+            else
+              let typeflag := bytes[off + 156]
+              match decodePayload opts bytes off totalBytes size typeflag with
+              | .error e => .error e
+              | .ok (payload, nextOff, nextTotal, isDir) =>
+                let nameLen := cStringLenGo bytes off 100 0
+                if nameLen == 0 then
+                  .error .invalidPath
+                else
+                  let prefixLen := cStringLenGo bytes (off + 345) 155 0
+                  let combined :=
+                    if prefixLen == 0 then
+                      bytes.extract off (off + nameLen)
+                    else
+                      let buf := ByteArray.emptyWithCapacity (prefixLen + 1 + nameLen)
+                      pushRange bytes ((pushRange bytes buf (off + 345) prefixLen).push 0x2F) off nameLen
+                  let pathBytes :=
+                    if isDir then stripDirTrailingSlash combined else combined
+                  if !validatePath opts.allowAbsolute opts.allowParentTraversal pathBytes then
+                    .error .invalidPath
                   else
-                    match splitExact 100 hdrPre with
-                    | some (nameField, q0) =>
-                      match splitExact 8 q0 with
-                      | some (modeField, q1) =>
-                        match splitExact 8 q1 with
-                        | some (uidField, q2) =>
-                          match splitExact 8 q2 with
-                          | some (gidField, q3) =>
-                            match splitExact 12 q3 with
-                            | some (sizeField, mtimeField) =>
-                              match parseOctal modeField, parseOctal uidField, parseOctal gidField,
-                                  parseOctal sizeField, parseOctal mtimeField with
-                              | some modeNat, some uid, some gid, some size, some mtime =>
-                                if modeNat ≥ maxMode then
-                                  .error .invalidField
-                                else
-                                  match decodePayload opts afterHdr linkField totalBytes size typeflag with
-                                  | .error e => .error e
-                                  | .ok (payload, nextRest, nextTotal, isDir) =>
-                                    match splitExact 32 p3 with
-                                    | some (unameField, p4) =>
-                                      match splitExact 32 p4 with
-                                      | some (gnameField, p5) =>
-                                        match splitExact 16 p5 with
-                                        | some (_, p6) =>
-                                          match splitExact 155 p6 with
-                                          | some (prefixField, _) =>
-                                            let nameList := readCString nameField
-                                            if nameList.isEmpty then
-                                              .error .invalidPath
-                                            else
-                                              let prefixList := readCString prefixField
-                                              let combined :=
-                                                if prefixList.isEmpty then nameList
-                                                else concatLists [prefixList, [0x2F], nameList]
-                                              let pathList :=
-                                                if isDir then stripDirTrailingSlash combined else combined
-                                              if !validatePathList opts.allowAbsolute opts.allowParentTraversal pathList then
-                                                .error .invalidPath
-                                              else
-                                                match String.fromUTF8? (ByteArray.mk (Array.mk pathList)),
-                                                    String.fromUTF8? (ByteArray.mk (Array.mk (readCString unameField))),
-                                                    String.fromUTF8? (ByteArray.mk (Array.mk (readCString gnameField))) with
-                                                | some path, some uname, some gname =>
-                                                  .ok ({
-                                                    path, payload, mode := UInt16.ofNat modeNat,
-                                                    uid, gid, mtime, uname, gname
-                                                  }, nextRest, nextTotal)
-                                                | _, _, _ => .error .invalidUtf8
-                                          | none => .error .invalidHeader
-                                        | none => .error .invalidHeader
-                                      | none => .error .invalidHeader
-                                    | none => .error .invalidHeader
-                              | _, _, _, _, _ => .error .invalidField
-                            | none => .error .invalidHeader
-                          | none => .error .invalidHeader
-                        | none => .error .invalidHeader
-                      | none => .error .invalidHeader
-                    | none => .error .invalidHeader
-            | none => .error .invalidHeader
-          | none => .error .invalidHeader
-        | none => .error .invalidHeader
-      | _ => .error .invalidHeader
+                    let unameBytes := readCStringRange bytes (off + 265) 32
+                    let gnameBytes := readCStringRange bytes (off + 297) 32
+                    match String.fromUTF8? pathBytes,
+                        String.fromUTF8? unameBytes,
+                        String.fromUTF8? gnameBytes with
+                    | some path, some uname, some gname =>
+                      .ok ({
+                        path, payload, mode := UInt16.ofNat modeNat,
+                        uid, gid, mtime, uname, gname
+                      }, nextOff, nextTotal)
+                    | _, _, _ => .error .invalidUtf8
+          | _, _, _, _, _ => .error .invalidField
+  else
+    .error .invalidHeader
 
-def unpackLoop (opts : UnpackOptions) :
-    Nat → Nat → List UInt8 → Array TarEntry → Except TarError (Array TarEntry)
+def unpackLoop (opts : UnpackOptions) (bytes : ByteArray) :
+    Nat → Nat → Nat → Array TarEntry → Except TarError (Array TarEntry)
   | 0, _, _, _ => .error .missingTrailer
-  | fuel + 1, totalBytes, rest, acc =>
-    match splitExact 512 rest with
-    | none => .error .missingTrailer
-    | some (hdr, afterHdr) =>
-      if isAllZero hdr then
-        match splitExact 512 afterHdr with
-        | none => .error .missingTrailer
-        | some (hdr2, trailing) =>
-          if isAllZero hdr2 && isAllZero trailing then
-            .ok acc
-          else
-            .error .invalidHeader
+  | fuel + 1, off, totalBytes, acc =>
+    if off + 512 > bytes.size then
+      .error .missingTrailer
+    else if isZeroRange bytes off 512 then
+      if off + 1024 > bytes.size then
+        .error .missingTrailer
+      else if isZeroRange bytes (off + 512) (bytes.size - (off + 512)) then
+        .ok acc
       else
-        match decodeEntry opts hdr afterHdr totalBytes acc.size with
-        | .error e => .error e
-        | .ok (entry, nextRest, nextTotal) =>
-          unpackLoop opts fuel nextTotal nextRest (acc.push entry)
+        .error .invalidHeader
+    else
+      match decodeEntry opts bytes off totalBytes acc.size with
+      | .error e => .error e
+      | .ok (entry, nextOff, nextTotal) =>
+        unpackLoop opts bytes fuel nextOff nextTotal (acc.push entry)
 
 def unpackWith (opts : UnpackOptions) (bytes : ByteArray) : Except TarError (Array TarEntry) :=
   if bytes.size < 1024 || bytes.size % 512 != 0 then
     .error .invalidArchiveSize
   else
-    unpackLoop opts (bytes.size / 512) 0 bytes.data.toList #[]
+    unpackLoop opts bytes (bytes.size / 512) 0 0 #[]
 
 def unpack (bytes : ByteArray) : Except TarError (Array TarEntry) :=
   unpackWith {} bytes

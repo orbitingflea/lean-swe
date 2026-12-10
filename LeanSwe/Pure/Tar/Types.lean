@@ -106,7 +106,7 @@ inductive TarError where
   | invalidField
   /--
   During pack, `path` exceeds 100 UTF-8 bytes with no `/` split yielding a 1..155-byte prefix and
-  1..100-byte name, symlink `target` exceeds 100 UTF-8 bytes, `uname` or `gname` exceeds 32 UTF-8
+  1..100-byte name, symlink `target` exceeds 100 UTF-8 bytes, `uname` or `gname` exceeds 31 UTF-8
   bytes, `uid` or `gid` is at least `0o10000000`, or `mtime` or regular payload size is at least
   `0o100000000000`.
   -/
