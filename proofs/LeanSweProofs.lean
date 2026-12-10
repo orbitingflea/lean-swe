@@ -10,5 +10,6 @@ import LeanSweProofs.Pure.CryptoHash.Proofs
 import LeanSweProofs.Pure.Glob.Proofs
 import LeanSweProofs.Pure.Json.Proofs
 import LeanSweProofs.Pure.NumParse.Proofs
+import LeanSweProofs.Pure.Tar.Proofs
 import LeanSweProofs.Pure.Uuid.Proofs
 import LeanSweProofs.World

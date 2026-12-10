@@ -9,4 +9,5 @@ import LeanSwe.Pure.CryptoHash.Interface
 import LeanSwe.Pure.Glob.Interface
 import LeanSwe.Pure.Json.Interface
 import LeanSwe.Pure.NumParse.Interface
+import LeanSwe.Pure.Tar.Interface
 import LeanSwe.Pure.Uuid.Interface
