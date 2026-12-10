@@ -46,6 +46,27 @@ def UstarPackedOctalField (digitWidth : Nat) (trailer field : List UInt8) (val :
     (∀ b ∈ digits, IsOctalDigit b) ∧
     val = octalValue digits
 
+def UstarPackedStringField (width maxLen : Nat) (field content : List UInt8) : Prop :=
+  content.length ≤ maxLen ∧
+  maxLen ≤ width ∧
+  0x00 ∉ content ∧
+  field = content ++ List.replicate (width - content.length) 0x00
+
+def UstarCanonicalPathSplit (pathBytes prefixBytes nameBytes : List UInt8) : Prop :=
+  if pathBytes.length ≤ 100 then
+    prefixBytes = [] ∧ nameBytes = pathBytes ∧ 1 ≤ nameBytes.length
+  else
+    1 ≤ prefixBytes.length ∧
+    prefixBytes.length ≤ 155 ∧
+    1 ≤ nameBytes.length ∧
+    nameBytes.length ≤ 100 ∧
+    pathBytes = prefixBytes ++ 0x2F :: nameBytes ∧
+    ∀ p n,
+      pathBytes = p ++ 0x2F :: n →
+      1 ≤ p.length → p.length ≤ 155 →
+      1 ≤ n.length → n.length ≤ 100 →
+      p.length ≤ prefixBytes.length
+
 def UstarCString (field out : List UInt8) : Prop :=
   0x00 ∉ out ∧
   (field = out ∨ ∃ rest, field = out ++ 0x00 :: rest)
@@ -169,14 +190,70 @@ def UstarArchive (opts : UnpackOptions) (bytes : ByteArray) (entries : Array Tar
 
 def UstarPackedHeader (opts : UnpackOptions) (hdr : List UInt8) (entry : TarEntry) (size : Nat) : Prop :=
   UstarHeader opts hdr entry size ∧
+  (∃ prefixBytes nameBytes,
+    UstarCanonicalPathSplit entry.path.toByteArray.data.toList prefixBytes nameBytes ∧
+    UstarPackedStringField 100 100 (byteSlice hdr 0 100) nameBytes ∧
+    UstarPackedStringField 155 155 (byteSlice hdr 345 155) prefixBytes) ∧
   UstarPackedOctalField 7 [0x00] (byteSlice hdr 100 8) entry.mode.toNat ∧
   UstarPackedOctalField 7 [0x00] (byteSlice hdr 108 8) entry.uid ∧
   UstarPackedOctalField 7 [0x00] (byteSlice hdr 116 8) entry.gid ∧
   UstarPackedOctalField 11 [0x00] (byteSlice hdr 124 12) size ∧
   UstarPackedOctalField 11 [0x00] (byteSlice hdr 136 12) entry.mtime ∧
   UstarPackedOctalField 6 [0x00, 0x20] (byteSlice hdr 148 8) (headerChecksum hdr) ∧
-  byteSlice hdr 296 1 = [0x00] ∧
-  byteSlice hdr 328 1 = [0x00]
+  ((byteSlice hdr 156 1 = [0x30] ∧
+      (∃ data, entry.payload = .regular data ∧ data.size = size) ∧
+      UstarPackedStringField 100 100 (byteSlice hdr 157 100) []) ∨
+   (byteSlice hdr 156 1 = [0x35] ∧
+      size = 0 ∧
+      entry.payload = .directory ∧
+      UstarPackedStringField 100 100 (byteSlice hdr 157 100) []) ∨
+   (byteSlice hdr 156 1 = [0x32] ∧
+      size = 0 ∧
+      ∃ target,
+        entry.payload = .symlink target ∧
+        UstarPackedStringField 100 100 (byteSlice hdr 157 100) target.toByteArray.data.toList)) ∧
+  UstarPackedStringField 32 31 (byteSlice hdr 265 32) entry.uname.toByteArray.data.toList ∧
+  UstarPackedStringField 32 31 (byteSlice hdr 297 32) entry.gname.toByteArray.data.toList ∧
+  AllZeroBytes (byteSlice hdr 329 16) ∧
+  AllZeroBytes (byteSlice hdr 500 12)
+
+def ValidPackEntry (opts : PackOptions) (entry : TarEntry) : Prop :=
+  let pathBytes := entry.path.toByteArray.data.toList
+  let unameBytes := entry.uname.toByteArray.data.toList
+  let gnameBytes := entry.gname.toByteArray.data.toList
+  ValidPathBytes opts.allowAbsolute opts.allowParentTraversal pathBytes ∧
+  (∃ prefixBytes nameBytes, UstarCanonicalPathSplit pathBytes prefixBytes nameBytes) ∧
+  entry.mode.toNat < 0o10000 ∧
+  entry.uid < 0o10000000 ∧
+  entry.gid < 0o10000000 ∧
+  entry.mtime < 0o100000000000 ∧
+  0x00 ∉ unameBytes ∧
+  unameBytes.length ≤ 31 ∧
+  0x00 ∉ gnameBytes ∧
+  gnameBytes.length ≤ 31 ∧
+  match entry.payload with
+  | .regular data => data.size < 0o100000000000
+  | .directory => True
+  | .symlink target =>
+    let linkBytes := target.toByteArray.data.toList
+    ValidLinkTargetBytes opts.allowAbsolute opts.allowParentTraversal linkBytes ∧
+    linkBytes.length ≤ 100
+
+def UstarHeaderEnvelope (hdr : List UInt8) : Prop :=
+  hdr.length = 512 ∧
+  ¬ AllZeroBytes hdr ∧
+  byteSlice hdr 257 6 = UstarMagicBytes ∧
+  byteSlice hdr 263 2 = UstarVersionBytes ∧
+  UstarOctalField (byteSlice hdr 148 8) (headerChecksum hdr)
+
+def UstarHeaderNumerals (hdr : List UInt8) (modeNat uid gid size mtime : Nat) : Prop :=
+  UstarHeaderEnvelope hdr ∧
+  UstarOctalField (byteSlice hdr 100 8) modeNat ∧
+  modeNat < 0o10000 ∧
+  UstarOctalField (byteSlice hdr 108 8) uid ∧
+  UstarOctalField (byteSlice hdr 116 8) gid ∧
+  UstarOctalField (byteSlice hdr 124 12) size ∧
+  UstarOctalField (byteSlice hdr 136 12) mtime
 
 inductive UstarPackedStream (opts : UnpackOptions) : List UInt8 → List TarEntry → Prop where
   | trailer (z1 z2 : List UInt8) :
@@ -712,13 +789,10 @@ private theorem ustarCString_pad {xs : List UInt8} (m : Nat) (hnul : 0x00 ∉ xs
   | zero => exact ⟨hnul, Or.inl (by simp)⟩
   | succ m' => exact ⟨hnul, Or.inr ⟨List.replicate m' 0x00, by rw [List.replicate_succ]⟩⟩
 
-private theorem padRight_last_zero {xs : List UInt8} {w : Nat} (hle : xs.length + 1 ≤ w) :
-    byteSlice (xs ++ List.replicate (w - xs.length) 0x00) (w - 1) 1 = [0x00] := by
-  rw [show w - xs.length = (w - 1 - xs.length) + 1 by omega, List.replicate_succ']
-  have h := byteSlice_mid
-    (a := xs ++ List.replicate (w - 1 - xs.length) 0x00) (b := [(0x00 : UInt8)]) (c := [])
-    (s := w - 1) (l := 1) (by simp; omega) rfl
-  simpa [List.append_assoc] using h
+private theorem ustarPackedStringField_pad {xs : List UInt8} {width maxLen : Nat}
+    (hle : xs.length ≤ maxLen) (hw : maxLen ≤ width) (hnul : 0x00 ∉ xs) :
+    UstarPackedStringField width maxLen (xs ++ List.replicate (width - xs.length) 0x00) xs :=
+  ⟨hle, hw, hnul, rfl⟩
 
 private theorem stripDirTrailingSlash_toList (bs : ByteArray) :
     (Impl.stripDirTrailingSlash bs).data.toList = stripTrailingSlashBytes bs.data.toList := by
@@ -1015,83 +1089,138 @@ private theorem stripTrailingSlashBytes_of_valid {a p : Bool} {bs : List UInt8}
         exact absurd rfl (hbody hmem).1
   · rfl
 
-private theorem findRightSlashRange_some (bytes : ByteArray) (idx rem : Nat)
-    (best : Option Nat) (out : Nat) (h : idx + rem ≤ bytes.size)
-    (hbest : ∀ k, best = some k →
-      1 ≤ k ∧ k ≤ 155 ∧ 1 ≤ bytes.size - k - 1 ∧ bytes.size - k - 1 ≤ 100 ∧
-        bytes.data.toList[k]? = some 0x2F)
-    (hres : Impl.findRightSlashRange bytes bytes.size idx best rem = some out) :
-    1 ≤ out ∧ out ≤ 155 ∧ 1 ≤ bytes.size - out - 1 ∧ bytes.size - out - 1 ≤ 100 ∧
-      bytes.data.toList[out]? = some 0x2F := by
+private def IsValidSplitIdx (bs : List UInt8) (k : Nat) : Prop :=
+  1 ≤ k ∧ k ≤ 155 ∧ 1 ≤ bs.length - k - 1 ∧ bs.length - k - 1 ≤ 100 ∧ bs[k]? = some 0x2F
+
+private theorem isValidSplitIdx_of_append {bs p n : List UInt8}
+    (heq : bs = p ++ 0x2F :: n) (hp1 : 1 ≤ p.length) (hp2 : p.length ≤ 155)
+    (hn1 : 1 ≤ n.length) (hn2 : n.length ≤ 100) :
+    p.length < bs.length ∧ IsValidSplitIdx bs p.length := by
+  have hlen : bs.length = p.length + 1 + n.length := by simp [heq]; omega
+  refine ⟨by omega, hp1, hp2, by omega, by omega, ?_⟩
+  simp [heq]
+
+private theorem findRightSlashRange_spec (bytes : ByteArray) (idx rem : Nat)
+    (best : Option Nat) (h : idx + rem ≤ bytes.size)
+    (hbestSome : ∀ k, best = some k → IsValidSplitIdx bytes.data.toList k)
+    (hbestMax : ∀ j, j < idx → IsValidSplitIdx bytes.data.toList j →
+      ∃ k, best = some k ∧ j ≤ k) :
+    match Impl.findRightSlashRange bytes bytes.size idx best rem with
+    | none => ∀ j, j < idx + rem → ¬ IsValidSplitIdx bytes.data.toList j
+    | some out =>
+      IsValidSplitIdx bytes.data.toList out ∧
+      ∀ j, j < idx + rem → IsValidSplitIdx bytes.data.toList j → j ≤ out := by
+  have hlen : bytes.data.toList.length = bytes.size := ba_len bytes
   induction rem generalizing idx best with
-  | zero => exact hbest out hres
+  | zero =>
+    unfold Impl.findRightSlashRange
+    cases best with
+    | none =>
+      intro j hj hval
+      obtain ⟨_, hcontra, _⟩ := hbestMax j (by omega) hval
+      cases hcontra
+    | some out =>
+      refine ⟨hbestSome out rfl, fun j hj hval => ?_⟩
+      obtain ⟨k, hk, hle⟩ := hbestMax j (by omega) hval
+      cases hk
+      exact hle
   | succ rem ih =>
     have hilt : idx < bytes.size := by omega
-    unfold Impl.findRightSlashRange at hres
-    simp only [hilt, ↓reduceDIte] at hres
-    apply ih (idx + 1) _ (by omega) _ hres
-    intro k hk
-    split at hk
-    · rename_i hc
-      simp only [Option.some.injEq] at hk
-      subst hk
-      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, ba_get bytes idx hilt] at hc
-      rcases hc with ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩
-      exact ⟨h1, h2, h4, h5, by rw [List.getElem?_eq_getElem (by rwa [ba_len]), h3]⟩
-    · exact hbest k hk
+    unfold Impl.findRightSlashRange
+    simp only [hilt, ↓reduceDIte]
+    have hcond :
+        (decide (1 ≤ idx) && decide (idx ≤ 155) && (bytes[idx] == 0x2F) &&
+          decide (1 ≤ bytes.size - idx - 1) && decide (bytes.size - idx - 1 ≤ 100)) = true ↔
+        IsValidSplitIdx bytes.data.toList idx := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, ba_get bytes idx hilt,
+        IsValidSplitIdx, hlen, List.getElem?_eq_getElem (by omega : idx < bytes.data.toList.length),
+        Option.some.injEq]
+      exact ⟨fun ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ => ⟨h1, h2, h4, h5, h3⟩,
+        fun ⟨h1, h2, h3, h4, h5⟩ => ⟨⟨⟨⟨h1, h2⟩, h5⟩, h3⟩, h4⟩⟩
+    by_cases hc : IsValidSplitIdx bytes.data.toList idx
+    · simp only [hcond.mpr hc, ↓reduceIte]
+      have hres := ih (idx + 1) (some idx) (by omega)
+        (fun k hk => (Option.some.inj hk) ▸ hc)
+        (fun j hj _ => ⟨idx, rfl, by omega⟩)
+      simpa [Nat.add_assoc, Nat.add_comm 1 rem] using hres
+    · have hcF :
+          (decide (1 ≤ idx) && decide (idx ≤ 155) && (bytes[idx] == 0x2F) &&
+            decide (1 ≤ bytes.size - idx - 1) && decide (bytes.size - idx - 1 ≤ 100)) = false :=
+        Bool.eq_false_iff.mpr (mt hcond.mp hc)
+      simp only [hcF, Bool.false_eq_true, ↓reduceIte]
+      have hres := ih (idx + 1) best (by omega) hbestSome
+        (fun j hj hval => if hje : j = idx then absurd (hje ▸ hval) hc else hbestMax j (by omega) hval)
+      simpa [Nat.add_assoc, Nat.add_comm 1 rem] using hres
 
-private theorem splitPathBounds_ok {bs : ByteArray} {pfxLen nameStart : Nat}
-    (hsplit : Impl.splitPathBounds bs = .ok (pfxLen, nameStart))
+private theorem splitPathBounds_spec {bs : ByteArray}
     (hne : bs.data.toList ≠ []) (hnul : 0x00 ∉ bs.data.toList) :
-    let pfx := byteSlice bs.data.toList 0 pfxLen
-    let name := byteSlice bs.data.toList nameStart (bs.size - nameStart)
-    pfxLen ≤ bs.size ∧ nameStart ≤ bs.size ∧
-      pfxLen ≤ 155 ∧ name ≠ [] ∧ bs.size - nameStart ≤ 100 ∧
-      0x00 ∉ pfx ∧ 0x00 ∉ name ∧
-      (if pfx = [] then name else pfx ++ 0x2F :: name) = bs.data.toList := by
+    match Impl.splitPathBounds bs with
+    | .error e =>
+      e = .fieldTooLong ∧ ∀ pfx name, ¬ UstarCanonicalPathSplit bs.data.toList pfx name
+    | .ok (pfxLen, nameStart) =>
+      let pfx := byteSlice bs.data.toList 0 pfxLen
+      let name := byteSlice bs.data.toList nameStart (bs.size - nameStart)
+      pfxLen ≤ bs.size ∧ nameStart ≤ bs.size ∧
+        pfxLen ≤ 155 ∧ name ≠ [] ∧ bs.size - nameStart ≤ 100 ∧
+        0x00 ∉ pfx ∧ 0x00 ∉ name ∧
+        UstarCanonicalPathSplit bs.data.toList pfx name ∧
+        (if pfx = [] then name else pfx ++ 0x2F :: name) = bs.data.toList := by
   have hlen : bs.data.toList.length = bs.size := ba_len bs
-  unfold Impl.splitPathBounds at hsplit
-  dsimp only at hsplit
+  unfold Impl.splitPathBounds
+  dsimp only
   by_cases h100 : bs.size ≤ 100
-  · simp only [h100, ↓reduceIte, Except.ok.injEq, Prod.mk.injEq] at hsplit
-    obtain ⟨rfl, rfl⟩ := hsplit
-    refine ⟨Nat.zero_le _, Nat.zero_le _, by decide, ?_, by omega, ?_, ?_, ?_⟩
-    · rwa [Nat.sub_zero, ← hlen, byteSlice_full]
-    · simp [byteSlice_zero]
-    · rwa [Nat.sub_zero, ← hlen, byteSlice_full]
-    · rw [byteSlice_zero, Nat.sub_zero, ← hlen, byteSlice_full]
-      rfl
-  · simp only [h100, ↓reduceIte] at hsplit
+  · simp only [h100, ↓reduceIte]
+    have hfull : byteSlice bs.data.toList 0 bs.size = bs.data.toList := by
+      rw [← hlen, byteSlice_full]
+    have hpos : 1 ≤ bs.data.toList.length := Nat.pos_of_ne_zero (mt List.eq_nil_of_length_eq_zero hne)
+    refine ⟨Nat.zero_le _, Nat.zero_le _, by decide, by rwa [Nat.sub_zero, hfull], by omega,
+      by simp [byteSlice_zero], by rwa [Nat.sub_zero, hfull], ?_, by rw [byteSlice_zero, Nat.sub_zero, hfull]; rfl⟩
+    simp [UstarCanonicalPathSplit, hlen, h100, byteSlice_zero, hfull]
+    omega
+  · simp only [h100, ↓reduceIte]
+    have hnot100 : ¬ bs.data.toList.length ≤ 100 := by omega
     by_cases h256 : bs.size > 256
-    · simp [h256] at hsplit
-    · simp only [h256, ↓reduceIte] at hsplit
+    · simp only [h256, ↓reduceIte]
+      refine ⟨trivial, fun pfx name hs => ?_⟩
+      simp only [UstarCanonicalPathSplit, hnot100, ↓reduceIte] at hs
+      have hcatLen := congrArg List.length hs.2.2.2.2.1
+      simp only [List.length_append, List.length_cons] at hcatLen
+      omega
+    · simp only [h256, ↓reduceIte]
+      have hfSpec := findRightSlashRange_spec bs 0 bs.size none (by omega)
+        (fun _ h => by cases h) (fun _ hj => by omega)
       cases hf : Impl.findRightSlashRange bs bs.size 0 none bs.size with
-      | none => simp [hf] at hsplit
+      | none =>
+        rw [hf, Nat.zero_add] at hfSpec
+        refine ⟨rfl, fun pfx name hs => ?_⟩
+        simp only [UstarCanonicalPathSplit, hnot100, ↓reduceIte] at hs
+        obtain ⟨hp1, hp2, hn1, hn2, hcat, _⟩ := hs
+        obtain ⟨hlt, hval⟩ := isValidSplitIdx_of_append hcat hp1 hp2 hn1 hn2
+        exact hfSpec pfx.length (by omega) hval
       | some idx =>
-        simp only [hf, Except.ok.injEq, Prod.mk.injEq] at hsplit
-        obtain ⟨rfl, rfl⟩ := hsplit
-        obtain ⟨h1, h2, h3, h4, hget⟩ :=
-          findRightSlashRange_some bs 0 bs.size none idx (by omega) (fun _ h => by cases h) hf
+        rw [hf, Nat.zero_add] at hfSpec
+        obtain ⟨⟨h1, h2, h3, h4, hget⟩, hmax⟩ := hfSpec
         have hidxLt : idx < bs.data.toList.length := by omega
         rw [List.getElem?_eq_getElem hidxLt, Option.some.injEq] at hget
+        have hpLen : (byteSlice bs.data.toList 0 idx).length = idx := byteSlice_length (by omega)
+        have hnLen : (byteSlice bs.data.toList (idx + 1) (bs.size - (idx + 1))).length =
+            bs.size - (idx + 1) := byteSlice_length (by omega)
         have hcat : byteSlice bs.data.toList 0 idx ++
             0x2F :: byteSlice bs.data.toList (idx + 1) (bs.size - (idx + 1)) = bs.data.toList := by
           rw [byteSlice, byteSlice, List.drop_zero,
             show bs.size - (idx + 1) = (bs.data.toList.drop (idx + 1)).length by simp [hlen],
             List.take_length, ← hget, ← List.drop_eq_getElem_cons hidxLt, List.take_append_drop]
         have hpne : byteSlice bs.data.toList 0 idx ≠ [] := by
-          intro he
-          have h0 := congrArg List.length he
-          rw [byteSlice_length (by omega), List.length_nil] at h0
-          omega
+          intro he; rw [he, List.length_nil] at hpLen; omega
         have hnne : byteSlice bs.data.toList (idx + 1) (bs.size - (idx + 1)) ≠ [] := by
-          intro he
-          have h0 := congrArg List.length he
-          rw [byteSlice_length (by omega), List.length_nil] at h0
-          omega
-        refine ⟨by omega, by omega, h2, hnne, by omega, ?_, ?_, by simp [hpne, hcat]⟩
+          intro he; rw [he, List.length_nil] at hnLen; omega
+        refine ⟨by omega, by omega, h2, hnne, by omega, ?_, ?_, ?_, by simp [hpne, hcat]⟩
         · intro hm; exact hnul (hcat ▸ List.mem_append_left _ hm)
         · intro hm; exact hnul (hcat ▸ List.mem_append_right _ (List.mem_cons_of_mem _ hm))
+        · simp only [UstarCanonicalPathSplit, hnot100, ↓reduceIte, hpLen, hnLen]
+          refine ⟨h1, h2, by omega, by omega, hcat.symm, fun p n hpn hp1 hp2 hn1 hn2 => ?_⟩
+          obtain ⟨hlt, hval⟩ := isValidSplitIdx_of_append hpn hp1 hp2 hn1 hn2
+          exact hmax p.length (by omega) hval
 
 private def listPayloadBytes : List TarEntry → Nat
   | [] => 0
@@ -1815,6 +1944,9 @@ private theorem appendHeader_spec (uOpts : UnpackOptions) (out pathBytes : ByteA
     (hpathEq : pathBytes = entry.path.toByteArray)
     (hunameEq : unameBytes = entry.uname.toByteArray)
     (hgnameEq : gnameBytes = entry.gname.toByteArray)
+    (hsplit : UstarCanonicalPathSplit pathBytes.data.toList
+      (byteSlice pathBytes.data.toList 0 prefixLen)
+      (byteSlice pathBytes.data.toList nameStart nameLen))
     (hjoin : (let pfx := byteSlice pathBytes.data.toList 0 prefixLen
               let name := byteSlice pathBytes.data.toList nameStart nameLen
               if pfx = [] then name else pfx ++ 0x2F :: name) = pathBytes.data.toList)
@@ -1825,8 +1957,8 @@ private theorem appendHeader_spec (uOpts : UnpackOptions) (out pathBytes : ByteA
     (hsizeLt : size < 8 ^ 11)
     (hmtimeLt : entry.mtime < 8 ^ 11)
     (hkind :
-      (typeflag = 0x30 ∧ (∃ data, entry.payload = .regular data ∧ data.size = size) ∧ isDir = false) ∨
-      (typeflag = 0x35 ∧ size = 0 ∧ entry.payload = .directory ∧ isDir = true) ∨
+      (typeflag = 0x30 ∧ linkBytes = ByteArray.empty ∧ (∃ data, entry.payload = .regular data ∧ data.size = size) ∧ isDir = false) ∨
+      (typeflag = 0x35 ∧ linkBytes = ByteArray.empty ∧ size = 0 ∧ entry.payload = .directory ∧ isDir = true) ∨
       (typeflag = 0x32 ∧ size = 0 ∧
         ∃ target, linkBytes = target.toByteArray ∧
           0x00 ∉ linkBytes.data.toList ∧
@@ -1989,6 +2121,18 @@ private theorem appendHeader_spec (uOpts : UnpackOptions) (out pathBytes : ByteA
       simpa [hdrPostL, List.append_assoc] using
         byteSlice_mid (a := [typeflag] ++ linkF ++ UstarMagicBytes ++ UstarVersionBytes ++ unameF)
           (by simp [hlinkFL, UstarMagicBytes, UstarVersionBytes, hunameFL]) hgnameFL
+    have hsDev : AllZeroBytes (byteSlice hdr 329 16) := by
+      rw [← byteSlice_sub hdr 156 173 16 356 (by omega), hsPost]
+      have ha : ([typeflag] ++ linkF ++ UstarMagicBytes ++ UstarVersionBytes ++ unameF ++ gnameF).length = 173 := by
+        simp [hlinkFL, UstarMagicBytes, UstarVersionBytes, hunameFL, hgnameFL]
+      have heq := byteSlice_mid
+        (a := [typeflag] ++ linkF ++ UstarMagicBytes ++ UstarVersionBytes ++ unameF ++ gnameF)
+        (b := List.replicate 16 (0x00 : UInt8)) (c := pfxF ++ List.replicate 12 0x00) ha List.length_replicate
+      have hslice : byteSlice hdrPostL 173 16 = List.replicate 16 0x00 := by
+        simpa only [hdrPostL, List.append_assoc] using heq
+      rw [hslice]
+      intro b hb
+      exact List.eq_of_mem_replicate hb
     have hsPfx : byteSlice hdr 345 155 = pfxF := by
       rw [← byteSlice_sub hdr 156 189 155 356 (by omega), hsPost]
       have ha : ([typeflag] ++ linkF ++ UstarMagicBytes ++ UstarVersionBytes ++ unameF ++ gnameF ++ List.replicate 16 0x00).length = 189 := by
@@ -1997,6 +2141,20 @@ private theorem appendHeader_spec (uOpts : UnpackOptions) (out pathBytes : ByteA
         (a := [typeflag] ++ linkF ++ UstarMagicBytes ++ UstarVersionBytes ++ unameF ++ gnameF ++ List.replicate 16 0x00)
         (b := pfxF) (c := List.replicate 12 0x00) ha hpfxFL
       simpa only [hdrPostL, List.append_assoc] using this
+    have hsTail : AllZeroBytes (byteSlice hdr 500 12) := by
+      rw [← byteSlice_sub hdr 156 344 12 356 (by omega), hsPost]
+      have ha : ([typeflag] ++ linkF ++ UstarMagicBytes ++ UstarVersionBytes ++ unameF ++ gnameF ++
+          List.replicate 16 0x00 ++ pfxF).length = 344 := by
+        simp [hlinkFL, UstarMagicBytes, UstarVersionBytes, hunameFL, hgnameFL, hpfxFL]
+      have heq := byteSlice_mid
+        (a := [typeflag] ++ linkF ++ UstarMagicBytes ++ UstarVersionBytes ++ unameF ++ gnameF ++
+          List.replicate 16 0x00 ++ pfxF)
+        (b := List.replicate 12 (0x00 : UInt8)) (c := []) ha List.length_replicate
+      have hslice : byteSlice hdrPostL 344 12 = List.replicate 12 0x00 := by
+        simpa only [hdrPostL, List.append_assoc, List.append_nil] using heq
+      rw [hslice]
+      intro b hb
+      exact List.eq_of_mem_replicate hb
     have hnz : ¬ AllZeroBytes hdr := by
       intro hall
       have hmem : (0x75 : UInt8) ∈ hdr := by
@@ -2020,12 +2178,45 @@ private theorem appendHeader_spec (uOpts : UnpackOptions) (out pathBytes : ByteA
     have hchkP : UstarPackedOctalField 6 [0x00, 0x20] (byteSlice hdr 148 8) (headerChecksum hdr) := by
       rw [hsChk, headerChecksum, hsPre, hsPost]
       exact ustarPackedOctalField_digits chksum 6 [0x00, 0x20] hchkLt
-    have hunameZ : byteSlice hdr 296 1 = [0x00] := by
-      rw [show 296 = 265 + 31 by rfl, ← byteSlice_sub hdr 265 31 1 32 (by omega), hsUname]
-      simpa [unameF, ba_len] using padRight_last_zero (xs := unameBytes.data.toList) (w := 32) (by rw [ba_len]; omega)
-    have hgnameZ : byteSlice hdr 328 1 = [0x00] := by
-      rw [show 328 = 297 + 31 by rfl, ← byteSlice_sub hdr 297 31 1 32 (by omega), hsGname]
-      simpa [gnameF, ba_len] using padRight_last_zero (xs := gnameBytes.data.toList) (w := 32) (by rw [ba_len]; omega)
+    have hnameLenEq : name.length = nameLen := byteSlice_length (by rw [ba_len]; omega)
+    have hpfxLenEq : pfx.length = prefixLen := byteSlice_length (by rw [ba_len]; omega)
+    have hnameP : UstarPackedStringField 100 100 (byteSlice hdr 0 100) name := by
+      rw [hsName]
+      simpa [nameF, hnameLenEq] using ustarPackedStringField_pad (xs := name) (width := 100) (maxLen := 100)
+        (by omega) (Nat.le_refl _) hnameNul
+    have hpfxP : UstarPackedStringField 155 155 (byteSlice hdr 345 155) pfx := by
+      rw [hsPfx]
+      simpa [pfxF, hpfxLenEq] using ustarPackedStringField_pad (xs := pfx) (width := 155) (maxLen := 155)
+        (by omega) (Nat.le_refl _) hpfxNul
+    have hunameP : UstarPackedStringField 32 31 (byteSlice hdr 265 32) entry.uname.toByteArray.data.toList := by
+      rw [hsUname, ← hunameEq]
+      simpa [unameF, ba_len] using ustarPackedStringField_pad (width := 32) (maxLen := 31)
+        (xs := unameBytes.data.toList) (by rw [ba_len]; omega) (by decide) hunameNul
+    have hgnameP : UstarPackedStringField 32 31 (byteSlice hdr 297 32) entry.gname.toByteArray.data.toList := by
+      rw [hsGname, ← hgnameEq]
+      simpa [gnameF, ba_len] using ustarPackedStringField_pad (width := 32) (maxLen := 31)
+        (xs := gnameBytes.data.toList) (by rw [ba_len]; omega) (by decide) hgnameNul
+    have hkindP :
+        (byteSlice hdr 156 1 = [0x30] ∧
+          (∃ data, entry.payload = .regular data ∧ data.size = size) ∧
+          UstarPackedStringField 100 100 (byteSlice hdr 157 100) []) ∨
+        (byteSlice hdr 156 1 = [0x35] ∧
+          size = 0 ∧
+          entry.payload = .directory ∧
+          UstarPackedStringField 100 100 (byteSlice hdr 157 100) []) ∨
+        (byteSlice hdr 156 1 = [0x32] ∧
+          size = 0 ∧
+          ∃ target,
+            entry.payload = .symlink target ∧
+            UstarPackedStringField 100 100 (byteSlice hdr 157 100) target.toByteArray.data.toList) := by
+      rcases hkind with ⟨rfl, rfl, hreg, rfl⟩ | ⟨rfl, rfl, rfl, hdir, rfl⟩ |
+        ⟨rfl, rfl, target, rfl, hlnul, _, hlnk, rfl⟩
+      · exact Or.inl ⟨hsTf, hreg, by rw [hsLink]; exact ustarPackedStringField_pad (by decide) (by decide) (by simp)⟩
+      · exact Or.inr (Or.inl ⟨hsTf, rfl, hdir, by rw [hsLink]; exact ustarPackedStringField_pad (by decide) (by decide) (by simp)⟩)
+      · exact Or.inr (Or.inr ⟨hsTf, rfl, target, hlnk, by
+          rw [hsLink]
+          simpa [linkF, ba_len] using ustarPackedStringField_pad (width := 100) (maxLen := 100)
+            (xs := target.toByteArray.data.toList) (by rw [ba_len]; omega) (Nat.le_refl _) hlnul⟩)
     refine ⟨⟨hhdrLen, hnz, hsMag, hsVer,
       ustarPackedOctalField_to_ustar (by decide) (by simp [IsOctalTrailer]) hchkP,
       entry.mode.toNat, name, pfx, unameBytes.data.toList, gnameBytes.data.toList, isDir,
@@ -2044,8 +2235,10 @@ private theorem appendHeader_spec (uOpts : UnpackOptions) (out pathBytes : ByteA
       by rw [hunameEq]; exact hutf entry.uname,
       by rw [hsGname]; exact ustarCString_pad _ hgnameNul,
       by rw [hgnameEq]; exact hutf entry.gname⟩,
-      hmodeP, huidP, hgidP, hsizeP, hmtimeP, hchkP, hunameZ, hgnameZ⟩
-    · rcases hkind with ⟨rfl, hreg, rfl⟩ | ⟨rfl, rfl, hdir, rfl⟩ | ⟨rfl, rfl, target, rfl, hlnul, hlval, hlnk, rfl⟩
+      ⟨pfx, name, hpathEq ▸ hsplit, hnameP, hpfxP⟩,
+      hmodeP, huidP, hgidP, hsizeP, hmtimeP, hchkP, hkindP, hunameP, hgnameP, hsDev, hsTail⟩
+    · rcases hkind with ⟨rfl, rfl, hreg, rfl⟩ | ⟨rfl, rfl, rfl, hdir, rfl⟩ |
+        ⟨rfl, rfl, target, rfl, hlnul, hlval, hlnk, rfl⟩
       · exact Or.inl ⟨Or.inl hsTf, hreg, rfl⟩
       · exact Or.inr (Or.inl ⟨hsTf, rfl, hdir, rfl⟩)
       · exact Or.inr (Or.inr ⟨hsTf, rfl, ⟨target.toByteArray.data.toList, target,
@@ -2068,13 +2261,14 @@ private theorem packEntry_ustarStream (pOpts : PackOptions × UnpackOptions)
   simp only [hvp, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hpack
   have hpathP := (validatePath_iff pOpts.1.allowAbsolute pOpts.1.allowParentTraversal pathBytes).mp hvp
   have hpathU := validPathBytes_mono hAbs hPar hpathP
+  have hspSpec := splitPathBounds_spec (bs := pathBytes) hpathP.1 hpathP.2.2.1
   cases hsp : Impl.splitPathBounds entry.path.toByteArray with
   | error e => simp [hsp] at hpack
   | ok pair =>
     rcases pair with ⟨pfxLen, nameStart⟩
+    rw [hsp] at hspSpec
     simp only [hsp] at hpack
-    obtain ⟨hpfxBound, hnameStartBound, hpfxLe, hnameNe, hnameLe, hpfxNul, hnameNul, hjoin⟩ :=
-      splitPathBounds_ok hsp hpathP.1 hpathP.2.2.1
+    obtain ⟨hpfxBound, hnameStartBound, hpfxLe, hnameNe, hnameLe, hpfxNul, hnameNul, hsplit, hjoin⟩ := hspSpec
     by_cases hmode : entry.mode.toNat ≥ Impl.maxMode
     · simp [hmode] at hpack
     simp only [hmode, ↓reduceIte] at hpack
@@ -2123,10 +2317,10 @@ private theorem packEntry_ustarStream (pOpts : PackOptions × UnpackOptions)
         appendHeader_spec pOpts.2 out pathBytes nameStart (pathBytes.size - nameStart) pfxLen
           ByteArray.empty unameBytes gnameBytes entry data.size 0x30 false
           hnameBound hpfxBound hnameNe hnameLe hnameNul hpfxLe hpfxNul (by decide)
-          hunameLe hunameNul hgnameLe hgnameNul rfl rfl rfl hjoin hpathU
+          hunameLe hunameNul hgnameLe hgnameNul rfl rfl rfl hsplit hjoin hpathU
           (by unfold Impl.maxMode at hmode; omega) huidLt hgidLt
           (by unfold Impl.maxOctal11 at hdsz; omega) hmtimeLt
-          (Or.inl ⟨rfl, ⟨data, hpay, rfl⟩, rfl⟩)
+          (Or.inl ⟨rfl, rfl, ⟨data, hpay, rfl⟩, rfl⟩)
       let pad : List UInt8 := List.replicate (ustarPadLen data.size) 0x00
       have hhdrLen : hdr.length = 512 := hhdrSpec.1.1
       have hdlen : data.data.toList.length = data.size := ba_len data
@@ -2146,9 +2340,9 @@ private theorem packEntry_ustarStream (pOpts : PackOptions × UnpackOptions)
         appendHeader_spec pOpts.2 out pathBytes nameStart (pathBytes.size - nameStart) pfxLen
           ByteArray.empty unameBytes gnameBytes entry 0 0x35 true
           hnameBound hpfxBound hnameNe hnameLe hnameNul hpfxLe hpfxNul (by decide)
-          hunameLe hunameNul hgnameLe hgnameNul rfl rfl rfl hjoin hpathU
+          hunameLe hunameNul hgnameLe hgnameNul rfl rfl rfl hsplit hjoin hpathU
           (by unfold Impl.maxMode at hmode; omega) huidLt hgidLt (by decide) hmtimeLt
-          (Or.inr (Or.inl ⟨rfl, rfl, hpay, rfl⟩))
+          (Or.inr (Or.inl ⟨rfl, rfl, rfl, hpay, rfl⟩))
       exact ⟨hdr, hhdrEq, by rw [hhdrSpec.1.1], fun rest tail hrest =>
         .nonRegular hdr rest entry tail hhdrSpec (Or.inl hpay) hrest⟩
     | symlink target =>
@@ -2169,7 +2363,7 @@ private theorem packEntry_ustarStream (pOpts : PackOptions × UnpackOptions)
         appendHeader_spec pOpts.2 out pathBytes nameStart (pathBytes.size - nameStart) pfxLen
           linkBytes unameBytes gnameBytes entry 0 0x32 false
           hnameBound hpfxBound hnameNe hnameLe hnameNul hpfxLe hpfxNul (by omega)
-          hunameLe hunameNul hgnameLe hgnameNul rfl rfl rfl hjoin hpathU
+          hunameLe hunameNul hgnameLe hgnameNul rfl rfl rfl hsplit hjoin hpathU
           (by unfold Impl.maxMode at hmode; omega) huidLt hgidLt (by decide) hmtimeLt
           (Or.inr (Or.inr ⟨rfl, rfl, target, rfl, hlinkP.2.1, hlinkU, hpay, rfl⟩))
       exact ⟨hdr, hhdrEq, by rw [hhdrSpec.1.1], fun rest tail hrest =>
@@ -2286,6 +2480,498 @@ theorem packWith_size_ge_1024 (opts : PackOptions) (entries : Array TarEntry)
     maxEntries := entries.size
     maxTotalBytes := totalPayloadBytes entries
   } entries archive hPack id id (Nat.le_refl _) (Nat.le_refl _)).1
+
+private theorem packEntry_isOk_iff (pOpts : PackOptions) (entry : TarEntry) (out : ByteArray) :
+    (∃ out', Impl.packEntry pOpts entry out = .ok out') ↔ ValidPackEntry pOpts entry := by
+  have hvpIff := validatePath_iff pOpts.allowAbsolute pOpts.allowParentTraversal entry.path.toByteArray
+  unfold Impl.packEntry ValidPackEntry
+  dsimp only
+  cases hvp : Impl.validatePath pOpts.allowAbsolute pOpts.allowParentTraversal entry.path.toByteArray
+  · simp only [Bool.not_false, ↓reduceIte, reduceCtorEq, exists_false, false_iff]
+    intro hv
+    exact absurd (hvpIff.mpr hv.1) (by simp [hvp])
+  · have hpathP : ValidPathBytes pOpts.allowAbsolute pOpts.allowParentTraversal entry.path.toByteArray.data.toList :=
+      hvpIff.mp hvp
+    have hspSpec := splitPathBounds_spec (bs := entry.path.toByteArray) hpathP.1 hpathP.2.2.1
+    cases hsp : Impl.splitPathBounds entry.path.toByteArray with
+    | error e =>
+      rw [hsp] at hspSpec
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, reduceCtorEq, exists_false, false_iff]
+      rintro ⟨_, ⟨pfx, name, hs⟩, _⟩
+      exact hspSpec.2 pfx name hs
+    | ok pair =>
+      rcases pair with ⟨pfxLen, nameStart⟩
+      rw [hsp] at hspSpec
+      have hhasSplit : ∃ pfx name, UstarCanonicalPathSplit entry.path.toByteArray.data.toList pfx name :=
+        ⟨_, _, hspSpec.2.2.2.2.2.2.2.1⟩
+      have hunIff := hasNoNulRange_iff entry.uname.toByteArray 0 entry.uname.toByteArray.size (by omega)
+      rw [show byteSlice entry.uname.toByteArray.data.toList 0 entry.uname.toByteArray.size =
+          entry.uname.toByteArray.data.toList by rw [← ba_len, byteSlice_full]] at hunIff
+      have hgnIff := hasNoNulRange_iff entry.gname.toByteArray 0 entry.gname.toByteArray.size (by omega)
+      rw [show byteSlice entry.gname.toByteArray.data.toList 0 entry.gname.toByteArray.size =
+          entry.gname.toByteArray.data.toList by rw [← ba_len, byteSlice_full]] at hgnIff
+      have hunLen : entry.uname.toByteArray.data.toList.length = entry.uname.toByteArray.size :=
+        ba_len entry.uname.toByteArray
+      have hgnLen : entry.gname.toByteArray.data.toList.length = entry.gname.toByteArray.size :=
+        ba_len entry.gname.toByteArray
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      by_cases hmode : entry.mode.toNat ≥ Impl.maxMode
+      · simp only [hmode, ↓reduceIte, reduceCtorEq, exists_false, false_iff]
+        unfold Impl.maxMode at hmode
+        intro hv; omega
+      simp only [hmode, ↓reduceIte]
+      unfold Impl.maxMode at hmode
+      by_cases hnum : (entry.uid ≥ Impl.maxOctal7 || entry.gid ≥ Impl.maxOctal7 || entry.mtime ≥ Impl.maxOctal11) = true
+      · simp only [hnum, ↓reduceIte, reduceCtorEq, exists_false, false_iff]
+        intro hv
+        have h1 : decide (entry.uid ≥ Impl.maxOctal7) = false := decide_eq_false (by unfold Impl.maxOctal7; omega)
+        have h2 : decide (entry.gid ≥ Impl.maxOctal7) = false := decide_eq_false (by unfold Impl.maxOctal7; omega)
+        have h3 : decide (entry.mtime ≥ Impl.maxOctal11) = false := decide_eq_false (by unfold Impl.maxOctal11; omega)
+        simp only [h1, h2, h3, Bool.or_self, Bool.false_eq_true] at hnum
+      have hnum' : entry.uid < 0o10000000 ∧ entry.gid < 0o10000000 ∧ entry.mtime < 0o100000000000 :=
+        ⟨Classical.byContradiction fun h => hnum (by simp [decide_eq_true (show entry.uid ≥ Impl.maxOctal7 by unfold Impl.maxOctal7; omega)]),
+         Classical.byContradiction fun h => hnum (by simp [decide_eq_true (show entry.gid ≥ Impl.maxOctal7 by unfold Impl.maxOctal7; omega)]),
+         Classical.byContradiction fun h => hnum (by simp [decide_eq_true (show entry.mtime ≥ Impl.maxOctal11 by unfold Impl.maxOctal11; omega)])⟩
+      simp only [hnum, Bool.false_eq_true, ↓reduceIte]
+      cases hun : Impl.hasNoNulRange entry.uname.toByteArray 0 entry.uname.toByteArray.size <;>
+        cases hgn : Impl.hasNoNulRange entry.gname.toByteArray 0 entry.gname.toByteArray.size
+      · simp only [Bool.not_false, Bool.or_self, ↓reduceIte, reduceCtorEq, exists_false, false_iff]
+        intro hv; have ht := hunIff.mpr hv.2.2.2.2.2.2.1; rw [hun] at ht; cases ht
+      · simp only [Bool.not_false, Bool.true_or, ↓reduceIte, reduceCtorEq, exists_false, false_iff]
+        intro hv; have ht := hunIff.mpr hv.2.2.2.2.2.2.1; rw [hun] at ht; cases ht
+      · simp only [Bool.not_false, Bool.or_true, ↓reduceIte, reduceCtorEq, exists_false, false_iff]
+        intro hv; have ht := hgnIff.mpr hv.2.2.2.2.2.2.2.2.1; rw [hgn] at ht; cases ht
+      · have hunOk : 0x00 ∉ entry.uname.toByteArray.data.toList := hunIff.mp hun
+        have hgnOk : 0x00 ∉ entry.gname.toByteArray.data.toList := hgnIff.mp hgn
+        simp only [Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+        by_cases hlenUG : (entry.uname.toByteArray.size > 31 || entry.gname.toByteArray.size > 31) = true
+        · simp only [hlenUG, ↓reduceIte, reduceCtorEq, exists_false, false_iff]
+          simp only [Bool.or_eq_true, decide_eq_true_eq] at hlenUG
+          intro hv; omega
+        have hlenUG' : entry.uname.toByteArray.data.toList.length ≤ 31 ∧
+            entry.gname.toByteArray.data.toList.length ≤ 31 :=
+          ⟨Classical.byContradiction fun h => hlenUG (by
+              rw [decide_eq_true (show entry.uname.toByteArray.size > 31 by omega)]; rfl),
+           Classical.byContradiction fun h => hlenUG (by
+              rw [decide_eq_true (show entry.gname.toByteArray.size > 31 by omega)]; simp)⟩
+        simp only [hlenUG, Bool.false_eq_true, ↓reduceIte]
+        have hprefix :
+            ∀ P : Prop,
+              (ValidPathBytes pOpts.allowAbsolute pOpts.allowParentTraversal entry.path.toByteArray.data.toList ∧
+                (∃ prefixBytes nameBytes, UstarCanonicalPathSplit entry.path.toByteArray.data.toList prefixBytes nameBytes) ∧
+                entry.mode.toNat < 0o10000 ∧
+                entry.uid < 0o10000000 ∧
+                entry.gid < 0o10000000 ∧
+                entry.mtime < 0o100000000000 ∧
+                0x00 ∉ entry.uname.toByteArray.data.toList ∧
+                entry.uname.toByteArray.data.toList.length ≤ 31 ∧
+                0x00 ∉ entry.gname.toByteArray.data.toList ∧
+                entry.gname.toByteArray.data.toList.length ≤ 31 ∧
+                P) ↔ P := fun _ =>
+          ⟨fun h => h.2.2.2.2.2.2.2.2.2.2,
+           fun hp => ⟨hpathP, hhasSplit, by omega, hnum'.1, hnum'.2.1, hnum'.2.2, hunOk, hlenUG'.1, hgnOk, hlenUG'.2, hp⟩⟩
+        rw [hprefix]
+        cases hpay : entry.payload with
+        | regular data =>
+          by_cases hdsz : data.size ≥ Impl.maxOctal11 <;>
+            simp [hdsz] <;> unfold Impl.maxOctal11 at hdsz <;> omega
+        | directory =>
+          simp
+        | symlink target =>
+          have hvlIff := validateLinkTarget_iff pOpts.allowAbsolute pOpts.allowParentTraversal target.toByteArray
+          have hll : target.toByteArray.data.toList.length = target.toByteArray.size := ba_len target.toByteArray
+          cases hvl : Impl.validateLinkTarget pOpts.allowAbsolute pOpts.allowParentTraversal target.toByteArray
+          · simp only [hvl, Bool.not_false, ↓reduceIte, reduceCtorEq, exists_false, false_iff]
+            intro hv; exact absurd (hvlIff.mpr hv.1) (by simp [hvl])
+          · have hlinkOk := hvlIff.mp hvl
+            simp only [hvl, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            by_cases hlsz : target.toByteArray.size > 100
+            · simp only [hlsz, ↓reduceIte, reduceCtorEq, exists_false, false_iff]
+              intro hv; omega
+            · simp only [hlsz, ↓reduceIte, Except.ok.injEq, exists_eq', true_iff]
+              exact ⟨hlinkOk, by omega⟩
+
+private theorem packEntriesGo_isOk_iff (pOpts : PackOptions) (entries : Array TarEntry)
+    (i r : Nat) (out : ByteArray) (hir : i + r = entries.size) :
+    (∃ body, Impl.packEntriesGo pOpts entries i r out = .ok body) ↔
+      ∀ e ∈ entries.toList.drop i, ValidPackEntry pOpts e := by
+  induction r generalizing i out with
+  | zero =>
+    rw [List.drop_of_length_le (by rw [Array.length_toList]; omega)]
+    simp [Impl.packEntriesGo]
+  | succ r ih =>
+    have hilt : i < entries.size := by omega
+    unfold Impl.packEntriesGo
+    simp only [hilt, ↓reduceDIte, List.drop_eq_getElem_cons hilt, List.mem_cons, forall_eq_or_imp]
+    cases he : Impl.packEntry pOpts entries[i] out with
+    | error err =>
+      simp only [reduceCtorEq, exists_false, false_iff, not_and]
+      intro hv
+      obtain ⟨_, hcontra⟩ := (packEntry_isOk_iff pOpts entries[i] out).mpr hv
+      rw [he] at hcontra
+      cases hcontra
+    | ok out' =>
+      have hv : ValidPackEntry pOpts entries[i] := (packEntry_isOk_iff pOpts entries[i] out).mp ⟨out', he⟩
+      simp [hv, ih (i + 1) out' (by omega)]
+
+theorem packWith_isOk_iff (pOpts : PackOptions) (entries : Array TarEntry) :
+    (∃ archive, packWith pOpts entries = .ok archive) ↔
+      ∀ e ∈ entries.toList, ValidPackEntry pOpts e := by
+  change (∃ archive, Impl.packWith pOpts entries = .ok archive) ↔ _
+  unfold Impl.packWith
+  rw [← List.drop_zero (l := entries.toList),
+    ← packEntriesGo_isOk_iff pOpts entries 0 entries.size ByteArray.empty (Nat.zero_add _)]
+  cases Impl.packEntriesGo pOpts entries 0 entries.size ByteArray.empty <;> simp
+
+private theorem packWith_singleton_error (opts : PackOptions) (entry : TarEntry) (e : TarError)
+    (h : Impl.packEntry opts entry ByteArray.empty = .error e) :
+    packWith opts #[entry] = .error e := by
+  change Impl.packWith opts #[entry] = .error e
+  simp [Impl.packWith, Impl.packEntriesGo, h]
+
+theorem packWith_error_invalidPath (opts : PackOptions) (entry : TarEntry)
+    (h : ¬ ValidPathBytes opts.allowAbsolute opts.allowParentTraversal entry.path.toByteArray.data.toList) :
+    packWith opts #[entry] = .error .invalidPath := by
+  apply packWith_singleton_error
+  unfold Impl.packEntry
+  have hvp : Impl.validatePath opts.allowAbsolute opts.allowParentTraversal entry.path.toByteArray = false :=
+    Bool.eq_false_iff.mpr (mt (validatePath_iff _ _ _).mp h)
+  simp [hvp]
+
+theorem packWith_error_fieldTooLong (opts : PackOptions) (entry : TarEntry)
+    (hpath : ValidPathBytes opts.allowAbsolute opts.allowParentTraversal entry.path.toByteArray.data.toList)
+    (hnosplit : ∀ p n, ¬ UstarCanonicalPathSplit entry.path.toByteArray.data.toList p n) :
+    packWith opts #[entry] = .error .fieldTooLong := by
+  apply packWith_singleton_error
+  unfold Impl.packEntry
+  have hvp := (validatePath_iff _ _ _).mpr hpath
+  have hspSpec := splitPathBounds_spec (bs := entry.path.toByteArray) hpath.1 hpath.2.2.1
+  cases hsp : Impl.splitPathBounds entry.path.toByteArray with
+  | error e =>
+    rw [hsp] at hspSpec
+    simp [hvp, hsp, hspSpec.1]
+  | ok pair =>
+    rw [hsp] at hspSpec
+    exact absurd hspSpec.2.2.2.2.2.2.2.1 (hnosplit _ _)
+
+theorem packWith_error_invalidField (opts : PackOptions) (entry : TarEntry)
+    (hpath : ValidPathBytes opts.allowAbsolute opts.allowParentTraversal entry.path.toByteArray.data.toList)
+    (hsplit : ∃ p n, UstarCanonicalPathSplit entry.path.toByteArray.data.toList p n)
+    (hmode : entry.mode.toNat ≥ 0o10000) :
+    packWith opts #[entry] = .error .invalidField := by
+  apply packWith_singleton_error
+  unfold Impl.packEntry
+  have hvp := (validatePath_iff _ _ _).mpr hpath
+  have hspSpec := splitPathBounds_spec (bs := entry.path.toByteArray) hpath.1 hpath.2.2.1
+  cases hsp : Impl.splitPathBounds entry.path.toByteArray with
+  | error e =>
+    rw [hsp] at hspSpec
+    obtain ⟨p, n, hs⟩ := hsplit
+    exact absurd hs (hspSpec.2 p n)
+  | ok pair =>
+    simp [hvp, hsp, Impl.maxMode, hmode]
+
+theorem packWith_error_invalidLinkTarget (opts : PackOptions) (entry : TarEntry) (target : String)
+    (hbase : ValidPackEntry opts { entry with payload := .directory })
+    (hpay : entry.payload = .symlink target)
+    (hbad : ¬ ValidLinkTargetBytes opts.allowAbsolute opts.allowParentTraversal target.toByteArray.data.toList) :
+    packWith opts #[entry] = .error .invalidLinkTarget := by
+  apply packWith_singleton_error
+  obtain ⟨_, hbaseOk⟩ := (packEntry_isOk_iff opts { entry with payload := .directory } ByteArray.empty).mpr hbase
+  have hvl : Impl.validateLinkTarget opts.allowAbsolute opts.allowParentTraversal target.toByteArray = false :=
+    Bool.eq_false_iff.mpr (mt (validateLinkTarget_iff _ _ _).mp hbad)
+  unfold Impl.packEntry at hbaseOk ⊢
+  dsimp only at hbaseOk ⊢
+  rw [hpay]
+  split at hbaseOk
+  · cases hbaseOk
+  · split at hbaseOk
+    · cases hbaseOk
+    · split at hbaseOk
+      · cases hbaseOk
+      · split at hbaseOk
+        · cases hbaseOk
+        · split at hbaseOk
+          · cases hbaseOk
+          · split at hbaseOk
+            · cases hbaseOk
+            · simp only [*, ↓reduceIte, Bool.not_false, Bool.false_eq_true]
+
+theorem unpackWith_error_invalidArchiveSize (opts : UnpackOptions) (bytes : ByteArray)
+    (h : bytes.size < 1024 ∨ bytes.size % 512 ≠ 0) :
+    unpackWith opts bytes = .error .invalidArchiveSize := by
+  change Impl.unpackWith opts bytes = .error .invalidArchiveSize
+  unfold Impl.unpackWith
+  have hcond : (bytes.size < 1024 || bytes.size % 512 != 0) = true := by
+    simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne]
+    exact h
+  simp [hcond]
+
+private theorem unpackWith_first_decode_error (opts : UnpackOptions) (bytes : ByteArray) (e : TarError)
+    (hge : bytes.size ≥ 1024) (hmod : bytes.size % 512 = 0)
+    (hnz : ¬ AllZeroBytes (byteSlice bytes.data.toList 0 512))
+    (hdec : Impl.decodeEntry opts bytes 0 0 0 = .error e) :
+    unpackWith opts bytes = .error e := by
+  change Impl.unpackWith opts bytes = .error e
+  unfold Impl.unpackWith
+  have hcond : (bytes.size < 1024 || bytes.size % 512 != 0) = false := by
+    simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, bne_eq_false_iff_eq]
+    omega
+  have hfuel : bytes.size / 512 = (bytes.size / 512 - 1) + 1 := by omega
+  have hz : Impl.isZeroRange bytes 0 512 = false :=
+    Bool.eq_false_iff.mpr fun h => hnz ((isZeroRange_iff_le bytes 0 512 (Nat.zero_le _)).mp h).2
+  simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+  rw [hfuel]
+  unfold Impl.unpackLoop
+  simp [show ¬(0 + 512 > bytes.size) by omega, hz, hdec]
+
+private theorem decodeEntry_header_sum (bytes : ByteArray) (h512 : 512 ≤ bytes.size) :
+    Impl.sumRange bytes (0 + 156) 356 (Impl.sumRange bytes 0 148 256) =
+      headerChecksum (byteSlice bytes.data.toList 0 512) := by
+  rw [Nat.zero_add, sumRange_eq bytes 0 148 256 (by omega), sumRange_eq bytes 156 356 _ (by omega)]
+  simp only [headerChecksum, byteSlice_sub _ 0 0 148 512 (by omega),
+    byteSlice_sub _ 0 156 356 512 (by omega), Nat.add_zero, Nat.zero_add]
+  omega
+
+private theorem decodeEntry_numerals_error (opts : UnpackOptions) (bytes : ByteArray)
+    (modeNat uid gid size mtime : Nat) (e : TarError)
+    (h512 : 512 ≤ bytes.size)
+    (hnum : UstarHeaderNumerals (byteSlice bytes.data.toList 0 512) modeNat uid gid size mtime)
+    (hmax : 0 < opts.maxEntries)
+    (hrest :
+      (match Impl.decodePayload opts bytes 0 0 size bytes[0 + 156] with
+      | .error err => .error err
+      | .ok (payload, nextOff, nextTotal, isDir) =>
+        let nameLen := Impl.cStringLenGo bytes 0 100 0
+        if nameLen == 0 then
+          .error .invalidPath
+        else
+          let prefixLen := Impl.cStringLenGo bytes (0 + 345) 155 0
+          let combined :=
+            if prefixLen == 0 then
+              bytes.extract 0 (0 + nameLen)
+            else
+              let buf := ByteArray.emptyWithCapacity (prefixLen + 1 + nameLen)
+              Impl.pushRange bytes ((Impl.pushRange bytes buf (0 + 345) prefixLen).push 0x2F) 0 nameLen
+          let pathBytes := if isDir then Impl.stripDirTrailingSlash combined else combined
+          if !Impl.validatePath opts.allowAbsolute opts.allowParentTraversal pathBytes then
+            .error .invalidPath
+          else
+            let unameBytes := Impl.readCStringRange bytes (0 + 265) 32
+            let gnameBytes := Impl.readCStringRange bytes (0 + 297) 32
+            match String.fromUTF8? pathBytes, String.fromUTF8? unameBytes, String.fromUTF8? gnameBytes with
+            | some path, some uname, some gname =>
+              .ok ({ path, payload, mode := UInt16.ofNat modeNat, uid, gid, mtime, uname, gname }, nextOff, nextTotal)
+            | _, _, _ => .error .invalidUtf8 : Except TarError (TarEntry × Nat × Nat))
+      = .error e) :
+    Impl.decodeEntry opts bytes 0 0 0 = .error e := by
+  obtain ⟨⟨_, _, hmag, hver, hchk⟩, hmo, hmoLt, hui, hgi, hsi, hmt⟩ := hnum
+  have hmv := (hasUstarMagicVersion_iff bytes 0 h512).mpr ⟨hmag, hver⟩
+  rw [byteSlice_sub _ 0 148 8 512 (by omega)] at hchk
+  rw [byteSlice_sub _ 0 100 8 512 (by omega)] at hmo
+  rw [byteSlice_sub _ 0 108 8 512 (by omega)] at hui
+  rw [byteSlice_sub _ 0 116 8 512 (by omega)] at hgi
+  rw [byteSlice_sub _ 0 124 12 512 (by omega)] at hsi
+  rw [byteSlice_sub _ 0 136 12 512 (by omega)] at hmt
+  unfold Impl.decodeEntry
+  simp only [show 0 + 512 ≤ bytes.size by omega, ↓reduceDIte, hmv, Bool.not_true, Bool.false_eq_true,
+    (parseOctalRange_iff bytes 148 8 _ (by omega)).mpr hchk, decodeEntry_header_sum bytes h512,
+    bne_self_eq_false, show ¬(0 ≥ opts.maxEntries) by omega,
+    (parseOctalRange_iff bytes 100 8 _ (by omega)).mpr hmo,
+    (parseOctalRange_iff bytes 108 8 _ (by omega)).mpr hui,
+    (parseOctalRange_iff bytes 116 8 _ (by omega)).mpr hgi,
+    (parseOctalRange_iff bytes 124 12 _ (by omega)).mpr hsi,
+    (parseOctalRange_iff bytes 136 12 _ (by omega)).mpr hmt,
+    Impl.maxMode, show ¬(modeNat ≥ 0o10000) by omega]
+  exact hrest
+
+theorem unpackWith_error_missingTrailer (opts : UnpackOptions) (bytes : ByteArray) (entry : TarEntry)
+    (hsz : bytes.size = 1024)
+    (hhdr : UstarHeader opts (byteSlice bytes.data.toList 0 512) entry 0)
+    (hnon : entry.payload = .directory ∨ ∃ target, entry.payload = .symlink target)
+    (hmax : 0 < opts.maxEntries)
+    (hz2 : AllZeroBytes (byteSlice bytes.data.toList 512 512)) :
+    unpackWith opts bytes = .error .missingTrailer := by
+  change Impl.unpackWith opts bytes = .error .missingTrailer
+  unfold Impl.unpackWith
+  have hnz : Impl.isZeroRange bytes 0 512 = false :=
+    Bool.eq_false_iff.mpr fun h => hhdr.2.1 ((isZeroRange_iff_le bytes 0 512 (Nat.zero_le _)).mp h).2
+  have hz : Impl.isZeroRange bytes 512 512 = true :=
+    (isZeroRange_iff_le bytes 512 512 (by omega)).mpr ⟨by omega, hz2⟩
+  have hdec := decodeEntry_complete opts bytes 0 0 0 0 512 entry
+    (byteSlice bytes.data.toList 0 512) (by omega) rfl hhdr hmax (Or.inr ⟨hnon, rfl, rfl⟩)
+  simp only [hsz, show (1024 < 1024 || 1024 % 512 != 0) = false by decide,
+    Bool.false_eq_true, ↓reduceIte, show 1024 / 512 = 2 by decide]
+  unfold Impl.unpackLoop
+  simp only [show ¬(0 + 512 > bytes.size) by omega, hnz, Bool.false_eq_true, ↓reduceIte,
+    Array.size_empty, hdec]
+  unfold Impl.unpackLoop
+  simp [hsz, hz]
+
+theorem unpackWith_error_invalidHeader (opts : UnpackOptions) (bytes : ByteArray)
+    (hge : bytes.size ≥ 1024) (hmod : bytes.size % 512 = 0)
+    (hnz : ¬ AllZeroBytes (byteSlice bytes.data.toList 0 512))
+    (hbad : ¬ (byteSlice (byteSlice bytes.data.toList 0 512) 257 6 = UstarMagicBytes ∧
+      byteSlice (byteSlice bytes.data.toList 0 512) 263 2 = UstarVersionBytes)) :
+    unpackWith opts bytes = .error .invalidHeader := by
+  apply unpackWith_first_decode_error opts bytes .invalidHeader hge hmod hnz
+  have hmv : Impl.hasUstarMagicVersion bytes 0 = false :=
+    Bool.eq_false_iff.mpr (mt (hasUstarMagicVersion_iff bytes 0 (by omega)).mp hbad)
+  unfold Impl.decodeEntry
+  simp [show 0 + 512 ≤ bytes.size by omega, hmv]
+
+theorem unpackWith_error_checksumMismatch (opts : UnpackOptions) (bytes : ByteArray) (expected : Nat)
+    (hge : bytes.size ≥ 1024) (hmod : bytes.size % 512 = 0)
+    (hnz : ¬ AllZeroBytes (byteSlice bytes.data.toList 0 512))
+    (hmag : byteSlice (byteSlice bytes.data.toList 0 512) 257 6 = UstarMagicBytes)
+    (hver : byteSlice (byteSlice bytes.data.toList 0 512) 263 2 = UstarVersionBytes)
+    (hchk : UstarOctalField (byteSlice (byteSlice bytes.data.toList 0 512) 148 8) expected)
+    (hne : expected ≠ headerChecksum (byteSlice bytes.data.toList 0 512)) :
+    unpackWith opts bytes = .error .checksumMismatch := by
+  apply unpackWith_first_decode_error opts bytes .checksumMismatch hge hmod hnz
+  rw [byteSlice_sub _ 0 148 8 512 (by omega)] at hchk
+  unfold Impl.decodeEntry
+  simp [show 0 + 512 ≤ bytes.size by omega,
+    (hasUstarMagicVersion_iff bytes 0 (by omega)).mpr ⟨hmag, hver⟩,
+    (parseOctalRange_iff bytes 148 8 expected (by omega)).mpr hchk,
+    decodeEntry_header_sum bytes (by omega), Ne.symm hne]
+
+theorem unpackWith_error_tooManyEntries (opts : UnpackOptions) (bytes : ByteArray)
+    (hge : bytes.size ≥ 1024) (hmod : bytes.size % 512 = 0)
+    (henv : UstarHeaderEnvelope (byteSlice bytes.data.toList 0 512))
+    (hmax : opts.maxEntries = 0) :
+    unpackWith opts bytes = .error .tooManyEntries := by
+  obtain ⟨_, hnz, hmag, hver, hchk⟩ := henv
+  apply unpackWith_first_decode_error opts bytes .tooManyEntries hge hmod hnz
+  rw [byteSlice_sub _ 0 148 8 512 (by omega)] at hchk
+  unfold Impl.decodeEntry
+  simp [show 0 + 512 ≤ bytes.size by omega,
+    (hasUstarMagicVersion_iff bytes 0 (by omega)).mpr ⟨hmag, hver⟩,
+    (parseOctalRange_iff bytes 148 8 _ (by omega)).mpr hchk,
+    decodeEntry_header_sum bytes (by omega), hmax]
+
+theorem unpackWith_error_tooManyBytes (opts : UnpackOptions) (bytes : ByteArray)
+    (modeNat uid gid size mtime : Nat)
+    (hge : bytes.size ≥ 1024) (hmod : bytes.size % 512 = 0)
+    (hnum : UstarHeaderNumerals (byteSlice bytes.data.toList 0 512) modeNat uid gid size mtime)
+    (hmax : 0 < opts.maxEntries)
+    (htf : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [0x30] ∨
+      byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [0x00])
+    (hbig : size > opts.maxTotalBytes) :
+    unpackWith opts bytes = .error .tooManyBytes := by
+  apply unpackWith_first_decode_error opts bytes .tooManyBytes hge hmod hnum.1.2.1
+  apply decodeEntry_numerals_error opts bytes modeNat uid gid size mtime .tooManyBytes (by omega) hnum hmax
+  have htfEq : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [bytes[156]'(by omega)] := by
+    rw [byteSlice_sub _ 0 156 1 512 (by omega), byteSlice_eq_getElem (by rw [ba_len]; omega)]
+    rfl
+  rw [htfEq] at htf
+  unfold Impl.decodePayload
+  rcases htf with h | h <;> simp [List.cons.inj h, hbig]
+
+theorem unpackWith_error_nonZeroPadding (opts : UnpackOptions) (bytes : ByteArray)
+    (modeNat uid gid size mtime : Nat)
+    (hge : bytes.size ≥ 1024) (hmod : bytes.size % 512 = 0)
+    (hnum : UstarHeaderNumerals (byteSlice bytes.data.toList 0 512) modeNat uid gid size mtime)
+    (hmax : 0 < opts.maxEntries)
+    (htf : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [0x30] ∨
+      byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [0x00])
+    (hfit : size ≤ opts.maxTotalBytes)
+    (hbound : 512 + size + ustarPadLen size ≤ bytes.size)
+    (hpad : ¬ AllZeroBytes (byteSlice bytes.data.toList (512 + size) (ustarPadLen size))) :
+    unpackWith opts bytes = .error .nonZeroPadding := by
+  apply unpackWith_first_decode_error opts bytes .nonZeroPadding hge hmod hnum.1.2.1
+  apply decodeEntry_numerals_error opts bytes modeNat uid gid size mtime .nonZeroPadding (by omega) hnum hmax
+  have htfEq : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [bytes[156]'(by omega)] := by
+    rw [byteSlice_sub _ 0 156 1 512 (by omega), byteSlice_eq_getElem (by rw [ba_len]; omega)]
+    rfl
+  have hzp : Impl.isZeroRange bytes (512 + size) (Impl.padLen size) = false :=
+    Bool.eq_false_iff.mpr fun h => hpad ((isZeroRange_iff_le bytes (512 + size) (ustarPadLen size) (by omega)).mp h).2
+  rw [htfEq] at htf
+  unfold Impl.decodePayload
+  rcases htf with h | h <;> simp [List.cons.inj h, show ¬(size > opts.maxTotalBytes) by omega,
+    show ¬(512 + size + Impl.padLen size > bytes.size) from by simpa [Impl.padLen, ustarPadLen] using Nat.not_lt.mpr hbound,
+    hzp]
+
+theorem unpackWith_error_nonZeroSize (opts : UnpackOptions) (bytes : ByteArray)
+    (modeNat uid gid size mtime : Nat)
+    (hge : bytes.size ≥ 1024) (hmod : bytes.size % 512 = 0)
+    (hnum : UstarHeaderNumerals (byteSlice bytes.data.toList 0 512) modeNat uid gid size mtime)
+    (hmax : 0 < opts.maxEntries)
+    (htf : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [0x35] ∨
+      byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [0x32])
+    (hsz : size ≠ 0) :
+    unpackWith opts bytes = .error .nonZeroSize := by
+  apply unpackWith_first_decode_error opts bytes .nonZeroSize hge hmod hnum.1.2.1
+  apply decodeEntry_numerals_error opts bytes modeNat uid gid size mtime .nonZeroSize (by omega) hnum hmax
+  have htfEq : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [bytes[156]'(by omega)] := by
+    rw [byteSlice_sub _ 0 156 1 512 (by omega), byteSlice_eq_getElem (by rw [ba_len]; omega)]
+    rfl
+  rw [htfEq] at htf
+  unfold Impl.decodePayload
+  rcases htf with h | h <;> simp [List.cons.inj h, hsz]
+
+theorem unpackWith_error_unsupportedTypeFlag (opts : UnpackOptions) (bytes : ByteArray)
+    (modeNat uid gid size mtime : Nat)
+    (hge : bytes.size ≥ 1024) (hmod : bytes.size % 512 = 0)
+    (hnum : UstarHeaderNumerals (byteSlice bytes.data.toList 0 512) modeNat uid gid size mtime)
+    (hmax : 0 < opts.maxEntries)
+    (h0 : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 ≠ [0x30])
+    (hz : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 ≠ [0x00])
+    (hd : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 ≠ [0x35])
+    (hl : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 ≠ [0x32]) :
+    unpackWith opts bytes = .error .unsupportedTypeFlag := by
+  apply unpackWith_first_decode_error opts bytes .unsupportedTypeFlag hge hmod hnum.1.2.1
+  apply decodeEntry_numerals_error opts bytes modeNat uid gid size mtime .unsupportedTypeFlag (by omega) hnum hmax
+  have htfEq : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [bytes[156]'(by omega)] := by
+    rw [byteSlice_sub _ 0 156 1 512 (by omega), byteSlice_eq_getElem (by rw [ba_len]; omega)]
+    rfl
+  rw [htfEq] at h0 hz hd hl
+  simp only [ne_eq, List.cons.injEq, and_true] at h0 hz hd hl
+  have hb0 : (bytes[0 + 156]'(by omega) == 0x30) = false := beq_eq_false_iff_ne.mpr h0
+  have hbz : (bytes[0 + 156]'(by omega) == 0x00) = false := beq_eq_false_iff_ne.mpr hz
+  have hbd : (bytes[0 + 156]'(by omega) == 0x35) = false := beq_eq_false_iff_ne.mpr hd
+  have hbl : (bytes[0 + 156]'(by omega) == 0x32) = false := beq_eq_false_iff_ne.mpr hl
+  unfold Impl.decodePayload
+  dsimp only
+  rw [hb0, hbz, hbd, hbl]
+  rfl
+
+theorem unpackWith_error_invalidUtf8 (opts : UnpackOptions) (bytes : ByteArray)
+    (modeNat uid gid mtime : Nat) (nameBytes : List UInt8)
+    (hge : bytes.size ≥ 1024) (hmod : bytes.size % 512 = 0)
+    (hnum : UstarHeaderNumerals (byteSlice bytes.data.toList 0 512) modeNat uid gid 0 mtime)
+    (hmax : 0 < opts.maxEntries)
+    (htf : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [0x30])
+    (hname : UstarCString (byteSlice (byteSlice bytes.data.toList 0 512) 0 100) nameBytes)
+    (hne : nameBytes ≠ [])
+    (hpfx : UstarCString (byteSlice (byteSlice bytes.data.toList 0 512) 345 155) [])
+    (hvalid : ValidPathBytes opts.allowAbsolute opts.allowParentTraversal nameBytes)
+    (hbad : String.fromUTF8? (ByteArray.mk (Array.mk nameBytes)) = none) :
+    unpackWith opts bytes = .error .invalidUtf8 := by
+  apply unpackWith_first_decode_error opts bytes .invalidUtf8 hge hmod hnum.1.2.1
+  apply decodeEntry_numerals_error opts bytes modeNat uid gid 0 mtime .invalidUtf8 (by omega) hnum hmax
+  have htfEq : byteSlice (byteSlice bytes.data.toList 0 512) 156 1 = [bytes[156]'(by omega)] := by
+    rw [byteSlice_sub _ 0 156 1 512 (by omega), byteSlice_eq_getElem (by rw [ba_len]; omega)]
+    rfl
+  rw [htfEq] at htf
+  obtain ⟨nameLen, hnameRes, hnameLe, hnameCs⟩ := cStringLenGo_spec bytes 0 100 0 (by omega)
+  obtain ⟨pfxLen, hpfxRes, hpfxLe, hpfxCs⟩ := cStringLenGo_spec bytes 345 155 0 (by omega)
+  rw [byteSlice_sub _ 0 0 100 512 (by omega), Nat.add_zero] at hname
+  rw [byteSlice_sub _ 0 345 155 512 (by omega), Nat.zero_add] at hpfx
+  have hnameEq : byteSlice bytes.data.toList 0 nameLen = nameBytes := ustarCString_unique hnameCs hname
+  have hpfxEq : byteSlice bytes.data.toList 345 pfxLen = [] := ustarCString_unique hpfxCs hpfx
+  have hn0 : nameLen ≠ 0 := by
+    intro h0; subst h0; simp [byteSlice_zero] at hnameEq; exact hne hnameEq
+  have hp0 : pfxLen = 0 := by
+    have := congrArg List.length hpfxEq
+    rwa [byteSlice_length (by rw [ba_len]; omega), List.length_nil] at this
+  have hextr : bytes.extract 0 nameLen = ByteArray.mk (Array.mk nameBytes) :=
+    ba_ext_list (by rw [ba_extract, Nat.sub_zero]; exact hnameEq)
+  have hvp : Impl.validatePath opts.allowAbsolute opts.allowParentTraversal (ByteArray.mk (Array.mk nameBytes)) = true :=
+    (validatePath_iff _ _ _).mpr hvalid
+  unfold Impl.decodePayload
+  simp [List.cons.inj htf, Impl.padLen, Impl.isZeroRange, show ¬(512 > bytes.size) by omega,
+    hnameRes, hn0, hpfxRes, hp0, hextr, hvp, hbad]
 
 theorem pack_empty_unpack :
     (pack #[]).bind unpack = .ok #[] := by
