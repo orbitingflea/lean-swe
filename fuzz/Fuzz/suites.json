@@ -1,6 +1,7 @@
 {
   "suites": {
     "clock": {},
+    "compress": {},
     "envvars": {},
     "fs": {},
     "process": {},

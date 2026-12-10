@@ -1,4 +1,5 @@
 import LeanSwe.Io.Clock.Interface
+import LeanSwe.Io.Compress.Interface
 import LeanSwe.Io.EnvVars.Interface
 import LeanSwe.Io.Fs.Interface
 import LeanSwe.Io.Process.Interface

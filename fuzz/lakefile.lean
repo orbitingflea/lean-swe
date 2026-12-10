@@ -58,6 +58,10 @@ extern_lib libleanswe_fuzz_exec_env pkg := do
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_fuzz_exec_env") #[← exec_env.o.fetch]
 
 @[default_target]
+lean_exe «leanswe-compress-probe» where
+  root := `Fuzz.Compress.Probe
+
+@[default_target]
 lean_exe «leanswe-envvars-probe» where
   root := `Fuzz.EnvVars.Probe
 
@@ -125,4 +129,4 @@ lean_exe «leanswe-tempdir-probe» where
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
   moreLinkArgs := rlimitWrapLinkArgs ++ #["-Wl,--wrap=getrandom"]
-  needs := #[«leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-stdio-probe», «leanswe-fs-probe», «leanswe-tempdir-probe»]
+  needs := #[«leanswe-compress-probe», «leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-stdio-probe», «leanswe-fs-probe», «leanswe-tempdir-probe»]
