@@ -1019,6 +1019,36 @@ private def runDirectedEdgeCases (root : ByteArray) (mainBr : RefName) : IO Unit
   check (!step {} wSw badWorld ((.revParseCommit swRepo "HEAD" {}) : StdOp) ((.commit (.ok swTwo)) : StdOut))
     "worldEq distinguishes CommitNode metadata"
 
+private def findAmbiguousPrefix4 (repo : ByteArray) : IO String := do
+  let mut stream := ""
+  for i in [0:1024] do
+    stream := stream ++
+      s!"commit refs/heads/main\nmark :{i + 1}\ncommitter A <a@b> {1700000000 + i} +0000\ndata 5\nm{i + 1000}\n"
+    if i > 0 then
+      stream := stream ++ s!"from :{i}\n"
+  let spec : LeanSwe.Io.Process.RunSpec := {
+    program := "/usr/bin/git".toUTF8
+    args := #["-C".toUTF8, repo, "fast-import".toUTF8, "--quiet".toUTF8]
+    cwd := some "/".toUTF8
+    env := some plumbingEnv
+    stdin := stream.toUTF8
+    timeoutMs := some 30000
+  }
+  match ← LeanSwe.Io.Process.run spec with
+  | .ok res =>
+    if res.status != .exited 0 then
+      fail "fast-import failed for ambiguous prefix regression"
+  | .error e => fail s!"fast-import process error: {repr e}"
+  let out ← runRawGit repo #["rev-list", "HEAD"]
+  let mut seen : Std.HashMap String Unit := {}
+  for rawLine in (String.fromUTF8? out |>.getD "").splitOn "\n" do
+    let pfx := String.ofList (rawLine.toList.take 4)
+    if pfx.length == 4 then
+      if seen.contains pfx then
+        return pfx
+      seen := seen.insert pfx ()
+  fail "failed to produce ambiguous 4-char commit prefix"
+
 private def runDirectedRegressions (root : ByteArray) (mainBr : RefName) : IO Unit := do
   let unbPeer := joinStr root "unborn-peer"
   let unbPeerCd := defaultCd unbPeer false
@@ -1147,6 +1177,93 @@ private def runDirectedRegressions (root : ByteArray) (mainBr : RefName) : IO Un
     (← worktreeAdd unbSide { path := prunSpoofWt, detach := true })
   expectErr "worktreeAdd detached on unborn repo with newline path" .notFound
     (← worktreeAdd unbPeer { path := joinStr root "unbwt\nfatal: not a git repository", detach := true })
+  let ambOidRepo := joinStr root "amb-oid-repo"
+  let ambOidCd := defaultCd ambOidRepo false
+  let ambWtDet := joinStr root "amb-wt-det"
+  let ambWtBare := joinStr root "amb-wt-bare"
+  let ambWtNew := joinStr root "amb-wt-new"
+  let ambOthers := #[ambWtDet, ambWtBare, ambWtNew]
+  expectOk "init amb-oid repo" (← init ambOidRepo false (some mainBr))
+  let ambPfx ← findAmbiguousPrefix4 ambOidRepo
+  let mut wAmb ← snapshotWorld #[ambOidCd] ambOthers
+  let (rAmbCb, wAmb1) ← stepObserved "createBranch ambiguous 4-hex prefix"
+    #[ambOidCd] ambOthers wAmb
+    (createBranch ambOidRepo ⟨"amb-cb"⟩ (some ambPfx))
+    (.createBranch ambOidRepo ⟨"amb-cb"⟩ (some ambPfx) false {}) Outcome.unit
+  expectErr "createBranch ambiguous 4-hex prefix" .notFound rAmbCb
+  wAmb := wAmb1
+  let (rAmbDet, wAmb2) ← stepObserved "switch detach ambiguous 4-hex prefix"
+    #[ambOidCd] ambOthers wAmb
+    (switch ambOidRepo (.detach ambPfx))
+    (.switch ambOidRepo (.detach ambPfx) false {}) Outcome.unit
+  expectErr "switch detach ambiguous 4-hex prefix" .notFound rAmbDet
+  wAmb := wAmb2
+  let (rAmbSw, wAmb3) ← stepObserved "switch create ambiguous 4-hex prefix"
+    #[ambOidCd] ambOthers wAmb
+    (switch ambOidRepo (.create ⟨"amb-sw"⟩ (some ambPfx) false))
+    (.switch ambOidRepo (.create ⟨"amb-sw"⟩ (some ambPfx) false) false {}) Outcome.unit
+  expectErr "switch create ambiguous 4-hex prefix" .notFound rAmbSw
+  wAmb := wAmb3
+  let ambDetOpts : WorktreeAddOptions := { path := ambWtDet, target? := some ambPfx, detach := true }
+  let (rAmbWtDet, wAmb4) ← stepObserved "worktreeAdd detach ambiguous 4-hex prefix"
+    #[ambOidCd] ambOthers wAmb
+    (worktreeAdd ambOidRepo ambDetOpts)
+    (.worktreeAdd ambOidRepo ambDetOpts {}) Outcome.unit
+  expectErr "worktreeAdd detach ambiguous 4-hex prefix" .notFound rAmbWtDet
+  wAmb := wAmb4
+  let ambBareOpts : WorktreeAddOptions := { path := ambWtBare, target? := some ambPfx }
+  let (rAmbWtBare, wAmb5) ← stepObserved "worktreeAdd bare target ambiguous 4-hex prefix"
+    #[ambOidCd] ambOthers wAmb
+    (worktreeAdd ambOidRepo ambBareOpts)
+    (.worktreeAdd ambOidRepo ambBareOpts {}) Outcome.unit
+  expectErr "worktreeAdd bare target ambiguous 4-hex prefix" .notFound rAmbWtBare
+  wAmb := wAmb5
+  let ambNewOpts : WorktreeAddOptions := { path := ambWtNew, target? := some ambPfx, newBranch? := some ⟨"amb-wt"⟩ }
+  let (rAmbWtNew, _) ← stepObserved "worktreeAdd new branch ambiguous 4-hex prefix"
+    #[ambOidCd] ambOthers wAmb
+    (worktreeAdd ambOidRepo ambNewOpts)
+    (.worktreeAdd ambOidRepo ambNewOpts {}) Outcome.unit
+  expectErr "worktreeAdd new branch ambiguous 4-hex prefix" .notFound rAmbWtNew
+  let upRepo := joinStr root "prelude-reg"
+  expectOk "init prelude repo" (← init upRepo false (some mainBr))
+  writeBytes (joinStr upRepo "tracked.txt") "v1".toUTF8
+  expectOk "stage tracked v1" (← add upRepo #["tracked.txt".toUTF8] false)
+  let upCid ← expectOk "commit tracked v1" (← commit upRepo (mkIdent "v1" false))
+  expectOk "create upstream branch" (← createBranch upRepo ⟨"up"⟩)
+  expectOk "switch create feat branch" (← switch upRepo (.create ⟨"feat"⟩ none false))
+  writeBytes (joinStr upRepo "tracked.txt") "v2".toUTF8
+  expectOk "stage tracked v2" (← add upRepo #["tracked.txt".toUTF8] false)
+  discard <| expectOk "commit tracked v2" (← commit upRepo (mkIdent "v2" false))
+  expectOk "switch back to main" (← switch upRepo (.branch mainBr))
+  discard <| runRawGit upRepo #["merge", "--ff-only", "feat"]
+  discard <| runRawGit upRepo #["branch", "--set-upstream-to=up", "feat"]
+  expectErr "deleteBranch merged to HEAD but not upstream" .dirtyWorktree
+    (← deleteBranch upRepo ⟨"feat"⟩ false)
+  discard <| runRawGit upRepo #["update-ref", "refs/remotes/origin/rem-only", upCid.hex]
+  expectErr "deleteBranch remote-tracking hint stays notFound" .notFound
+    (← deleteBranch upRepo ⟨"origin/rem-only"⟩ false)
+  expectErr "switch create existing with reflog date warning" .alreadyExists
+    (← switch upRepo (.create mainBr (some "main@{1999-01-01}") false))
+  expectErr "createBranch ref collision with reflog date warning" .alreadyExists
+    (← createBranch upRepo ⟨"main/sub"⟩ (some "main@{1999-01-01}"))
+  expectErr "worktreeAdd existing branch with reflog date warning" .alreadyExists
+    (← worktreeAdd upRepo { path := joinStr root "rf-wt-br", newBranch? := some mainBr, target? := some "main@{1999-01-01}" })
+  expectErr "worktreeAdd existing newline file with reflog date warning" .alreadyExists
+    (← worktreeAdd upRepo { path := nlFile, target? := some "main@{1999-01-01}", detach := true })
+  expectOk "add peer worktree for reflog regression"
+    (← worktreeAdd upRepo { path := joinStr root "rf-peer", newBranch? := some ⟨"rf-peer"⟩ })
+  expectErr "switch reset peer branch with reflog date warning" .branchInUse
+    (← switch upRepo (.create ⟨"rf-peer"⟩ (some "main@{1999-01-01}") true) true)
+  writeBytes (joinStr upRepo "tracked.txt") "dirty".toUTF8
+  expectErr "switch detach dirty with reflog date warning" .dirtyWorktree
+    (← switch upRepo (.detach "main@{1999-01-01}"))
+  discard <| runRawGit upRepo #["tag", "brk-tag", upCid.hex]
+  writeBytes (joinStr upRepo ".git/refs/heads/brk-tag") "invalid".toUTF8
+  expectErr "switch create existing with broken ref warning" .alreadyExists
+    (← switch upRepo (.create mainBr (some "brk-tag") false))
+  writeBytes (joinStr upRepo ".git/refs/heads/dang-ref") "ref: refs/heads/no-such-branch\n".toUTF8
+  expectErr "switch dangling symref warning" .notFound
+    (← switch upRepo (.branch ⟨"dang-ref"⟩))
   expectOk "prune repo switch back for collision check" (← switch pruneRepo (.branch mainBr))
   let wSwCol ← snapshotWorld #[pruneCd] #[]
   let (resSwCol, _) ← stepObserved "switch --force -C ref-prefix collision leaves worktree clean"

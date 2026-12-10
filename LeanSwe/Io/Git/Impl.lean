@@ -636,9 +636,51 @@ private def cannotChangeReason? (stderr : ByteArray) : Option ByteArray := do
   let sepIdx ← findLastAsciiLowerFrom? body cannotChangeSep cannotChangePrefix.size
   some (stripTrailingAsciiWs (body.extract (sepIdx + cannotChangeSep.size) body.size))
 
+private def noSpaceColonOrNl (bs : ByteArray) : Bool :=
+  !bs.isEmpty && allBytes bs fun b => b != 0x20 && b != 0x3A && b != 0x0A && b != 0x0D
+
+private def hasRefBetween (line pfx sfx : ByteArray) : Bool :=
+  pfx.size + sfx.size < line.size &&
+    startsWithAsciiLower line pfx &&
+    endsWithAsciiLower line sfx &&
+    noSpaceColonOrNl (line.extract pfx.size (line.size - sfx.size))
+
+private def hasTrailingRef (line pfx : ByteArray) : Bool :=
+  startsWithAsciiLower line pfx && noSpaceColonOrNl (line.extract pfx.size line.size)
+
+private def isReflogDateWarning (line : ByteArray) : Bool :=
+  let pfx := "warning: log for '".toUTF8
+  let sep := "' only goes back to ".toUTF8
+  startsWithAsciiLower line pfx &&
+    match findFirstAsciiLower? line sep with
+    | some idx =>
+      idx > pfx.size && noSpaceColonOrNl (line.extract pfx.size idx) &&
+        idx + sep.size < line.size
+    | none => false
+
+private def stripLeadingAsciiSpaces (bs : ByteArray) : ByteArray :=
+  let rec go : Nat → Nat → ByteArray
+    | 0, _ => ByteArray.empty
+    | rem + 1, idx =>
+      match bs[idx]? with
+      | some 0x20 | some 0x09 => go rem (idx + 1)
+      | _ => bs.extract idx bs.size
+  go bs.size 0
+
+private def skipUnmergedUpstreamWarning (bs line : ByteArray) (next : Nat) : Option Nat :=
+  if !hasRefBetween line "warning: not deleting branch '".toUTF8
+      "' that is not yet merged to".toUTF8 || next ≥ bs.size then
+    none
+  else
+    let nl2 := lineEnd bs next
+    let line2 := stripTrailingDot (stripLeadingAsciiSpaces (trimCr bs next nl2))
+    if hasRefBetween line2 "'".toUTF8 "', even though it is merged to head".toUTF8 then
+      some (if nl2 < bs.size then nl2 + 1 else bs.size)
+    else
+      none
+
 private def isAmbiguousRefWarning (line : ByteArray) : Bool :=
-  startsWithAsciiLower line "warning: refname '".toUTF8 &&
-    endsWithAsciiLower line "' is ambiguous.".toUTF8
+  hasRefBetween (stripTrailingDot line) "warning: refname '".toUTF8 "' is ambiguous".toUTF8
 
 private def skipObjectNameWarning (bs : ByteArray) (start : Nat) : Nat :=
   let first := trimCr bs start (lineEnd bs start)
@@ -664,7 +706,12 @@ private def isSingleLinePrelude (line : ByteArray) : Bool :=
   line.isEmpty ||
     startsWithAsciiLower line "no possible source branch, inferring '--orphan'".toUTF8 ||
     startsWithAsciiLower line "preparing worktree ".toUTF8 ||
-    equalsAsciiLower line "warning: head points to an invalid (or orphaned) reference.".toUTF8 ||
+    equalsAsciiLower (stripTrailingDot line)
+      "warning: head points to an invalid (or orphaned) reference".toUTF8 ||
+    isReflogDateWarning line ||
+    hasTrailingRef line "warning: ignoring broken ref ".toUTF8 ||
+    hasTrailingRef line "warning: ignoring dangling symref ".toUTF8 ||
+    hasTrailingRef line "warning: ignoring broken symbolic ref ".toUTF8 ||
     startsWithAsciiLower line "hint: ".toUTF8 ||
     equalsAsciiLower line "hint:".toUTF8
 
@@ -682,6 +729,8 @@ private def dropPreludeLines (bs : ByteArray) : ByteArray :=
           go rem next
         else if isAmbiguousRefWarning line then
           go rem (skipObjectNameWarning bs next)
+        else if let some after := skipUnmergedUpstreamWarning bs line next then
+          go rem after
         else
           bs.extract pos bs.size
   go bs.size 0
@@ -699,9 +748,6 @@ private def startsWithAny (bs : ByteArray) (prefixes : Array ByteArray) : Bool :
 private def endsWithAny (bs : ByteArray) (suffixes : Array ByteArray) : Bool :=
   suffixes.any (endsWithAsciiLower bs ·)
 
-private def noSpaceColonOrNl (bs : ByteArray) : Bool :=
-  !bs.isEmpty && allBytes bs fun b => b != 0x20 && b != 0x3A && b != 0x0A && b != 0x0D
-
 private def hasQuotedRefThen (msg sep : ByteArray) : Bool :=
   if !startsWithAsciiLower msg "'".toUTF8 || msg[1]? == some 0x2F then
     false
@@ -717,11 +763,18 @@ private def hasQuotedOidAfter (msg sep : ByteArray) : Bool :=
     tail.size ≥ 2 && endsWithAsciiLower tail "'".toUTF8 &&
       noSpaceColonOrNl (tail.extract 0 (tail.size - 1))
 
-private def isRefPrefixCollision (msg : ByteArray) : Bool :=
-  startsWithAsciiLower msg "cannot lock ref '".toUTF8 &&
-    endsWithAsciiLower msg "'".toUTF8 &&
-    containsAsciiLower msg "': '".toUTF8 &&
-    containsAsciiLower msg "' exists; cannot create '".toUTF8
+private def isRefPrefixCollision (line : ByteArray) : Bool :=
+  let pfx := "cannot lock ref '".toUTF8
+  let sep1 := "': '".toUTF8
+  let sep2 := "' exists; cannot create '".toUTF8
+  startsWithAsciiLower line pfx && endsWithAsciiLower line "'".toUTF8 &&
+    match findFirstAsciiLower? line sep1, findFirstAsciiLower? line sep2 with
+    | some i1, some i2 =>
+      i1 > pfx.size && i2 > i1 + sep1.size && i2 + sep2.size + 1 < line.size &&
+        noSpaceColonOrNl (line.extract pfx.size i1) &&
+        noSpaceColonOrNl (line.extract (i1 + sep1.size) i2) &&
+        noSpaceColonOrNl (line.extract (i2 + sep2.size) (line.size - 1))
+    | _, _ => false
 
 private def notRepoPrefixes : Array ByteArray :=
   #[
@@ -835,9 +888,8 @@ private def classifyDiag (msg : ByteArray) : Option GitError :=
       endsWithAny noDot (#["' contains modified or untracked files, use --force to delete it",
         "' contains modified or untracked files"].map String.toUTF8) then
     some .dirtyWorktree
-  else if isLeadingDirExists msg || isRefPrefixCollision msg ||
-      (startsWithAsciiLower msg "a branch named '".toUTF8 &&
-        endsWithAsciiLower noDot "' already exists".toUTF8) ||
+  else if isLeadingDirExists msg || isRefPrefixCollision line0NoDot ||
+      hasRefBetween line0NoDot "a branch named '".toUTF8 "' already exists".toUTF8 ||
       (startsWithAsciiLower msg "'".toUTF8 &&
         endsWithAsciiLower noDot "' already exists".toUTF8) then
     some .alreadyExists
@@ -854,12 +906,12 @@ private def classifyDiag (msg : ByteArray) : Option GitError :=
   else if startsWithAny msg conflictPrefixes || (singleLine && endsWithAsciiLower msg ": needs merge".toUTF8) then
     some .conflict
   else if startsWithAny msg dirtyWorktreePrefixes ||
-      (startsWithAsciiLower line0 "the branch '".toUTF8 &&
-        endsWithAsciiLower line0NoDot "' is not fully merged".toUTF8) ||
+      hasRefBetween line0NoDot "the branch '".toUTF8 "' is not fully merged".toUTF8 ||
       (startsWithAsciiLower msg "entry '".toUTF8 &&
         endsWithAsciiLower noDot "' not uptodate. cannot merge".toUTF8) then
     some .dirtyWorktree
   else if startsWithAny msg notFoundPrefixes || isMissingTreeDiag msg ||
+      hasRefBetween line0NoDot "short object id ".toUTF8 " is ambiguous".toUTF8 ||
       (startsWithAsciiLower line0 "object ".toUTF8 &&
         endsWithAsciiLower line0NoDot ", not a commit".toUTF8) ||
       (match findFirstAsciiLower? line0 colonSpaceSep with
@@ -870,10 +922,8 @@ private def classifyDiag (msg : ByteArray) : Option GitError :=
         | none => false) ||
       (startsWithAsciiLower msg "ambiguous argument '".toUTF8 &&
         containsAsciiLower msg ": unknown revision or path not in the working tree".toUTF8) ||
-      (startsWithAsciiLower msg "your current branch '".toUTF8 &&
-        endsWithAsciiLower noDot "' does not have any commits yet".toUTF8) ||
-      (startsWithAsciiLower msg "branch '".toUTF8 &&
-        endsWithAsciiLower noDot "' not found".toUTF8) then
+      hasRefBetween line0NoDot "your current branch '".toUTF8 "' does not have any commits yet".toUTF8 ||
+      hasRefBetween line0NoDot "branch '".toUTF8 "' not found".toUTF8 then
     some .notFound
   else
     none
