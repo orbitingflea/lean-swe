@@ -488,9 +488,9 @@ def isValidDecChars : List Char → Bool
 def isValidIntSyntax : List Char → Bool
   | [] => false
   | '+' :: rest | '-' :: rest => isValidDecChars rest
-  | '0' :: 'x' :: rest | '0' :: 'X' :: rest => scanIntDigits 16 true rest
-  | '0' :: 'o' :: rest | '0' :: 'O' :: rest => scanIntDigits 8 true rest
-  | '0' :: 'b' :: rest | '0' :: 'B' :: rest => scanIntDigits 2 true rest
+  | '0' :: 'x' :: rest => scanIntDigits 16 true rest
+  | '0' :: 'o' :: rest => scanIntDigits 8 true rest
+  | '0' :: 'b' :: rest => scanIntDigits 2 true rest
   | '0' :: _ :: _ => false
   | cs => isValidDecChars cs
 
@@ -611,17 +611,6 @@ where
 def entriesToTomlList (revKeys : List String) (values : NodeMap) : List (String × TomlValue) :=
   collectTableEntries revKeys (nodeToTomlValue.mapValues values) []
 
-def valueToInlineNode : TomlValue → Node
-  | .table t =>
-    let (revKeys, values) := inlineEntriesGo t.toList [] ∅
-    .table .inline revKeys values
-  | other => .leaf other
-where
-  inlineEntriesGo : List (String × TomlValue) → List String → NodeMap → TableEntries
-    | [], revKeys, values => (revKeys, values)
-    | (k, v) :: rest, revKeys, values =>
-      inlineEntriesGo rest (k :: revKeys) (values.insert k (valueToInlineNode v))
-
 def insertDottedEntries (errPos : Nat) :
     TableEntries → List String → Node → Except TomlError TableEntries
   | _, [], _ => .error (mkErr .parseError errPos)
@@ -645,55 +634,55 @@ def insertDottedEntries (errPos : Nat) :
     | some (.leaf _) | some (.aot _) => .error (mkErr .duplicateKey errPos)
 
 def parseValueFuel :
-    Nat → Nat → List Char → Except TomlError (TomlValue × List Char × Nat)
+    Nat → Nat → List Char → Except TomlError (Node × List Char × Nat)
   | 0, pos, _ => .error (mkErr .parseError pos)
   | fuel + 1, pos, cs =>
     match cs with
     | '"' :: '"' :: '"' :: rest =>
       match parseMultilineBasicString fuel (pos + 3) rest with
       | .error e => .error e
-      | .ok (s, after, p) => .ok (.string s, after, p)
+      | .ok (s, after, p) => .ok (.leaf (.string s), after, p)
     | '"' :: rest =>
       match parseBasicStringBody (pos + 1) [] rest with
       | .error e => .error e
-      | .ok (s, after, p) => .ok (.string s, after, p)
+      | .ok (s, after, p) => .ok (.leaf (.string s), after, p)
     | '\'' :: '\'' :: '\'' :: rest =>
       match parseMultilineLiteralString (pos + 3) rest with
       | .error e => .error e
-      | .ok (s, after, p) => .ok (.string s, after, p)
+      | .ok (s, after, p) => .ok (.leaf (.string s), after, p)
     | '\'' :: rest =>
       match parseLiteralStringBody (pos + 1) [] rest with
       | .error e => .error e
-      | .ok (s, after, p) => .ok (.string s, after, p)
+      | .ok (s, after, p) => .ok (.leaf (.string s), after, p)
     | '[' :: rest => parseArrayFuel fuel (pos + 1) rest []
     | '{' :: rest =>
       match skipHorizWs (pos + 1) rest with
-      | ('}' :: afterClose, p) => .ok (.table #[], afterClose, p + 1)
+      | ('}' :: afterClose, p) => .ok (.table .inline [] ∅, afterClose, p + 1)
       | (other, p) => parseInlineTableFuel fuel p other emptyTable
     | _ =>
       let (tok, after, p) := takeUnquotedTokenChars pos cs
       match classifyScalar pos tok with
       | .error e => .error e
-      | .ok v => .ok (v, after, p)
+      | .ok v => .ok (.leaf v, after, p)
 where
   parseArrayFuel :
-      Nat → Nat → List Char → List TomlValue → Except TomlError (TomlValue × List Char × Nat)
+      Nat → Nat → List Char → List TomlValue → Except TomlError (Node × List Char × Nat)
     | 0, pos, _, _ => .error (mkErr .parseError pos)
     | fuel + 1, pos, cs, revAcc =>
       match skipTriviaNewlines pos cs with
-      | (']' :: afterClose, p) => .ok (.array revAcc.reverse.toArray, afterClose, p + 1)
+      | (']' :: afterClose, p) => .ok (.leaf (.array revAcc.reverse.toArray), afterClose, p + 1)
       | ([], p) => .error (mkErr .parseError p)
       | (cs1, p1) =>
         match parseValueFuel fuel p1 cs1 with
         | .error e => .error e
-        | .ok (v, r1, p2) =>
-          let nextAcc := v :: revAcc
+        | .ok (node, r1, p2) =>
+          let nextAcc := nodeToTomlValue node :: revAcc
           match skipTriviaNewlines p2 r1 with
           | (',' :: afterComma, p3) => parseArrayFuel fuel (p3 + 1) afterComma nextAcc
-          | (']' :: afterClose, p3) => .ok (.array nextAcc.reverse.toArray, afterClose, p3 + 1)
+          | (']' :: afterClose, p3) => .ok (.leaf (.array nextAcc.reverse.toArray), afterClose, p3 + 1)
           | (_, p3) => .error (mkErr .parseError p3)
   parseInlineTableFuel :
-      Nat → Nat → List Char → TableEntries → Except TomlError (TomlValue × List Char × Nat)
+      Nat → Nat → List Char → TableEntries → Except TomlError (Node × List Char × Nat)
     | 0, pos, _, _ => .error (mkErr .parseError pos)
     | fuel + 1, pos, cs, entries =>
       let (cs1, keyPos) := skipHorizWs pos cs
@@ -705,8 +694,8 @@ where
           let (r3, p3) := skipHorizWs (p2 + 1) r2
           match parseValueFuel fuel p3 r3 with
           | .error e => .error e
-          | .ok (v, r4, p4) =>
-            match insertDottedEntries keyPos entries relPath (valueToInlineNode v) with
+          | .ok (node, r4, p4) =>
+            match insertDottedEntries keyPos entries relPath node with
             | .error e => .error e
             | .ok nextEntries =>
               match skipHorizWs p4 r4 with
@@ -715,7 +704,7 @@ where
                 | ('}' :: _, p6) => .error (mkErr .parseError p6)
                 | (nextCs, p6) => parseInlineTableFuel fuel p6 nextCs nextEntries
               | ('}' :: afterClose, p5) =>
-                .ok (.table (entriesToTomlList nextEntries.1 nextEntries.2).toArray, afterClose, p5 + 1)
+                .ok (.table .inline nextEntries.1 nextEntries.2, afterClose, p5 + 1)
               | (_, p5) => .error (mkErr .parseError p5)
         | (_, p2) => .error (mkErr .parseError p2)
 
@@ -724,57 +713,50 @@ inductive HeaderMode where
   | aot
   deriving BEq, DecidableEq
 
-def applyHeaderLeaf (mode : HeaderMode) (errPos : Nat)
-    (tbl : TableEntries) (k : String) : Except TomlError TableEntries :=
+inductive TableFrame where
+  | table (kind : TableKind) (key : String) (revKeys : List String) (values : NodeMap)
+  | aot (key : String) (older : List TableEntries) (revKeys : List String) (values : NodeMap)
+
+def zipToRoot (cur : TableEntries) : List TableFrame → TableEntries
+  | [] => cur
+  | .table kind key revKeys values :: rest =>
+    zipToRoot (revKeys, values.insert key (.table kind cur.1 cur.2)) rest
+  | .aot key older revKeys values :: rest =>
+    zipToRoot (revKeys, values.insert key (.aot (cur :: older))) rest
+
+def focusHeaderLeaf (mode : HeaderMode) (errPos : Nat)
+    (tbl : TableEntries) (frames : List TableFrame) (k : String) :
+    Except TomlError (List TableFrame × TableEntries) :=
   let (revKeys, values) := tbl
   match mode, values.get? k with
-  | .table, none => .ok (k :: revKeys, values.insert k (.table .explicit [] ∅))
+  | .table, none => .ok (.table .explicit k (k :: revKeys) values :: frames, emptyTable)
   | .table, some (.table .subtableImplicit subKeys subVals) =>
-    .ok (revKeys, values.insert k (.table .explicit subKeys subVals))
+    .ok (.table .explicit k revKeys values :: frames, (subKeys, subVals))
   | .table, some (.table .inline _ _) => .error (mkErr .immutableInlineTable errPos)
   | .table, some _ => .error (mkErr .redefinedTable errPos)
-  | .aot, none => .ok (k :: revKeys, values.insert k (.aot [emptyTable]))
-  | .aot, some (.aot revElems) => .ok (revKeys, values.insert k (.aot (emptyTable :: revElems)))
+  | .aot, none => .ok (.aot k [] (k :: revKeys) values :: frames, emptyTable)
+  | .aot, some (.aot revElems) => .ok (.aot k revElems revKeys values :: frames, emptyTable)
   | .aot, some (.table .inline _ _) => .error (mkErr .immutableInlineTable errPos)
   | .aot, some _ => .error (mkErr .redefinedTable errPos)
 
-def applyHeader (mode : HeaderMode) (errPos : Nat) :
-    TableEntries → List String → Except TomlError TableEntries
+def focusHeader (mode : HeaderMode) (errPos : Nat) (frames : List TableFrame) :
+    TableEntries → List String → Except TomlError (List TableFrame × TableEntries)
   | _, [] => .error (mkErr .parseError errPos)
-  | tbl, [k] => applyHeaderLeaf mode errPos tbl k
+  | tbl, [k] => focusHeaderLeaf mode errPos tbl frames k
   | (revKeys, values), k :: k' :: rest =>
     match values.get? k with
     | none =>
-      match applyHeader mode errPos emptyTable (k' :: rest) with
-      | .error e => .error e
-      | .ok (subKeys, subVals) =>
-        .ok (k :: revKeys, values.insert k (.table .subtableImplicit subKeys subVals))
+      focusHeader mode errPos (.table .subtableImplicit k (k :: revKeys) values :: frames)
+        emptyTable (k' :: rest)
     | some (.table .inline _ _) => .error (mkErr .immutableInlineTable errPos)
     | some (.table kind subKeys subVals) =>
-      match applyHeader mode errPos (subKeys, subVals) (k' :: rest) with
-      | .error e => .error e
-      | .ok (nextKeys, nextVals) => .ok (revKeys, values.insert k (.table kind nextKeys nextVals))
+      focusHeader mode errPos (.table kind k revKeys values :: frames)
+        (subKeys, subVals) (k' :: rest)
     | some (.aot (last :: older)) =>
-      match applyHeader mode errPos last (k' :: rest) with
-      | .error e => .error e
-      | .ok updated => .ok (revKeys, values.insert k (.aot (updated :: older)))
+      focusHeader mode errPos (.aot k older revKeys values :: frames)
+        last (k' :: rest)
     | some (.aot []) => .error (mkErr .parseError errPos)
     | some (.leaf _) => .error (mkErr .redefinedTable errPos)
-
-def insertAtActivePath (errPos : Nat) :
-    TableEntries → List String → List String → Node → Except TomlError TableEntries
-  | tbl, [], relPath, valNode => insertDottedEntries errPos tbl relPath valNode
-  | (revKeys, values), k :: rest, relPath, valNode =>
-    match values.get? k with
-    | some (.table kind subKeys subVals) =>
-      match insertAtActivePath errPos (subKeys, subVals) rest relPath valNode with
-      | .error e => .error e
-      | .ok (nextKeys, nextVals) => .ok (revKeys, values.insert k (.table kind nextKeys nextVals))
-    | some (.aot (last :: older)) =>
-      match insertAtActivePath errPos last rest relPath valNode with
-      | .error e => .error e
-      | .ok updated => .ok (revKeys, values.insert k (.aot (updated :: older)))
-    | _ => .error (mkErr .parseError errPos)
 
 def consumeStatementEnd (pos : Nat) (cs : List Char) : Except TomlError (List Char × Nat) :=
   match skipHorizAndComment pos cs with
@@ -784,14 +766,14 @@ def consumeStatementEnd (pos : Nat) (cs : List Char) : Except TomlError (List Ch
   | (_, p) => .error (mkErr .parseError p)
 
 def parseDocumentFuel :
-    Nat → Nat → List Char → List String → TableEntries → Except TomlError TableEntries
-  | 0, pos, cs, _, root =>
+    Nat → Nat → List Char → List TableFrame → TableEntries → Except TomlError TableEntries
+  | 0, pos, cs, frames, active =>
     match skipTriviaNewlines pos cs with
-    | ([], _) => .ok root
+    | ([], _) => .ok (zipToRoot active frames)
     | (_, p) => .error (mkErr .parseError p)
-  | fuel + 1, pos, cs, activePath, root =>
+  | fuel + 1, pos, cs, frames, active =>
     match skipTriviaNewlines pos cs with
-    | ([], _) => .ok root
+    | ([], _) => .ok (zipToRoot active frames)
     | ('[' :: '[' :: rest, hdrPos) =>
       let (r0, p0) := skipHorizWs (hdrPos + 2) rest
       match parseDottedKeyFuel (fuel + 1) p0 [] r0 with
@@ -802,9 +784,10 @@ def parseDocumentFuel :
           match consumeStatementEnd (p2 + 2) r2 with
           | .error e => .error e
           | .ok (nextCs, nextPos) =>
-            match applyHeader .aot hdrPos root path with
+            match focusHeader .aot hdrPos [] (zipToRoot active frames) path with
             | .error e => .error e
-            | .ok nextRoot => parseDocumentFuel fuel nextPos nextCs path nextRoot
+            | .ok (nextFrames, nextActive) =>
+              parseDocumentFuel fuel nextPos nextCs nextFrames nextActive
         | (_, p2) => .error (mkErr .parseError p2)
     | ('[' :: rest, hdrPos) =>
       let (r0, p0) := skipHorizWs (hdrPos + 1) rest
@@ -816,9 +799,10 @@ def parseDocumentFuel :
           match consumeStatementEnd (p2 + 1) r2 with
           | .error e => .error e
           | .ok (nextCs, nextPos) =>
-            match applyHeader .table hdrPos root path with
+            match focusHeader .table hdrPos [] (zipToRoot active frames) path with
             | .error e => .error e
-            | .ok nextRoot => parseDocumentFuel fuel nextPos nextCs path nextRoot
+            | .ok (nextFrames, nextActive) =>
+              parseDocumentFuel fuel nextPos nextCs nextFrames nextActive
         | (_, p2) => .error (mkErr .parseError p2)
     | (cs1, keyPos) =>
       match parseDottedKeyFuel (fuel + 1) keyPos [] cs1 with
@@ -829,13 +813,13 @@ def parseDocumentFuel :
           let (r3, p3) := skipHorizWs (p2 + 1) r2
           match parseValueFuel fuel p3 r3 with
           | .error e => .error e
-          | .ok (val, r4, p4) =>
+          | .ok (valNode, r4, p4) =>
             match consumeStatementEnd p4 r4 with
             | .error e => .error e
             | .ok (nextCs, nextPos) =>
-              match insertAtActivePath keyPos root activePath relPath (valueToInlineNode val) with
+              match insertDottedEntries keyPos active relPath valNode with
               | .error e => .error e
-              | .ok nextRoot => parseDocumentFuel fuel nextPos nextCs activePath nextRoot
+              | .ok nextActive => parseDocumentFuel fuel nextPos nextCs frames nextActive
         | (_, p2) => .error (mkErr .parseError p2)
 
 def parse (input : String) : Except TomlError TomlTable :=
