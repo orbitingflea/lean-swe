@@ -36,6 +36,11 @@
       "external_boundary": true,
       "fuzz_suite": "stdio"
     },
+    "LeanSwe.Io.TempDir": {
+      "deps": ["LeanSwe.Io.EnvVars", "LeanSwe.Io.Fs", "LeanSwe.Io.Random"],
+      "external_boundary": true,
+      "fuzz_suite": "tempdir"
+    },
     "LeanSwe.Pure.Base64": {
       "deps": [],
       "external_boundary": false

@@ -6,6 +6,7 @@ import LeanSweProofs.Io.Fs.Model
 import LeanSweProofs.Io.Process.Model
 import LeanSweProofs.Io.Random.Model
 import LeanSweProofs.Io.Stdio.Model
+import LeanSweProofs.Io.TempDir.Model
 import LeanSweProofs.Pure.Base64.Proofs
 import LeanSweProofs.Pure.CmdLine.Proofs
 import LeanSweProofs.Pure.CryptoHash.Proofs
