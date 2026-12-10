@@ -77,6 +77,10 @@ lean_exe «leanswe-fs-probe» where
   root := `Fuzz.Fs.Probe
 
 @[default_target]
+lean_exe «leanswe-git-probe» where
+  root := `Fuzz.Git.Probe
+
+@[default_target]
 target «leanswe-process-probe» pkg : System.FilePath := do
   let binFile := pkg.binDir / "leanswe-process-probe"
   let srcJob ← inputTextFile <| pkg.dir / "Fuzz" / "Process" / "probe.c"
@@ -137,4 +141,4 @@ lean_exe «leanswe-tempdir-probe» where
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
   moreLinkArgs := rlimitWrapLinkArgs ++ #["-Wl,--wrap=getrandom"]
-  needs := #[«leanswe-compress-probe», «leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-processsandbox-probe», «leanswe-slotpool-probe», «leanswe-stdio-probe», «leanswe-fs-probe», «leanswe-tempdir-probe»]
+  needs := #[«leanswe-compress-probe», «leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-processsandbox-probe», «leanswe-slotpool-probe», «leanswe-stdio-probe», «leanswe-fs-probe», «leanswe-git-probe», «leanswe-tempdir-probe»]

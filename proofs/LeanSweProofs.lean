@@ -3,6 +3,7 @@ import LeanSweProofs.Io.Clock.Model
 import LeanSweProofs.Io.Compress.Model
 import LeanSweProofs.Io.EnvVars.Model
 import LeanSweProofs.Io.Fs.Model
+import LeanSweProofs.Io.Git.Model
 import LeanSweProofs.Io.Process.Model
 import LeanSweProofs.Io.ProcessSandbox.Model
 import LeanSweProofs.Io.Random.Model
