@@ -2113,43 +2113,6 @@ private theorem aotToTomlGo_eq (xs : List Impl.TableEntries) (acc : List TomlVal
     rw [Impl.nodeToTomlValue.aotToTomlGo, ih]
     simp [Impl.entriesToTomlList, List.append_assoc]
 
-private theorem nodeToTomlValue_inline : ∀ (v : TomlValue),
-    WellFormedValue v → Impl.nodeToTomlValue (Impl.valueToInlineNode v) = v
-  | .table t, ⟨hdist, hwf⟩ => by
-    rcases t with ⟨data⟩
-    have h := inlineEntriesGo_toToml data [] ∅ hdist hwf trivial (by simp)
-    have h2 := h.2
-    rw [show Impl.entriesToTomlList [] (∅ : Impl.NodeMap) = [] by rfl, List.nil_append] at h2
-    simp only [Impl.valueToInlineNode, Impl.nodeToTomlValue]
-    exact congrArg (TomlValue.table ∘ List.toArray) h2
-  | .string _, _ | .int _, _ | .float _, _ | .bool _, _ | .offsetDateTime _, _ |
-    .localDateTime _, _ | .localDate _, _ | .localTime _, _ | .array _, _ => by
-    simp [Impl.valueToInlineNode, Impl.nodeToTomlValue]
-where
-  inlineEntriesGo_toToml : ∀ (kvs : List (String × TomlValue))
-      (revKeys : List String) (values : Impl.NodeMap),
-      DistinctKeys kvs → WellFormedValue.entries kvs →
-      StrMapWf values → (∀ k ∈ kvs.map Prod.fst, k ∉ revKeys) →
-      let res := Impl.valueToInlineNode.inlineEntriesGo kvs revKeys values
-      StrMapWf res.2 ∧
-        Impl.entriesToTomlList res.1 res.2 = Impl.entriesToTomlList revKeys values ++ kvs
-    | [], _, _, _, _, hwf, _ => ⟨hwf, by simp [Impl.valueToInlineNode.inlineEntriesGo]⟩
-    | (k, v) :: rest, revKeys, values, hdist, ⟨hv, hr⟩, hwf, hfresh => by
-      simp only [DistinctKeys, List.map_cons, List.nodup_cons] at hdist
-      have hfk : k ∉ revKeys := hfresh k (by simp)
-      have hfresh' : ∀ k' ∈ rest.map Prod.fst, k' ∉ k :: revKeys := by
-        intro k' hk' hm
-        rcases List.mem_cons.mp hm with rfl | htail
-        · exact hdist.1 hk'
-        · exact hfresh k' (List.mem_cons_of_mem _ hk') htail
-      have ih := inlineEntriesGo_toToml rest (k :: revKeys) (values.insert k (Impl.valueToInlineNode v))
-        hdist.2 hr (strMap_insert_wf hwf) hfresh'
-      refine ⟨ih.1, ?_⟩
-      simp only [Impl.valueToInlineNode.inlineEntriesGo]
-      rw [ih.2, entriesToTomlGo_cons_insertFresh revKeys values k (Impl.valueToInlineNode v) hwf hfk,
-        nodeToTomlValue_inline v hv, List.append_assoc]
-      rfl
-
 private theorem pushEscapedBasicChar_eq (revAcc : List Char) (c : Char) :
     Impl.pushEscapedBasicChar revAcc c = (escapeBasicChar c).reverseAux revAcc := by
   unfold Impl.pushEscapedBasicChar escapeBasicChar
@@ -2248,7 +2211,7 @@ private theorem parseScalarValue_unquoted (fuel pos : Nat) (tok rest : List Char
     (hhead : ∀ c t, tok = c :: t → c ≠ '"' ∧ c ≠ '\'' ∧ c ≠ '[' ∧ c ≠ '{')
     (hcls : Impl.classifyScalar pos tok = .ok v)
     (hstop : IsRenderStop rest) :
-    Impl.parseValueFuel fuel pos (tok ++ rest) = .ok (v, rest, pos + tok.length) := by
+    Impl.parseValueFuel fuel pos (tok ++ rest) = .ok (.leaf v, rest, pos + tok.length) := by
   cases fuel with
   | zero => omega
   | succ f =>
@@ -2261,7 +2224,7 @@ private theorem parseScalarValue_unquoted (fuel pos : Nat) (tok rest : List Char
           let r := Impl.takeUnquotedTokenChars pos (c :: (t ++ rest))
           match Impl.classifyScalar pos r.1 with
           | .error e => .error e
-          | .ok val => .ok (val, r.2.1, r.2.2) :=
+          | .ok val => .ok (.leaf val, r.2.1, r.2.2) :=
         Impl.parseValueFuel.eq_8 pos _ f (fun _ h => h1 (List.cons.inj h).1)
           (fun _ h => h1 (List.cons.inj h).1) (fun _ h => h2 (List.cons.inj h).1)
           (fun _ h => h2 (List.cons.inj h).1) (fun _ h => h3 (List.cons.inj h).1)
@@ -2321,8 +2284,8 @@ private theorem bool_not_delim (b : Bool) : ∀ c ∈ renderValueChars (.bool b)
 private theorem parseValueFuel_render : ∀ (v : TomlValue) (_wf : WellFormedValue v)
       (fuel pos : Nat) (rest : List Char),
       (renderValueChars v).length ≤ fuel → IsRenderStop rest →
-      Impl.parseValueFuel fuel pos (renderValueChars v ++ rest) =
-        .ok (v, rest, pos + (renderValueChars v).length)
+      ∃ node, Impl.parseValueFuel fuel pos (renderValueChars v ++ rest) =
+        .ok (node, rest, pos + (renderValueChars v).length) ∧ Impl.nodeToTomlValue node = v
     | .string s, _, fuel, pos, rest, hfuel, hstop => by
       cases fuel with
       | zero => simp [renderValueChars] at hfuel
@@ -2336,27 +2299,28 @@ private theorem parseValueFuel_render : ∀ (v : TomlValue) (_wf : WellFormedVal
         have hstep : Impl.parseValueFuel (f + 1) pos ('"' :: (escapeBasicChars s.toList ++ '"' :: rest)) =
             match Impl.parseBasicStringBody (pos + 1) [] (escapeBasicChars s.toList ++ '"' :: rest) with
             | .error e => .error e
-            | .ok (str, after, p) => .ok (.string str, after, p) :=
+            | .ok (str, after, p) => .ok (.leaf (.string str), after, p) :=
           Impl.parseValueFuel.eq_3 pos f _ (fun tail h => hne tail h)
+        refine ⟨.leaf (.string s), ?_, by simp [Impl.nodeToTomlValue]⟩
         rw [hstep, parseBasicStringBody_escape (pos + 1) s rest]
         simp only [List.length_cons, List.length_append, List.length_nil]
         rw [show pos + 1 + (escapeBasicChars s.toList).length + 1 =
           pos + ((escapeBasicChars s.toList).length + 1 + 1) by omega]
     | .int n, _, fuel, pos, rest, hfuel, hstop =>
       have hp := parseInt64_renderInt pos n
-      parseScalarValue_unquoted fuel pos _ rest (.int n) (Nat.lt_of_lt_of_le hp.1 hfuel) hp.2.2.1 hp.2.2.2.1 hp.2.2.2.2 hstop
+      ⟨.leaf (.int n), parseScalarValue_unquoted fuel pos _ rest (.int n) (Nat.lt_of_lt_of_le hp.1 hfuel) hp.2.2.1 hp.2.2.2.1 hp.2.2.2.2 hstop, by simp [Impl.nodeToTomlValue]⟩
     | .float f, _, fuel, pos, rest, hfuel, hstop =>
       have hp := parseFloat_renderFloat pos f
-      parseScalarValue_unquoted fuel pos _ rest (.float f) (Nat.lt_of_lt_of_le hp.1 hfuel) hp.2.2.1 hp.2.2.2.1 hp.2.2.2.2 hstop
+      ⟨.leaf (.float f), parseScalarValue_unquoted fuel pos _ rest (.float f) (Nat.lt_of_lt_of_le hp.1 hfuel) hp.2.2.1 hp.2.2.2.1 hp.2.2.2.2 hstop, by simp [Impl.nodeToTomlValue]⟩
     | .bool b, _, fuel, pos, rest, hfuel, hstop =>
-      parseScalarValue_unquoted fuel pos _ rest (.bool b)
+      ⟨.leaf (.bool b), parseScalarValue_unquoted fuel pos _ rest (.bool b)
         (by cases b <;> simp [renderValueChars] at hfuel <;> omega)
         (bool_not_delim b)
         (fun _ _ h => by cases b <;> cases h <;> decide)
-        (by cases b <;> rfl) hstop
+        (by cases b <;> rfl) hstop, by simp [Impl.nodeToTomlValue]⟩
     | .localDate d, hd, fuel, pos, rest, hfuel, hstop =>
       have hcls := by simpa using parseDateTime_of_date pos d [] hd
-      parseScalarValue_unquoted fuel pos (Impl.renderDateChars d) rest (.localDate d)
+      ⟨.leaf (.localDate d), parseScalarValue_unquoted fuel pos (Impl.renderDateChars d) rest (.localDate d)
         (by simp [renderValueChars, Impl.renderDateChars, Impl.pad4Chars] at hfuel; omega)
         (renderDateChars_props d).2
         (fun _ _ h => by
@@ -2365,13 +2329,13 @@ private theorem parseValueFuel_render : ∀ (v : TomlValue) (_wf : WellFormedVal
           rw [← hc]
           have htn := digitChar_toNat (show d.year.toNat / 1000 % 10 < 10 by omega)
           exact not_open_of_range (Or.inl (by omega)))
-        hcls hstop
+        hcls hstop, by simp [Impl.nodeToTomlValue]⟩
     | .localDateTime dt, ⟨hd, ht⟩, fuel, pos, rest, hfuel, hstop => by
       have hcls := parseDateTime_of_date pos dt.date ('T' :: Impl.renderTimeChars dt.time) hd
       have htm := (parseTimePart_renderTime pos dt.time ht [] (fun _ _ h => by cases h)).2
       rw [List.append_nil] at htm
       simp only [beq_self_eq_true, Bool.true_or, ↓reduceIte, htm] at hcls
-      exact parseScalarValue_unquoted fuel pos _ rest (.localDateTime dt)
+      exact ⟨.leaf (.localDateTime dt), parseScalarValue_unquoted fuel pos _ rest (.localDateTime dt)
         (by simp [renderValueChars, Impl.renderDateChars, Impl.pad4Chars] at hfuel; omega)
         (fun c hc => by
           rcases List.mem_append.mp hc with h1 | h2
@@ -2383,7 +2347,7 @@ private theorem parseValueFuel_render : ∀ (v : TomlValue) (_wf : WellFormedVal
           rw [← hc]
           have htn := digitChar_toNat (show dt.date.year.toNat / 1000 % 10 < 10 by omega)
           exact not_open_of_range (Or.inl (by omega)))
-        hcls hstop
+        hcls hstop, by simp [Impl.nodeToTomlValue]⟩
     | .offsetDateTime dt, ⟨hd, ht, ho⟩, fuel, pos, rest, hfuel, hstop => by
       have hop := renderOffsetChars_props dt.offset
       have hcls := parseDateTime_of_date pos dt.dateTime.date
@@ -2397,7 +2361,7 @@ private theorem parseValueFuel_render : ∀ (v : TomlValue) (_wf : WellFormedVal
       have hcls' : Impl.classifyScalar pos (renderValueChars (TomlValue.offsetDateTime dt)) =
           .ok (.offsetDateTime dt) := by
         simpa [renderValueChars, List.append_assoc] using hcls
-      exact parseScalarValue_unquoted fuel pos _ rest (.offsetDateTime dt)
+      exact ⟨.leaf (.offsetDateTime dt), parseScalarValue_unquoted fuel pos _ rest (.offsetDateTime dt)
         (by simp [renderValueChars, Impl.renderDateChars, Impl.pad4Chars] at hfuel; omega)
         (fun c hc => by
           simp only [renderValueChars, List.mem_append, List.mem_cons] at hc
@@ -2412,7 +2376,7 @@ private theorem parseValueFuel_render : ∀ (v : TomlValue) (_wf : WellFormedVal
           rw [← hc]
           have htn := digitChar_toNat (show dt.dateTime.date.year.toNat / 1000 % 10 < 10 by omega)
           exact not_open_of_range (Or.inl (by omega)))
-        hcls' hstop
+        hcls' hstop, by simp [Impl.nodeToTomlValue]⟩
     | .localTime t, ht, fuel, pos, rest, hfuel, hstop => by
       have ⟨hpref, htm⟩ := parseTimePart_renderTime pos t ht [] (fun _ _ h => by cases h)
       rw [List.append_nil] at hpref htm
@@ -2430,7 +2394,7 @@ private theorem parseValueFuel_render : ∀ (v : TomlValue) (_wf : WellFormedVal
       have hcls : Impl.classifyScalar pos (Impl.renderTimeChars t) = .ok (.localTime t) := by
         rw [Impl.classifyScalar.eq_4 pos _ hne0 hnt hnf]
         simp only [Impl.parseDateTimeChars, hnd, hpref, htm, Bool.false_eq_true, ↓reduceIte]
-      exact parseScalarValue_unquoted fuel pos _ rest (.localTime t)
+      exact ⟨.leaf (.localTime t), parseScalarValue_unquoted fuel pos _ rest (.localTime t)
         (by simp [renderValueChars, Impl.renderTimeChars, Impl.pad2Chars] at hfuel; omega)
         (renderTimeChars_props t).2
         (fun _ _ h => by
@@ -2438,11 +2402,12 @@ private theorem parseValueFuel_render : ∀ (v : TomlValue) (_wf : WellFormedVal
           have hc := (List.cons.inj h).1
           rw [← hc]
           exact not_open_of_range (Or.inl (by omega)))
-        hcls hstop
+        hcls hstop, by simp [Impl.nodeToTomlValue]⟩
     | .array items, hwf, fuel, pos, rest, hfuel, _ => by
       cases fuel with
       | zero => simp [renderValueChars] at hfuel
       | succ f =>
+        refine ⟨.leaf (.array items), ?_, by simp [Impl.nodeToTomlValue]⟩
         simp only [renderValueChars, List.cons_append, List.append_assoc,
           Impl.parseValueFuel]
         have h := parseArrayFuel_render items.toList hwf f (pos + 1) [] rest
@@ -2456,7 +2421,7 @@ private theorem parseValueFuel_render : ∀ (v : TomlValue) (_wf : WellFormedVal
         | nil =>
           have hempty : entries = #[] := by cases entries; simp at hlist; subst hlist; rfl
           subst hempty
-          rfl
+          exact ⟨.table .inline [] ∅, rfl, by simp [Impl.nodeToTomlValue, Impl.collectTableEntries]⟩
         | cons kv more =>
           have hne : (renderValueChars.renderInlineEntriesChars (kv :: more)).isEmpty = false :=
             List.isEmpty_eq_false_iff.mpr renderInlineEntriesChars_ne_nil
@@ -2481,14 +2446,17 @@ private theorem parseValueFuel_render : ∀ (v : TomlValue) (_wf : WellFormedVal
               simp only [renderValueChars, hlist, hne, Bool.false_eq_true, ↓reduceIte,
                 List.length_cons, List.length_append] at hfuel
               omega
-            rw [parseInlineTableFuel_render (kv :: more) hdist hwf f (pos + 1 + 1) Impl.emptyTable rest
-              (by simp) tableWf_empty hlen (by simp [Impl.emptyTable])]
+            obtain ⟨nextEntries, hparse, hentries⟩ := parseInlineTableFuel_render (kv :: more) hdist hwf f
+              (pos + 1 + 1) Impl.emptyTable rest (by simp) tableWf_empty hlen (by simp [Impl.emptyTable])
             have hent : (kv :: more).toArray = entries := by rw [← hlist, Array.toArray_toList]
-            rw [show Impl.entriesToTomlList Impl.emptyTable.1 Impl.emptyTable.2 = [] by rfl,
-              List.nil_append, hent]
-            congr 1; congr 1; congr 1
-            simp only [List.length_cons, List.length_append, List.length_nil]
-            omega
+            refine ⟨.table .inline nextEntries.1 nextEntries.2, ?_, ?_⟩
+            · rw [hparse]
+              congr 1; congr 1; congr 1
+              simp only [List.length_cons, List.length_append, List.length_nil]
+              omega
+            · rw [show Impl.entriesToTomlList Impl.emptyTable.1 Impl.emptyTable.2 = [] by rfl,
+                List.nil_append] at hentries
+              rw [Impl.nodeToTomlValue, ← Impl.entriesToTomlList, hentries, hent]
 termination_by _ _ fuel _ _ _ _ => fuel
 
 where
@@ -2496,7 +2464,7 @@ where
       (fuel pos : Nat) (revAcc : List TomlValue) (rest : List Char),
       (renderValueChars.renderArrayItemsChars vs).length < fuel →
       Impl.parseValueFuel.parseArrayFuel fuel pos (renderValueChars.renderArrayItemsChars vs ++ ']' :: rest) revAcc =
-        .ok (.array (revAcc.reverse ++ vs).toArray, rest, pos + (renderValueChars.renderArrayItemsChars vs).length + 1)
+        .ok (.leaf (.array (revAcc.reverse ++ vs).toArray), rest, pos + (renderValueChars.renderArrayItemsChars vs).length + 1)
     | [], _, fuel, pos, revAcc, rest, hfuel => by
       cases fuel with
       | zero => omega
@@ -2511,17 +2479,20 @@ where
         have hstep : Impl.parseValueFuel.parseArrayFuel (f + 1) pos (renderValueChars v ++ ']' :: rest) revAcc =
             match Impl.parseValueFuel f pos (renderValueChars v ++ ']' :: rest) with
             | .error e => .error e
-            | .ok (val, r1, p2) =>
+            | .ok (node, r1, p2) =>
               match Impl.skipTriviaNewlines p2 r1 with
-              | (',' :: afterComma, p3) => Impl.parseValueFuel.parseArrayFuel f (p3 + 1) afterComma (val :: revAcc)
-              | (']' :: afterClose, p3) => .ok (.array (val :: revAcc).reverse.toArray, afterClose, p3 + 1)
+              | (',' :: afterComma, p3) => Impl.parseValueFuel.parseArrayFuel f (p3 + 1) afterComma (Impl.nodeToTomlValue node :: revAcc)
+              | (']' :: afterClose, p3) => .ok (.leaf (.array (Impl.nodeToTomlValue node :: revAcc).reverse.toArray), afterClose, p3 + 1)
               | (_, p3) => .error (Impl.mkErr .parseError p3) := by
           rw [Impl.parseValueFuel.parseArrayFuel, hct, List.cons_append, skipTriviaNewlines_head hws hn hr hh]
           split
           · next heq => exact absurd (List.cons.inj (Prod.mk.inj heq).1).1 hnb
           · next heq => exact absurd (Prod.mk.inj heq).1 (by intro h; cases h)
           · next heq => rcases Prod.mk.inj heq with ⟨rfl, rfl⟩; rfl
-        rw [hstep, parseValueFuel_render v hv f pos (']' :: rest) (by omega) trivial]
+        obtain ⟨node, hparse, hval⟩ := parseValueFuel_render v hv f pos (']' :: rest) (by omega) trivial
+        rw [hstep, hparse]
+        dsimp only
+        rw [hval]
         simp [Impl.skipTriviaNewlines, Impl.skipTriviaNewlinesAux, Impl.isHorizWs, Nat.add_assoc]
     | v :: v2 :: vs, ⟨hv, hrestWf⟩, fuel, pos, revAcc, rest, hfuel => by
       cases fuel with
@@ -2534,10 +2505,10 @@ where
         have hstep : Impl.parseValueFuel.parseArrayFuel (f + 1) pos (renderValueChars v ++ afterV) revAcc =
             match Impl.parseValueFuel f pos (renderValueChars v ++ afterV) with
             | .error e => .error e
-            | .ok (val, r1, p2) =>
+            | .ok (node, r1, p2) =>
               match Impl.skipTriviaNewlines p2 r1 with
-              | (',' :: afterComma, p3) => Impl.parseValueFuel.parseArrayFuel f (p3 + 1) afterComma (val :: revAcc)
-              | (']' :: afterClose, p3) => .ok (.array (val :: revAcc).reverse.toArray, afterClose, p3 + 1)
+              | (',' :: afterComma, p3) => Impl.parseValueFuel.parseArrayFuel f (p3 + 1) afterComma (Impl.nodeToTomlValue node :: revAcc)
+              | (']' :: afterClose, p3) => .ok (.leaf (.array (Impl.nodeToTomlValue node :: revAcc).reverse.toArray), afterClose, p3 + 1)
               | (_, p3) => .error (Impl.mkErr .parseError p3) := by
           rw [Impl.parseValueFuel.parseArrayFuel, hct, List.cons_append, skipTriviaNewlines_head hws hn hr hh]
           split
@@ -2545,8 +2516,10 @@ where
           · next heq => exact absurd (Prod.mk.inj heq).1 (by intro h; cases h)
           · next heq => rcases Prod.mk.inj heq with ⟨rfl, rfl⟩; rfl
         change Impl.parseValueFuel.parseArrayFuel (f + 1) pos (renderValueChars v ++ afterV) revAcc = _
-        rw [hstep, parseValueFuel_render v hv f pos afterV (by omega) trivial]
+        obtain ⟨node, hparse, hval⟩ := parseValueFuel_render v hv f pos afterV (by omega) trivial
+        rw [hstep, hparse]
         dsimp only
+        rw [hval]
         rw [show Impl.skipTriviaNewlines (pos + (renderValueChars v).length) afterV =
             (afterV, pos + (renderValueChars v).length) by
           simp [afterV, Impl.skipTriviaNewlines, Impl.skipTriviaNewlinesAux, Impl.isHorizWs]]
@@ -2571,9 +2544,11 @@ where
       TableWf acc.1 acc.2 →
       (renderValueChars.renderInlineEntriesChars kvs).length ≤ fuel →
       (∀ k ∈ kvs.map Prod.fst, k ∉ acc.1) →
-      Impl.parseValueFuel.parseInlineTableFuel fuel pos (renderValueChars.renderInlineEntriesChars kvs ++ ' ' :: '}' :: rest) acc =
-        .ok (.table (Impl.entriesToTomlList acc.1 acc.2 ++ kvs).toArray, rest,
-          pos + (renderValueChars.renderInlineEntriesChars kvs).length + 2)
+      ∃ nextEntries : Impl.TableEntries,
+        Impl.parseValueFuel.parseInlineTableFuel fuel pos (renderValueChars.renderInlineEntriesChars kvs ++ ' ' :: '}' :: rest) acc =
+          .ok (.table .inline nextEntries.1 nextEntries.2, rest,
+            pos + (renderValueChars.renderInlineEntriesChars kvs).length + 2) ∧
+          Impl.entriesToTomlList nextEntries.1 nextEntries.2 = Impl.entriesToTomlList acc.1 acc.2 ++ kvs
     | [], _, _, _, _, _, _, hne, _, _, _ => absurd rfl hne
     | [(k, v)], _, ⟨hv, _⟩, fuel, pos, (revKeys, values), rest, _, hacc, hfuel, hfresh => by
       cases fuel with
@@ -2585,7 +2560,6 @@ where
         have hfk : values.get? k = none := tableWf_get?_none hacc hfmem
         simp only [renderValueChars.renderInlineEntriesChars, List.append_assoc, List.cons_append, List.length_append,
           List.length_cons] at hfuel ⊢
-        rw [Impl.parseValueFuel.parseInlineTableFuel]
         have hskK : Impl.skipHorizWs pos (renderKeyChars k ++ ' ' :: '=' :: ' ' :: (renderValueChars v ++ ' ' :: '}' :: rest)) =
             (renderKeyChars k ++ ' ' :: '=' :: ' ' :: (renderValueChars v ++ ' ' :: '}' :: rest), pos) := by
           rw [hkc, List.cons_append]; simp [Impl.skipHorizWs, hkws]
@@ -2603,14 +2577,17 @@ where
         have hskEnd : Impl.skipHorizWs (pos + (renderKeyChars k).length + 1 + 1 + 1 + (renderValueChars v).length)
             (' ' :: '}' :: rest) =
             ('}' :: rest, pos + (renderKeyChars k).length + 1 + 1 + 1 + (renderValueChars v).length + 1) := rfl
-        dsimp only
-        rw [hskK, parseDottedKey_renderKey]
-        simp only [hskEq, hskSp]
-        rw [parseValueFuel_render v hv f _ (' ' :: '}' :: rest) (by omega) trivial]
-        simp only [Impl.insertDottedEntries, hfk, hskEnd]
-        rw [entriesToTomlGo_cons_insertFresh revKeys values k (Impl.valueToInlineNode v) hacc.1 hfmem,
-          nodeToTomlValue_inline v hv]
-        congr 1; congr 1; congr 1; omega
+        obtain ⟨node, hparse, hval⟩ := parseValueFuel_render v hv f
+          (pos + (renderKeyChars k).length + 1 + 1 + 1) (' ' :: '}' :: rest) (by omega) trivial
+        refine ⟨(k :: revKeys, values.insert k node), ?_, ?_⟩
+        · rw [Impl.parseValueFuel.parseInlineTableFuel]
+          dsimp only
+          rw [hskK, parseDottedKey_renderKey]
+          simp only [hskEq, hskSp]
+          rw [hparse]
+          simp only [Impl.insertDottedEntries, hfk, hskEnd]
+          congr 1; congr 1; congr 1; omega
+        · rw [entriesToTomlGo_cons_insertFresh revKeys values k node hacc.1 hfmem, hval]
     | (k, v) :: kv2 :: more, hdist, ⟨hv, hrestWf⟩, fuel, pos, (revKeys, values), rest, _, hacc, hfuel, hfresh => by
       cases fuel with
       | zero => simp [renderValueChars.renderInlineEntriesChars] at hfuel
@@ -2623,7 +2600,6 @@ where
         simp only [DistinctKeys, List.map_cons, List.nodup_cons] at hdist
         simp only [renderValueChars.renderInlineEntriesChars, List.append_assoc, List.cons_append, List.length_append,
           List.length_cons] at hfuel ⊢
-        rw [Impl.parseValueFuel.parseInlineTableFuel]
         let tailAll := ',' :: ' ' :: (renderValueChars.renderInlineEntriesChars (kv2 :: more) ++ ' ' :: '}' :: rest)
         have hskK : Impl.skipHorizWs pos (renderKeyChars k ++ ' ' :: '=' :: ' ' :: (renderValueChars v ++ tailAll)) =
             (renderKeyChars k ++ ' ' :: '=' :: ' ' :: (renderValueChars v ++ tailAll), pos) := by
@@ -2651,31 +2627,36 @@ where
         have hskAfterCom : Impl.skipHorizWs (pos + (renderKeyChars k).length + 1 + 1 + 1 + (renderValueChars v).length + 1)
             (' ' :: (renderValueChars.renderInlineEntriesChars (kv2 :: more) ++ ' ' :: '}' :: rest)) =
             (kc2 :: tail2, pos + (renderKeyChars k).length + 1 + 1 + 1 + (renderValueChars v).length + 1 + 1) := hsk2
-        dsimp only
-        rw [hskK, parseDottedKey_renderKey]
-        simp only [hskEq, hskSp]
-        rw [parseValueFuel_render v hv f _ tailAll (by omega) trivial]
-        simp only [Impl.insertDottedEntries, hfk, hskCom]
-        dsimp only [tailAll]
-        simp only [hskAfterCom]
-        split
-        · next heq => cases heq; exact absurd rfl hknb2
-        · next heq =>
-          cases heq
-          rw [← hhd2Eq]
-          have hacc2 := tableWf_insertFresh (v := Impl.valueToInlineNode v) hacc hfk
-          have hfresh2 : ∀ k' ∈ (kv2 :: more).map Prod.fst, k' ∉ k :: revKeys := by
-            intro k' hk' hmem
-            rcases List.mem_cons.mp hmem with rfl | ha
-            · exact hdist.1 hk'
-            · exact hfresh k' (List.mem_cons_of_mem _ hk') ha
-          rw [parseInlineTableFuel_render (kv2 :: more) (List.nodup_cons.mpr hdist.2) hrestWf f
-            (pos + (renderKeyChars k).length + 1 + 1 + 1 + (renderValueChars v).length + 1 + 1)
-            (k :: revKeys, values.insert k (Impl.valueToInlineNode v))
-            rest (by simp) hacc2 (by omega) hfresh2]
-          rw [entriesToTomlGo_cons_insertFresh revKeys values k (Impl.valueToInlineNode v) hacc.1 hfmem,
-            nodeToTomlValue_inline v hv, List.append_assoc]
-          congr 1; congr 1; congr 1; omega
+        obtain ⟨node, hparse, hval⟩ := parseValueFuel_render v hv f
+          (pos + (renderKeyChars k).length + 1 + 1 + 1) tailAll (by omega) trivial
+        have hacc2 := tableWf_insertFresh (v := node) hacc hfk
+        have hfresh2 : ∀ k' ∈ (kv2 :: more).map Prod.fst, k' ∉ k :: revKeys := by
+          intro k' hk' hmem
+          rcases List.mem_cons.mp hmem with rfl | ha
+          · exact hdist.1 hk'
+          · exact hfresh k' (List.mem_cons_of_mem _ hk') ha
+        obtain ⟨nextEntries, hrestParse, hrestEnt⟩ := parseInlineTableFuel_render (kv2 :: more)
+          (List.nodup_cons.mpr hdist.2) hrestWf f
+          (pos + (renderKeyChars k).length + 1 + 1 + 1 + (renderValueChars v).length + 1 + 1)
+          (k :: revKeys, values.insert k node) rest (by simp) hacc2 (by omega) hfresh2
+        refine ⟨nextEntries, ?_, ?_⟩
+        · rw [Impl.parseValueFuel.parseInlineTableFuel]
+          dsimp only
+          rw [hskK, parseDottedKey_renderKey]
+          simp only [hskEq, hskSp]
+          rw [hparse]
+          simp only [Impl.insertDottedEntries, hfk, hskCom]
+          dsimp only [tailAll]
+          simp only [hskAfterCom]
+          split
+          · next heq => cases heq; exact absurd rfl hknb2
+          · next heq =>
+            cases heq
+            rw [← hhd2Eq, hrestParse]
+            congr 1; congr 1; congr 1; omega
+        · rw [hrestEnt, entriesToTomlGo_cons_insertFresh revKeys values k node hacc.1 hfmem,
+            hval, List.append_assoc]
+          rfl
   termination_by _ _ _ fuel _ _ _ _ _ _ _ => fuel
 
 private theorem parseDocumentFuel_render (kvs : List (String × TomlValue))
@@ -2690,7 +2671,7 @@ private theorem parseDocumentFuel_render (kvs : List (String × TomlValue))
           Impl.entriesToTomlList root.1 root.2 ++ kvs := by
   induction kvs generalizing fuel pos root with
   | nil =>
-    exact ⟨root, by cases fuel <;> simp [renderDocChars, Impl.parseDocumentFuel, Impl.skipTriviaNewlines, Impl.skipTriviaNewlinesAux], by simp⟩
+    exact ⟨root, by cases fuel <;> simp [renderDocChars, Impl.parseDocumentFuel, Impl.zipToRoot, Impl.skipTriviaNewlines, Impl.skipTriviaNewlinesAux], by simp⟩
   | cons kv rest ih =>
     rcases kv with ⟨k, v⟩
     rcases root with ⟨rk, rv⟩
@@ -2717,13 +2698,13 @@ private theorem parseDocumentFuel_render (kvs : List (String × TomlValue))
               let rp := Impl.skipHorizWs (p2 + 1) r2
               match Impl.parseValueFuel f rp.2 rp.1 with
               | .error e => .error e
-              | .ok (val, r4, p4) =>
+              | .ok (valNode, r4, p4) =>
                 match Impl.consumeStatementEnd p4 r4 with
                 | .error e => .error e
                 | .ok (nextCs, nextPos) =>
-                  match Impl.insertAtActivePath pos (rk, rv) [] relPath (Impl.valueToInlineNode val) with
+                  match Impl.insertDottedEntries pos (rk, rv) relPath valNode with
                   | .error e => .error e
-                  | .ok nextRoot => Impl.parseDocumentFuel f nextPos nextCs [] nextRoot
+                  | .ok nextActive => Impl.parseDocumentFuel f nextPos nextCs [] nextActive
             | (_, p2) => .error (Impl.mkErr .parseError p2) := by
         rw [Impl.parseDocumentFuel, hskL]
         simp only [line, hkc, List.cons_append]
@@ -2737,11 +2718,9 @@ private theorem parseDocumentFuel_render (kvs : List (String × TomlValue))
           (renderValueChars v ++ '\n' :: renderDocChars rest,
             pos + (renderKeyChars k).length + 1 + 1 + 1) := by
         rw [hvc, List.cons_append]; simp [Impl.skipHorizWs, hvws]
-      have hpv : Impl.parseValueFuel f (pos + (renderKeyChars k).length + 1 + 1 + 1)
-          (renderValueChars v ++ '\n' :: renderDocChars rest) =
-          .ok (v, '\n' :: renderDocChars rest,
-            pos + (renderKeyChars k).length + 1 + 1 + 1 + (renderValueChars v).length) :=
-        parseValueFuel_render v hv f _ ('\n' :: renderDocChars rest) (by omega) trivial
+      obtain ⟨valNode, hpv, hvalEq⟩ :=
+        parseValueFuel_render v hv f (pos + (renderKeyChars k).length + 1 + 1 + 1)
+          ('\n' :: renderDocChars rest) (by omega) trivial
       change ∃ res, Impl.parseDocumentFuel (f + 1) pos line [] (rk, rv) = .ok res ∧ _
       rw [hstep]
       dsimp only [line]
@@ -2751,18 +2730,18 @@ private theorem parseDocumentFuel_render (kvs : List (String × TomlValue))
           .ok (renderDocChars rest, pos + (renderKeyChars k).length + 1 + 1 + 1 + (renderValueChars v).length + 1) := rfl
       simp only [Impl.skipHorizWs, Impl.isHorizWs, beq_self_eq_true, Bool.true_or, ↓reduceIte,
         show ('=' == ' ' || '=' == '\t') = false from rfl, Bool.false_eq_true,
-        hskV, hpv, hcs, Impl.insertAtActivePath, Impl.insertDottedEntries, hfk]
-      have hroot2 := tableWf_insertFresh (v := Impl.valueToInlineNode v) hroot hfk
+        hskV, hpv, hcs, Impl.insertDottedEntries, hfk]
+      have hroot2 := tableWf_insertFresh (v := valNode) hroot hfk
       have hfresh2 : ∀ k' ∈ rest.map Prod.fst, k' ∉ k :: rk := by
         intro k' hk' hmem
         rcases List.mem_cons.mp hmem with rfl | ha
         · exact hdist.1 hk'
         · exact hfresh k' (by simp [hk']) ha
       obtain ⟨res, hdoc, hout⟩ := ih hdist.2 hrestWf f _
-        (k :: rk, rv.insert k (Impl.valueToInlineNode v)) hroot2 (by omega) hfresh2
+        (k :: rk, rv.insert k valNode) hroot2 (by omega) hfresh2
       refine ⟨res, hdoc, ?_⟩
-      rw [hout, entriesToTomlGo_cons_insertFresh rk rv k (Impl.valueToInlineNode v) hroot.1 hfmem,
-        nodeToTomlValue_inline v hv, List.append_assoc]
+      rw [hout, entriesToTomlGo_cons_insertFresh rk rv k valNode hroot.1 hfmem,
+        hvalEq, List.append_assoc]
       rfl
 
 /-- Parsing the canonical rendering of any well-formed `TomlTable` recovers it verbatim. -/
@@ -3072,34 +3051,6 @@ where
       exact wfEntries_of_lookup rk _ htbl.2.1 (wfMap_toToml vals himpl)
   termination_by sizeOf xs
 
-private theorem wfNode_of_inline : ∀ v : TomlValue,
-    WellFormedValue v → WellFormedNode (Impl.valueToInlineNode v)
-  | .table t, ⟨hdist, hwf⟩ => by
-    have h := inlineEntriesGo_wf t.toList [] ∅ hdist hwf wfTableEntries_empty (by simp)
-    rw [Impl.valueToInlineNode, WellFormedNode]
-    exact h
-  | .string _, _ | .int _, _ | .float _, _ | .bool _, _ | .offsetDateTime _, _ |
-    .localDateTime _, _ | .localDate _, _ | .localTime _, _ | .array _, _ => by
-    simpa [Impl.valueToInlineNode, WellFormedNode] using ‹WellFormedValue _›
-where
-  inlineEntriesGo_wf : ∀ (xs : List (String × TomlValue))
-      (revKeys : List String) (values : Impl.NodeMap),
-      DistinctKeys xs → WellFormedValue.entries xs →
-      WellFormedTableEntries (revKeys, values) →
-      (∀ k ∈ xs.map Prod.fst, k ∉ revKeys) →
-      WellFormedTableEntries (Impl.valueToInlineNode.inlineEntriesGo xs revKeys values)
-    | [], _, _, _, _, htbl, _ => htbl
-    | (k, v) :: rest, revKeys, values, hdist, ⟨hv, hr⟩, htbl, hfresh => by
-      simp only [DistinctKeys, List.map_cons, List.nodup_cons] at hdist
-      have hnone : values.get? k = none := tableWf_get?_none htbl.1 (hfresh k (by simp))
-      have hnext := wfTableEntries_insertFresh htbl hnone (wfNode_of_inline v hv)
-      have hfresh' : ∀ k' ∈ rest.map Prod.fst, k' ∉ k :: revKeys := by
-        intro k' hk' hm
-        rcases List.mem_cons.mp hm with rfl | htail
-        · exact hdist.1 hk'
-        · exact hfresh k' (List.mem_cons_of_mem _ hk') htail
-      exact inlineEntriesGo_wf rest _ _ hdist.2 hr hnext hfresh'
-
 private theorem digitVal_le_nine {c : Char} (h : Impl.isAsciiDigit c = true) :
     Impl.digitVal c ≤ 9 := by
   simp only [Impl.isAsciiDigit, Bool.and_eq_true, decide_eq_true_eq, Char.le_def,
@@ -3302,15 +3253,21 @@ private theorem insertDottedEntries_wf (errPos : Nat) (tbl : Impl.TableEntries) 
               subst hres
               exact wfTableEntries_replace htbl hg (by rw [WellFormedNode]; exact ih (subK, subV) nextSub hcur hsub)
 
-private theorem applyHeaderLeaf_wf (mode : Impl.HeaderMode) (errPos : Nat)
-    (tbl : Impl.TableEntries) (k : String) (res : Impl.TableEntries)
-    (htbl : WellFormedTableEntries tbl)
-    (hres : Impl.applyHeaderLeaf mode errPos tbl k = .ok res) :
-    WellFormedTableEntries res := by
+private def FramesWf (frames : List Impl.TableFrame) : Prop :=
+  ∀ cur, WellFormedTableEntries cur → WellFormedTableEntries (Impl.zipToRoot cur frames)
+
+private theorem focusHeaderLeaf_wf (mode : Impl.HeaderMode) (errPos : Nat)
+    (tbl : Impl.TableEntries) (frames nextFrames : List Impl.TableFrame) (k : String)
+    (nextActive : Impl.TableEntries)
+    (htbl : WellFormedTableEntries tbl) (hframes : FramesWf frames)
+    (hres : Impl.focusHeaderLeaf mode errPos tbl frames k = .ok (nextFrames, nextActive)) :
+    FramesWf nextFrames ∧ WellFormedTableEntries nextActive := by
   rcases tbl with ⟨rk, vals⟩
-  unfold Impl.applyHeaderLeaf at hres
+  unfold Impl.focusHeaderLeaf at hres
   cases mode <;> cases hg : vals.get? k <;> simp only [hg] at hres
-  · cases hres; exact wfTableEntries_insertFresh htbl hg (by rw [WellFormedNode]; exact wfTableEntries_empty)
+  · cases hres
+    exact ⟨fun cur hcur => hframes _ (wfTableEntries_insertFresh htbl hg (by rw [WellFormedNode]; exact hcur)),
+      wfTableEntries_empty⟩
   · rename_i cur
     have hcur := wfTableEntries_get? htbl hg
     cases cur with
@@ -3318,49 +3275,50 @@ private theorem applyHeaderLeaf_wf (mode : Impl.HeaderMode) (errPos : Nat)
     | table kind subK subV =>
       rw [WellFormedNode] at hcur
       cases kind with
-      | subtableImplicit => cases hres; exact wfTableEntries_replace htbl hg (by rw [WellFormedNode]; exact hcur)
+      | subtableImplicit =>
+        cases hres
+        exact ⟨fun c hc => hframes _ (wfTableEntries_replace htbl hg (by rw [WellFormedNode]; exact hc)), hcur⟩
       | explicit | dotted | inline => cases hres
   · cases hres
-    exact wfTableEntries_insertFresh htbl hg (by
-      rw [WellFormedNode]
-      intro t ht; simp at ht; subst ht; exact wfTableEntries_empty)
+    refine ⟨fun cur hcur => hframes _ (wfTableEntries_insertFresh htbl hg ?_), wfTableEntries_empty⟩
+    rw [WellFormedNode]
+    intro t ht; simp at ht; subst ht; exact hcur
   · rename_i cur
     have hcur := wfTableEntries_get? htbl hg
     cases cur with
     | aot revElems =>
       rw [WellFormedNode] at hcur
       cases hres
-      exact wfTableEntries_replace htbl hg (by
-        rw [WellFormedNode]
-        intro t ht
-        rcases List.mem_cons.mp ht with rfl | hmem
-        · exact wfTableEntries_empty
-        · exact hcur t hmem)
+      refine ⟨fun c hc => hframes _ (wfTableEntries_replace htbl hg ?_), wfTableEntries_empty⟩
+      rw [WellFormedNode]
+      intro t ht
+      rcases List.mem_cons.mp ht with rfl | hmem
+      · exact hc
+      · exact hcur t hmem
     | table kind _ _ => cases kind <;> cases hres
     | leaf _ => cases hres
 
-private theorem applyHeader_wf (mode : Impl.HeaderMode) (errPos : Nat)
-    (tbl : Impl.TableEntries) (path : List String) (res : Impl.TableEntries)
-    (htbl : WellFormedTableEntries tbl)
-    (hres : Impl.applyHeader mode errPos tbl path = .ok res) :
-    WellFormedTableEntries res := by
-  induction path generalizing tbl res with
+private theorem focusHeader_wf (mode : Impl.HeaderMode) (errPos : Nat)
+    (frames nextFrames : List Impl.TableFrame) (tbl nextActive : Impl.TableEntries) (path : List String)
+    (hframes : FramesWf frames) (htbl : WellFormedTableEntries tbl)
+    (hres : Impl.focusHeader mode errPos frames tbl path = .ok (nextFrames, nextActive)) :
+    FramesWf nextFrames ∧ WellFormedTableEntries nextActive := by
+  induction path generalizing frames tbl with
   | nil => cases hres
   | cons k rest ih =>
     cases rest with
-    | nil => exact applyHeaderLeaf_wf mode errPos tbl k res htbl hres
+    | nil => exact focusHeaderLeaf_wf mode errPos tbl frames nextFrames k nextActive htbl hframes hres
     | cons k' rest' =>
       rcases tbl with ⟨rk, vals⟩
-      simp only [Impl.applyHeader] at hres
+      simp only [Impl.focusHeader] at hres
       cases hg : vals.get? k with
       | none =>
         rw [hg] at hres
-        cases hsub : Impl.applyHeader mode errPos Impl.emptyTable (k' :: rest') with
-        | error _ => simp [hsub] at hres
-        | ok sub =>
-          simp only [hsub, Except.ok.injEq] at hres
-          subst hres
-          exact wfTableEntries_insertFresh htbl hg (by rw [WellFormedNode]; exact ih Impl.emptyTable sub wfTableEntries_empty hsub)
+        exact ih _ Impl.emptyTable
+          (fun cur hcur => by
+            simp only [Impl.zipToRoot]
+            exact hframes _ (wfTableEntries_insertFresh htbl hg (by rw [WellFormedNode]; exact hcur)))
+          wfTableEntries_empty hres
       | some cur =>
         rw [hg] at hres
         have hcur := wfTableEntries_get? htbl hg
@@ -3371,121 +3329,75 @@ private theorem applyHeader_wf (mode : Impl.HeaderMode) (errPos : Nat)
           cases kind with
           | inline => cases hres
           | explicit | subtableImplicit | dotted =>
-            cases hsub : Impl.applyHeader mode errPos (subK, subV) (k' :: rest') with
-            | error _ => simp [hsub] at hres
-            | ok nextSub =>
-              simp only [hsub, Except.ok.injEq] at hres
-              subst hres
-              exact wfTableEntries_replace htbl hg (by rw [WellFormedNode]; exact ih (subK, subV) nextSub hcur hsub)
+            exact ih _ (subK, subV)
+              (fun c hc => by
+                simp only [Impl.zipToRoot]
+                exact hframes _ (wfTableEntries_replace htbl hg (by rw [WellFormedNode]; exact hc)))
+              hcur hres
         | aot revElems =>
           rw [WellFormedNode] at hcur
           cases revElems with
           | nil => cases hres
           | cons last older =>
-            cases hsub : Impl.applyHeader mode errPos last (k' :: rest') with
-            | error _ => simp [hsub] at hres
-            | ok updated =>
-              simp only [hsub, Except.ok.injEq] at hres
-              subst hres
-              have hlast := ih last updated (hcur last List.mem_cons_self) hsub
-              exact wfTableEntries_replace htbl hg (by
-                rw [WellFormedNode]
-                intro t ht
-                rcases List.mem_cons.mp ht with rfl | hmem
-                · exact hlast
-                · exact hcur t (List.mem_cons_of_mem _ hmem))
+            exact ih _ last
+              (fun c hc => by
+                simp only [Impl.zipToRoot]
+                exact hframes _ (wfTableEntries_replace htbl hg (by
+                  rw [WellFormedNode]
+                  intro t ht
+                  rcases List.mem_cons.mp ht with rfl | hmem
+                  · exact hc
+                  · exact hcur t (List.mem_cons_of_mem _ hmem))))
+              (hcur last List.mem_cons_self) hres
 
-private theorem insertAtActivePath_wf (errPos : Nat) (tbl : Impl.TableEntries)
-    (activePath relPath : List String) (valNode : Impl.Node) (res : Impl.TableEntries)
-    (htbl : WellFormedTableEntries tbl) (hval : WellFormedNode valNode)
-    (hres : Impl.insertAtActivePath errPos tbl activePath relPath valNode = .ok res) :
-    WellFormedTableEntries res := by
-  induction activePath generalizing tbl res with
-  | nil => exact insertDottedEntries_wf errPos tbl relPath valNode res htbl hval hres
-  | cons k rest ih =>
-    rcases tbl with ⟨rk, vals⟩
-    simp only [Impl.insertAtActivePath] at hres
-    cases hg : vals.get? k with
-    | none => rw [hg] at hres; cases hres
-    | some cur =>
-      rw [hg] at hres
-      have hcur := wfTableEntries_get? htbl hg
-      cases cur with
-      | leaf _ => cases hres
-      | table kind subK subV =>
-        rw [WellFormedNode] at hcur
-        cases hsub : Impl.insertAtActivePath errPos (subK, subV) rest relPath valNode with
-        | error _ => simp [hsub] at hres
-        | ok nextSub =>
-          simp only [hsub, Except.ok.injEq] at hres
-          subst hres
-          exact wfTableEntries_replace htbl hg (by rw [WellFormedNode]; exact ih (subK, subV) nextSub hcur hsub)
-      | aot revElems =>
-        rw [WellFormedNode] at hcur
-        cases revElems with
-        | nil => cases hres
-        | cons last older =>
-          cases hsub : Impl.insertAtActivePath errPos last rest relPath valNode with
-          | error _ => simp [hsub] at hres
-          | ok updated =>
-            simp only [hsub, Except.ok.injEq] at hres
-            subst hres
-            have hlast := ih last updated (hcur last List.mem_cons_self) hsub
-            exact wfTableEntries_replace htbl hg (by
-              rw [WellFormedNode]
-              intro t ht
-              rcases List.mem_cons.mp ht with rfl | hmem
-              · exact hlast
-              · exact hcur t (List.mem_cons_of_mem _ hmem))
-
-private theorem parseValueFuel_wf (fuel pos : Nat) (cs rest : List Char) (p : Nat) (v : TomlValue)
-    (h : Impl.parseValueFuel fuel pos cs = .ok (v, rest, p)) : WellFormedValue v := by
+private theorem parseValueFuel_wf (fuel pos : Nat) (cs rest : List Char) (p : Nat) (n : Impl.Node)
+    (h : Impl.parseValueFuel fuel pos cs = .ok (n, rest, p)) : WellFormedNode n := by
   cases fuel with
   | zero => cases h
   | succ f =>
     unfold Impl.parseValueFuel at h
     split at h
-    · split at h <;> cases h; trivial
-    · split at h <;> cases h; trivial
-    · split at h <;> cases h; trivial
-    · split at h <;> cases h; trivial
-    · exact parseArrayFuel_wf f _ _ [] rest p v trivial h
+    · split at h <;> cases h; rw [WellFormedNode]; trivial
+    · split at h <;> cases h; rw [WellFormedNode]; trivial
+    · split at h <;> cases h; rw [WellFormedNode]; trivial
+    · split at h <;> cases h; rw [WellFormedNode]; trivial
+    · exact parseArrayFuel_wf f _ _ [] rest p n trivial h
     · split at h
-      · cases h; exact ⟨List.nodup_nil, trivial⟩
-      · exact parseInlineTableFuel_wf f _ _ Impl.emptyTable rest p v wfTableEntries_empty h
+      · cases h; rw [WellFormedNode]; exact wfTableEntries_empty
+      · exact parseInlineTableFuel_wf f _ _ Impl.emptyTable rest p n wfTableEntries_empty h
     · dsimp only at h
       split at h
       · cases h
-      · next hcls => cases h; exact classifyScalar_wf hcls
+      · next hcls => cases h; rw [WellFormedNode]; exact classifyScalar_wf hcls
 termination_by fuel
 where
   parseArrayFuel_wf (fuel pos : Nat) (cs : List Char) (revAcc : List TomlValue)
-      (rest : List Char) (p : Nat) (v : TomlValue)
+      (rest : List Char) (p : Nat) (n : Impl.Node)
       (hacc : WellFormedValue.values revAcc)
-      (h : Impl.parseValueFuel.parseArrayFuel fuel pos cs revAcc = .ok (v, rest, p)) :
-      WellFormedValue v := by
+      (h : Impl.parseValueFuel.parseArrayFuel fuel pos cs revAcc = .ok (n, rest, p)) :
+      WellFormedNode n := by
     cases fuel with
     | zero => cases h
     | succ f =>
       unfold Impl.parseValueFuel.parseArrayFuel at h
       split at h
-      · cases h; exact wfValues_reverse hacc
+      · cases h; rw [WellFormedNode]; exact wfValues_reverse hacc
       · cases h
       · split at h
         · cases h
-        · next val r1 p2 hv =>
-          have hvalWf := parseValueFuel_wf f _ _ r1 p2 val hv
+        · next node r1 p2 hv =>
+          have hvalWf := wfNode_toTomlValue node (parseValueFuel_wf f _ _ r1 p2 node hv)
           dsimp only at h
           split at h
-          · exact parseArrayFuel_wf f _ _ (val :: revAcc) rest p v ⟨hvalWf, hacc⟩ h
-          · cases h; exact wfValues_reverse ⟨hvalWf, hacc⟩
+          · exact parseArrayFuel_wf f _ _ (Impl.nodeToTomlValue node :: revAcc) rest p n ⟨hvalWf, hacc⟩ h
+          · cases h; rw [WellFormedNode]; exact wfValues_reverse ⟨hvalWf, hacc⟩
           · cases h
   termination_by fuel
   parseInlineTableFuel_wf (fuel pos : Nat) (cs : List Char) (entries : Impl.TableEntries)
-      (rest : List Char) (p : Nat) (v : TomlValue)
+      (rest : List Char) (p : Nat) (n : Impl.Node)
       (hent : WellFormedTableEntries entries)
-      (h : Impl.parseValueFuel.parseInlineTableFuel fuel pos cs entries = .ok (v, rest, p)) :
-      WellFormedValue v := by
+      (h : Impl.parseValueFuel.parseInlineTableFuel fuel pos cs entries = .ok (n, rest, p)) :
+      WellFormedNode n := by
     cases fuel with
     | zero => cases h
     | succ f =>
@@ -3502,39 +3414,36 @@ where
             · dsimp only at h
               split at h
               · cases h
-              · next val r4 p4 hv =>
-                have hvalWf := parseValueFuel_wf f _ _ r4 p4 val hv
+              · next node r4 p4 hv =>
+                have hvalWf := parseValueFuel_wf f _ _ r4 p4 node hv
                 split at h
                 · cases h
                 · next nextEntries hins =>
-                  have hnextWf := insertDottedEntries_wf _ entries _ _ nextEntries hent (wfNode_of_inline val hvalWf) hins
+                  have hnextWf := insertDottedEntries_wf _ entries _ _ nextEntries hent hvalWf hins
                   split at h
                   · split at h
                     · cases h
-                    · exact parseInlineTableFuel_wf f _ _ nextEntries rest p v hnextWf h
-                  · cases h
-                    exact by
-                      have := wfNode_toTomlValue (.table .inline nextEntries.1 nextEntries.2) (by rw [WellFormedNode]; exact hnextWf)
-                      simpa [Impl.nodeToTomlValue, Impl.entriesToTomlList, WellFormedValue] using this
+                    · exact parseInlineTableFuel_wf f _ _ nextEntries rest p n hnextWf h
+                  · cases h; rw [WellFormedNode]; exact hnextWf
                   · cases h
             · cases h
   termination_by fuel
 
-private theorem parseDocumentFuel_wf (fuel pos : Nat) (cs : List Char) (activePath : List String)
-    (root res : Impl.TableEntries)
-    (hroot : WellFormedTableEntries root)
-    (h : Impl.parseDocumentFuel fuel pos cs activePath root = .ok res) :
+private theorem parseDocumentFuel_wf (fuel pos : Nat) (cs : List Char)
+    (frames : List Impl.TableFrame) (active res : Impl.TableEntries)
+    (hframes : FramesWf frames) (hactive : WellFormedTableEntries active)
+    (h : Impl.parseDocumentFuel fuel pos cs frames active = .ok res) :
     WellFormedTableEntries res := by
-  induction fuel generalizing pos cs activePath root with
+  induction fuel generalizing pos cs frames active with
   | zero =>
     unfold Impl.parseDocumentFuel at h
     split at h
-    · cases h; exact hroot
+    · cases h; exact hframes active hactive
     · cases h
   | succ f ih =>
     unfold Impl.parseDocumentFuel at h
     split at h
-    · cases h; exact hroot
+    · cases h; exact hframes active hactive
     · dsimp only at h
       split at h
       · cases h
@@ -3543,8 +3452,10 @@ private theorem parseDocumentFuel_wf (fuel pos : Nat) (cs : List Char) (activePa
           · cases h
           · split at h
             · cases h
-            · next nextRoot hhdr =>
-              exact ih _ _ _ nextRoot (applyHeader_wf .aot _ root _ nextRoot hroot hhdr) h
+            · next nextFrames nextActive hhdr =>
+              have ⟨hf', ha'⟩ := focusHeader_wf .aot _ [] nextFrames (Impl.zipToRoot active frames)
+                nextActive _ (fun _ hc => hc) (hframes active hactive) hhdr
+              exact ih _ _ nextFrames nextActive hf' ha' h
         · cases h
     · dsimp only at h
       split at h
@@ -3554,8 +3465,10 @@ private theorem parseDocumentFuel_wf (fuel pos : Nat) (cs : List Char) (activePa
           · cases h
           · split at h
             · cases h
-            · next nextRoot hhdr =>
-              exact ih _ _ _ nextRoot (applyHeader_wf .table _ root _ nextRoot hroot hhdr) h
+            · next nextFrames nextActive hhdr =>
+              have ⟨hf', ha'⟩ := focusHeader_wf .table _ [] nextFrames (Impl.zipToRoot active frames)
+                nextActive _ (fun _ hc => hc) (hframes active hactive) hhdr
+              exact ih _ _ nextFrames nextActive hf' ha' h
         · cases h
     · split at h
       · cases h
@@ -3563,15 +3476,15 @@ private theorem parseDocumentFuel_wf (fuel pos : Nat) (cs : List Char) (activePa
         · dsimp only at h
           split at h
           · cases h
-          · next val _ _ hv =>
-            have hvalWf := parseValueFuel_wf f _ _ _ _ val hv
+          · next valNode _ _ hv =>
+            have hvalWf := parseValueFuel_wf f _ _ _ _ valNode hv
             split at h
             · cases h
             · split at h
               · cases h
-              · next nextRoot hins =>
-                exact ih _ _ _ nextRoot
-                  (insertAtActivePath_wf _ root activePath _ _ nextRoot hroot (wfNode_of_inline val hvalWf) hins) h
+              · next nextActive hins =>
+                exact ih _ _ frames nextActive hframes
+                  (insertDottedEntries_wf _ active _ _ nextActive hactive hvalWf hins) h
         · cases h
 
 /-- Every document accepted by `parse` satisfies `WellFormedTable`. -/
@@ -3585,7 +3498,7 @@ theorem parse_wellFormed {input : String} {doc : TomlTable} (h : parse input = .
     · cases h
     · next root hdoc =>
       cases h
-      have hwf := parseDocumentFuel_wf _ 0 input.toList [] Impl.emptyTable root wfTableEntries_empty hdoc
+      have hwf := parseDocumentFuel_wf _ 0 input.toList [] Impl.emptyTable root (fun _ hc => hc) wfTableEntries_empty hdoc
       have := wfNode_toTomlValue (.table .explicit root.1 root.2) (by rw [WellFormedNode]; exact hwf)
       simpa [Impl.nodeToTomlValue, Impl.entriesToTomlList, WellFormedValue, WellFormedTable] using this
 
@@ -3970,12 +3883,12 @@ private theorem errAt_insertDottedEntries (errPos : Nat) (tbl : Impl.TableEntrie
             | error e' => simp only [hsub] at h; cases h; exact ih (subK, subV) hsub
             | ok _ => simp [hsub] at h
 
-private theorem errAt_applyHeaderLeaf (mode : Impl.HeaderMode) (errPos : Nat)
-    (tbl : Impl.TableEntries) (k : String) (e : TomlError)
-    (h : Impl.applyHeaderLeaf mode errPos tbl k = .error e) :
+private theorem errAt_focusHeaderLeaf (mode : Impl.HeaderMode) (errPos : Nat)
+    (tbl : Impl.TableEntries) (frames : List Impl.TableFrame) (k : String) (e : TomlError)
+    (h : Impl.focusHeaderLeaf mode errPos tbl frames k = .error e) :
     e.offset = errPos ∧ e.kind ≠ .invalidControl := by
   rcases tbl with ⟨rk, vals⟩
-  unfold Impl.applyHeaderLeaf at h
+  unfold Impl.focusHeaderLeaf at h
   cases mode <;> cases hg : vals.get? k <;> simp only [hg] at h
   · cases h
   · rename_i cur
@@ -3989,24 +3902,22 @@ private theorem errAt_applyHeaderLeaf (mode : Impl.HeaderMode) (errPos : Nat)
     | leaf _ => exact errAt_mk h (by decide)
     | table kind _ _ => cases kind <;> exact errAt_mk h (by decide)
 
-private theorem errAt_applyHeader (mode : Impl.HeaderMode) (errPos : Nat)
-    (tbl : Impl.TableEntries) (path : List String) (e : TomlError)
-    (h : Impl.applyHeader mode errPos tbl path = .error e) :
+private theorem errAt_focusHeader (mode : Impl.HeaderMode) (errPos : Nat)
+    (frames : List Impl.TableFrame) (tbl : Impl.TableEntries) (path : List String) (e : TomlError)
+    (h : Impl.focusHeader mode errPos frames tbl path = .error e) :
     e.offset = errPos ∧ e.kind ≠ .invalidControl := by
-  induction path generalizing tbl with
+  induction path generalizing frames tbl with
   | nil => exact errAt_mk h (by decide)
   | cons k rest ih =>
     cases rest with
-    | nil => exact errAt_applyHeaderLeaf mode errPos tbl k e h
+    | nil => exact errAt_focusHeaderLeaf mode errPos tbl frames k e h
     | cons k' rest' =>
       rcases tbl with ⟨rk, vals⟩
-      simp only [Impl.applyHeader] at h
+      simp only [Impl.focusHeader] at h
       cases hg : vals.get? k with
       | none =>
         rw [hg] at h
-        cases hsub : Impl.applyHeader mode errPos Impl.emptyTable (k' :: rest') with
-        | error e' => rw [hsub] at h; cases h; exact ih Impl.emptyTable hsub
-        | ok _ => rw [hsub] at h; cases h
+        exact ih _ Impl.emptyTable h
       | some cur =>
         rw [hg] at h
         cases cur with
@@ -4014,48 +3925,11 @@ private theorem errAt_applyHeader (mode : Impl.HeaderMode) (errPos : Nat)
         | table kind subK subV =>
           cases kind with
           | inline => exact errAt_mk h (by decide)
-          | explicit | subtableImplicit | dotted =>
-            dsimp only at h
-            cases hsub : Impl.applyHeader mode errPos (subK, subV) (k' :: rest') with
-            | error e' => simp only [hsub] at h; cases h; exact ih (subK, subV) hsub
-            | ok _ => simp [hsub] at h
+          | explicit | subtableImplicit | dotted => exact ih _ (subK, subV) h
         | aot revElems =>
           cases revElems with
           | nil => exact errAt_mk h (by decide)
-          | cons last _ =>
-            dsimp only at h
-            cases hsub : Impl.applyHeader mode errPos last (k' :: rest') with
-            | error e' => simp only [hsub] at h; cases h; exact ih last hsub
-            | ok _ => simp [hsub] at h
-
-private theorem errAt_insertAtActivePath (errPos : Nat) (tbl : Impl.TableEntries)
-    (activePath relPath : List String) (valNode : Impl.Node) (e : TomlError)
-    (h : Impl.insertAtActivePath errPos tbl activePath relPath valNode = .error e) :
-    e.offset = errPos ∧ e.kind ≠ .invalidControl := by
-  induction activePath generalizing tbl with
-  | nil => exact errAt_insertDottedEntries errPos tbl relPath valNode e h
-  | cons k rest ih =>
-    rcases tbl with ⟨rk, vals⟩
-    simp only [Impl.insertAtActivePath] at h
-    cases hg : vals.get? k with
-    | none => rw [hg] at h; exact errAt_mk h (by decide)
-    | some cur =>
-      rw [hg] at h
-      cases cur with
-      | leaf _ => exact errAt_mk h (by decide)
-      | table kind subK subV =>
-        dsimp only at h
-        cases hsub : Impl.insertAtActivePath errPos (subK, subV) rest relPath valNode with
-        | error e' => simp only [hsub] at h; cases h; exact ih (subK, subV) hsub
-        | ok _ => simp [hsub] at h
-      | aot revElems =>
-        cases revElems with
-        | nil => exact errAt_mk h (by decide)
-        | cons last _ =>
-          dsimp only at h
-          cases hsub : Impl.insertAtActivePath errPos last rest relPath valNode with
-          | error e' => simp only [hsub] at h; cases h; exact ih last hsub
-          | ok _ => simp [hsub] at h
+          | cons last _ => exact ih _ last h
 
 private theorem consumeStatementEnd_pos (pos : Nat) (cs : List Char) :
     (∀ rest p, Impl.consumeStatementEnd pos cs = .ok (rest, p) → p + rest.length = pos + cs.length) ∧
@@ -4203,7 +4077,7 @@ where
               · next afterComma _ heq2 =>
                 rcases Prod.mk.inj heq2 with ⟨rfl, rfl⟩
                 simpa [show p3 + 1 + afterComma.length = pos + cs.length by simp at h1 h3; omega] using
-                  parseArrayFuel_pos f (p3 + 1) afterComma (v :: revAcc)
+                  parseArrayFuel_pos f (p3 + 1) afterComma (Impl.nodeToTomlValue v :: revAcc)
               · next afterClose _ heq2 =>
                 rcases Prod.mk.inj heq2 with ⟨rfl, rfl⟩
                 exact parseResult_ok (by simp at h1 h3 ⊢; omega)
@@ -4248,9 +4122,9 @@ where
                   rcases vr with ⟨v, r4, p4⟩
                   have h5 := hv.1 v r4 p4 hvr
                   dsimp only
-                  cases hins : Impl.insertDottedEntries keyPos entries relPath (Impl.valueToInlineNode v) with
+                  cases hins : Impl.insertDottedEntries keyPos entries relPath v with
                   | error e =>
-                    have := errAt_insertDottedEntries keyPos entries relPath (Impl.valueToInlineNode v) e hins
+                    have := errAt_insertDottedEntries keyPos entries relPath v e hins
                     exact parseResult_of_err ⟨by simp at h1; omega, this.2⟩
                   | ok nextEntries =>
                     have h6 := skipHorizWs_pos p4 r4
@@ -4284,11 +4158,11 @@ where
               exact parseResult_err (by simp at h1 h3; omega) (by decide)
   termination_by fuel
 
-private theorem parseDocumentFuel_err (fuel pos : Nat) (cs : List Char) (activePath : List String)
-    (root : Impl.TableEntries) (e : TomlError)
-    (h : Impl.parseDocumentFuel fuel pos cs activePath root = .error e) :
+private theorem parseDocumentFuel_err (fuel pos : Nat) (cs : List Char)
+    (frames : List Impl.TableFrame) (active : Impl.TableEntries) (e : TomlError)
+    (h : Impl.parseDocumentFuel fuel pos cs frames active = .error e) :
     e.offset ≤ pos + cs.length ∧ e.kind ≠ .invalidControl := by
-  induction fuel generalizing pos cs activePath root with
+  induction fuel generalizing pos cs frames active with
   | zero =>
     have h1 := skipTriviaNewlinesAux_pos false pos cs
     unfold Impl.parseDocumentFuel Impl.skipTriviaNewlines at h
@@ -4339,14 +4213,15 @@ private theorem parseDocumentFuel_err (fuel pos : Nat) (cs : List Char) (activeP
                   rcases csr with ⟨nextCs, nextPos⟩
                   have h6 := (consumeStatementEnd_pos (p2 + 2) r2).1 nextCs nextPos hcs
                   rw [hcs] at h; dsimp only at h
-                  cases hhd : Impl.applyHeader .aot p root path with
+                  cases hhd : Impl.focusHeader .aot p [] (Impl.zipToRoot active frames) path with
                   | error e' =>
                     rw [hhd] at h; cases h
-                    have := errAt_applyHeader .aot p root path e hhd
+                    have := errAt_focusHeader .aot p [] (Impl.zipToRoot active frames) path e hhd
                     simp at h1; exact ⟨by omega, this.2⟩
-                  | ok nextRoot =>
+                  | ok focused =>
+                    rcases focused with ⟨nextFrames, nextActive⟩
                     rw [hhd] at h; dsimp only at h
-                    have := ih nextPos nextCs path nextRoot h
+                    have := ih nextPos nextCs nextFrames nextActive h
                     simp at h1 h2 h4; exact ⟨by omega, this.2⟩
               · next _ _ _ heq2 =>
                 rcases Prod.mk.inj heq2 with ⟨rfl, rfl⟩
@@ -4383,14 +4258,15 @@ private theorem parseDocumentFuel_err (fuel pos : Nat) (cs : List Char) (activeP
                   rcases csr with ⟨nextCs, nextPos⟩
                   have h6 := (consumeStatementEnd_pos (p2 + 1) r2).1 nextCs nextPos hcs
                   rw [hcs] at h; dsimp only at h
-                  cases hhd : Impl.applyHeader .table p root path with
+                  cases hhd : Impl.focusHeader .table p [] (Impl.zipToRoot active frames) path with
                   | error e' =>
                     rw [hhd] at h; cases h
-                    have := errAt_applyHeader .table p root path e hhd
+                    have := errAt_focusHeader .table p [] (Impl.zipToRoot active frames) path e hhd
                     simp at h1; exact ⟨by omega, this.2⟩
-                  | ok nextRoot =>
+                  | ok focused =>
+                    rcases focused with ⟨nextFrames, nextActive⟩
                     rw [hhd] at h; dsimp only at h
-                    have := ih nextPos nextCs path nextRoot h
+                    have := ih nextPos nextCs nextFrames nextActive h
                     simp at h1 h2 h4; exact ⟨by omega, this.2⟩
               · next _ _ _ heq2 =>
                 rcases Prod.mk.inj heq2 with ⟨rfl, rfl⟩
@@ -4437,14 +4313,14 @@ private theorem parseDocumentFuel_err (fuel pos : Nat) (cs : List Char) (activeP
                     rcases csr with ⟨nextCs, nextPos⟩
                     have h7 := h6.1 nextCs nextPos hcs
                     rw [hcs] at h; dsimp only at h
-                    cases hins : Impl.insertAtActivePath p root activePath relPath (Impl.valueToInlineNode val) with
+                    cases hins : Impl.insertDottedEntries p active relPath val with
                     | error e' =>
                       rw [hins] at h; cases h
-                      have := errAt_insertAtActivePath p root activePath relPath (Impl.valueToInlineNode val) e hins
+                      have := errAt_insertDottedEntries p active relPath val e hins
                       simp at h1; exact ⟨by omega, this.2⟩
-                    | ok nextRoot =>
+                    | ok nextActive =>
                       rw [hins] at h; dsimp only at h
-                      have := ih nextPos nextCs activePath nextRoot h
+                      have := ih nextPos nextCs frames nextActive h
                       simp at h1 h3 h4; exact ⟨by omega, this.2⟩
             · next _ _ _ heq2 =>
               rcases Prod.mk.inj heq2 with ⟨rfl, rfl⟩
@@ -4535,7 +4411,7 @@ private theorem containsInvalidControl_of_checkControl (pos : Nat) (cs : List Ch
     · exact ⟨c :: pfx, sfx, Or.inr ⟨rfl, hn⟩⟩
 
 /-- `parse` returns `.invalidControl` at `offset` if and only if `Impl.checkControl` does. -/
-theorem parse_eq_invalidControl_iff (input : String) (offset : Nat) :
+private theorem parse_eq_invalidControl_iff (input : String) (offset : Nat) :
     parse input = .error { kind := .invalidControl, offset } ↔
       Impl.checkControl 0 input.toList = some { kind := .invalidControl, offset } := by
   unfold parse Impl.parse
