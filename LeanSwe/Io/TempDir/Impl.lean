@@ -67,9 +67,6 @@ def resolveRoot (root? tmpDir? : Option ByteArray) : ByteArray :=
 def joinPath (dir name : ByteArray) : ByteArray :=
   if dir == rootPath then dir ++ name else dir.push slashByte ++ name
 
-def maxTreeDepth (pathSize : Nat) : Nat :=
-  (pathLimit - 1 - pathSize) / 2 + 1
-
 private def hexDigit (n : UInt8) : UInt8 :=
   if n < 10 then 0x30 + n else 0x61 + (n - 10)
 
