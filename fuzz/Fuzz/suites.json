@@ -5,6 +5,7 @@
     "envvars": {},
     "fs": {},
     "process": {},
+    "processsandbox": {},
     "random": {},
     "slotpool": {},
     "stdio": {},
