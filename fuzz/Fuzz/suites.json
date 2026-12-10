@@ -4,6 +4,7 @@
     "compress": {},
     "envvars": {},
     "fs": {},
+    "git": {},
     "process": {},
     "random": {},
     "slotpool": {},
