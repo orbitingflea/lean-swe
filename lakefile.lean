@@ -74,3 +74,10 @@ target stdio.o pkg : System.FilePath :=
 @[default_target]
 extern_lib libleanswe_stdio pkg := do
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_stdio") #[← stdio.o.fetch]
+
+target tempdir.o pkg : System.FilePath :=
+  buildCObj pkg "tempdir.o" (pkg.dir / "LeanSwe" / "Io" / "TempDir" / "tempdir.c")
+
+@[default_target]
+extern_lib libleanswe_tempdir pkg := do
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_tempdir") #[← tempdir.o.fetch]

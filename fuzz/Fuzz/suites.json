@@ -5,6 +5,7 @@
     "fs": {},
     "process": {},
     "random": {},
-    "stdio": {}
+    "stdio": {},
+    "tempdir": {}
   }
 }
