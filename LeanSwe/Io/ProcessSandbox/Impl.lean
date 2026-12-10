@@ -255,7 +255,8 @@ def mkProbeRequest (presetArgs : List ByteArray) : RunSpec :=
     maxOutputBytes := some probeMaxOutputBytes
     timeoutMs := some probeTimeoutMs }
 
-private def addAncestorPins (seen : Std.HashSet (List ByteArray)) (acc : List ValidMount)
+private def addAncestorPins (mkMount : ByteArray → ByteArray → SandboxMount)
+    (seen : Std.HashSet (List ByteArray)) (acc : List ValidMount)
     (hostBase boxBase : List ByteArray) :
     List ByteArray → Std.HashSet (List ByteArray) × List ValidMount
   | [] | [_] => (seen, acc)
@@ -267,15 +268,16 @@ private def addAncestorPins (seen : Std.HashSet (List ByteArray)) (acc : List Va
         (seen, acc)
       else
         let pin : ValidMount := {
-          mount := .readWrite (formatAbsSegs nextHost) (formatAbsSegs nextBox)
+          mount := mkMount (formatAbsSegs nextHost) (formatAbsSegs nextBox)
           hostSegs? := some nextHost
           boxSegs := nextBox
         }
         (seen.insert nextBox, pin :: acc)
-    addAncestorPins seen' acc' nextHost nextBox rest
+    addAncestorPins mkMount seen' acc' nextHost nextBox rest
 
--- Bind each intermediate directory strictly under a writable host mount onto itself so Linux
--- rejects guest renames or removals (`EBUSY`) that would relocate a deeper nested mount.
+-- Bind each intermediate directory strictly under a host-backed mount onto itself matching the
+-- parent's access mode so Linux rejects renames or removals (`EBUSY`), including via overlapping
+-- writable aliases, that would relocate a deeper nested mount.
 private def withPinnedAncestors (sorted : List ValidMount) : List ValidMount :=
   let initSeen := sorted.foldl (init := ({} : Std.HashSet (List ByteArray)))
     fun s m => s.insert m.boxSegs
@@ -283,9 +285,12 @@ private def withPinnedAncestors (sorted : List ValidMount) : List ValidMount :=
     fun (seen, acc) m =>
       match deepestProperAncestor sorted m.boxSegs with
       | some parent =>
+        let rel := m.boxSegs.drop parent.boxSegs.length
         match parent.mount, parent.hostSegs? with
         | .readWrite _ _, some phpSegs =>
-          addAncestorPins seen acc phpSegs parent.boxSegs (m.boxSegs.drop parent.boxSegs.length)
+          addAncestorPins .readWrite seen acc phpSegs parent.boxSegs rel
+        | .readOnly _ _, some phpSegs =>
+          addAncestorPins .readOnly seen acc phpSegs parent.boxSegs rel
         | _, _ => (seen, acc)
       | none => (seen, acc)
   if pinsRev.isEmpty then sorted
