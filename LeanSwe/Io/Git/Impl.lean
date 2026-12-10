@@ -576,6 +576,17 @@ private def startsWithAsciiLower (haystack needle : ByteArray) : Bool :=
 private def endsWithAsciiLower (haystack needle : ByteArray) : Bool :=
   needle.size ≤ haystack.size && matchesAtAsciiLower haystack needle (haystack.size - needle.size)
 
+private def equalsAsciiLower (a b : ByteArray) : Bool :=
+  a.size == b.size && startsWithAsciiLower a b
+
+private def dropFirstLineIf (bs pfx : ByteArray) : ByteArray :=
+  if startsWithAsciiLower bs pfx then
+    match findFirstAsciiLower? bs "\n".toUTF8 with
+    | some nl => bs.extract (nl + 1) bs.size
+    | none => bs
+  else
+    bs
+
 private def stripTrailingAsciiWs (bs : ByteArray) : ByteArray :=
   let rec go : Nat → Nat
     | 0 => 0
@@ -751,17 +762,28 @@ private def notFoundPrefixes : Array ByteArray :=
     "no commit on branch "
   ].map String.toUTF8
 
+private def isPathspecNotFound (msg : ByteArray) : Bool :=
+  let noDot := stripTrailingDot msg
+  startsWithAsciiLower msg "pathspec '".toUTF8 &&
+    endsWithAny noDot (#["' did not match any files", "' did not match any file(s) known to git",
+      "' did not match any"].map String.toUTF8)
+
+private def isMissingTreePathBody (msg : ByteArray) : Bool :=
+  startsWithAsciiLower msg "path '".toUTF8 &&
+    (hasQuotedOidAfter msg "' does not exist in '".toUTF8 ||
+      hasQuotedOidAfter msg "' exists on disk, but not in '".toUTF8)
+
 private def isLeadingDirExists (msg : ByteArray) : Bool :=
   let checkQuoted (pfx : ByteArray) : Bool :=
     startsWithAsciiLower msg pfx &&
       match afterLastSep? msg cannotChangeSep pfx.size with
       | some reason =>
-        startsWithAsciiLower reason "file exists".toUTF8 ||
-          startsWithAsciiLower reason "not a directory".toUTF8
+        equalsAsciiLower reason "file exists".toUTF8 ||
+          equalsAsciiLower reason "not a directory".toUTF8
       | none => false
   (startsWithAsciiLower msg "cannot mkdir ".toUTF8 &&
     match afterLastSep? msg colonSpaceSep 13 with
-    | some reason => startsWithAsciiLower reason "file exists".toUTF8
+    | some reason => equalsAsciiLower reason "file exists".toUTF8
     | none => false) ||
     checkQuoted "could not create leading directories of '".toUTF8 ||
     checkQuoted "could not create work tree dir '".toUTF8
@@ -769,18 +791,37 @@ private def isLeadingDirExists (msg : ByteArray) : Bool :=
 private def isMissingTreeDiag (msg : ByteArray) : Bool :=
   startsWithAsciiLower msg "git cat-file: could not get object info".toUTF8 ||
     startsWithAsciiLower msg "not a valid object name".toUTF8 ||
-    (startsWithAsciiLower msg "path '".toUTF8 &&
-      (hasQuotedOidAfter msg "' does not exist in '".toUTF8 ||
-        hasQuotedOidAfter msg "' exists on disk, but not in '".toUTF8))
+    isMissingTreePathBody msg
+
+private def anchoredFatalDiag? (stderr : ByteArray) : Option ByteArray :=
+  let s1 := dropFirstLineIf stderr "no possible source branch, inferring '--orphan'".toUTF8
+  let s2 := dropFirstLineIf s1 "preparing worktree ".toUTF8
+  let trimmed := stripTrailingAsciiWs s2
+  if !startsWithAsciiLower trimmed "fatal: ".toUTF8 then
+    none
+  else
+    let body := trimmed.extract 7 trimmed.size
+    let noDot := stripTrailingDot body
+    let matched :=
+      isPathspecNotFound body ||
+        isMissingTreePathBody body ||
+        (startsWithAsciiLower body "'".toUTF8 &&
+          (endsWithAsciiLower noDot "' is not a working tree".toUTF8 ||
+            endsWithAsciiLower noDot "' already exists".toUTF8)) ||
+        isLeadingDirExists body
+    if matched then some body else none
+
+private def diagMessages (stderr : ByteArray) : Array ByteArray :=
+  match anchoredFatalDiag? stderr with
+  | some body => #[body]
+  | none => extractDiagMessages stderr
 
 private def classifyDiag (msg : ByteArray) : Option GitError :=
   let singleLine := !containsByte msg 0x0A
   let noDot := stripTrailingDot msg
   if startsWithAny msg notRepoPrefixes || (singleLine && endsWithAny noDot notRepoSuffixes) then
     some .notARepo
-  else if startsWithAsciiLower msg "pathspec '".toUTF8 &&
-      endsWithAny noDot (#["' did not match any files", "' did not match any file(s) known to git",
-        "' did not match any"].map String.toUTF8) then
+  else if isPathspecNotFound msg then
     some .notFound
   else if startsWithAsciiLower msg "'".toUTF8 &&
       endsWithAsciiLower noDot "' is not a working tree".toUTF8 then
@@ -849,6 +890,14 @@ private def splitLines (bs : ByteArray) : Array ByteArray :=
         acc
   go bs.size 0 0 #[]
 
+private def strictRefPrefix (a b : ByteArray) : Bool :=
+  a.size < b.size && startsWithBytes b a && b[a.size]? == some 0x2F
+
+def hasBranchPrefixCollision (forEachRefOut : ByteArray) (branch : RefName) : Bool :=
+  let want := headsPrefix ++ branch.raw.toUTF8
+  (splitLines forEachRefOut).any fun line =>
+    startsWithBytes line headsPrefix && (strictRefPrefix line want || strictRefPrefix want line)
+
 private def classifyStdout (stdout : ByteArray) : Option GitError :=
   let lines := (splitLines stdout).filter fun ln =>
     match (ln[0]? : Option UInt8) with
@@ -871,14 +920,14 @@ def isNotRepoOrMissing (res : RunResult) : Bool :=
           startsWithAsciiLower reason "not a directory".toUTF8
       | none => false
     else
-      (extractDiagMessages res.stderr).any (startsWithAsciiLower · "not a git repository".toUTF8)
+      (diagMessages res.stderr).any (startsWithAsciiLower · "not a git repository".toUTF8)
   | .signaled _ => false
 
 def isMissingTreePath (res : RunResult) : Bool :=
   match res.status with
   | .exited _ =>
     !startsWithCannotChange res.stderr &&
-      (extractDiagMessages res.stderr).any isMissingTreeDiag
+      (diagMessages res.stderr).any isMissingTreeDiag
   | .signaled _ => false
 
 def mapProcessError : ProcessError → GitError
@@ -902,7 +951,7 @@ def classifyGitFailure (res : RunResult) : GitError :=
           .commandFailed
       | none => .commandFailed
     else
-      let diags := extractDiagMessages res.stderr
+      let diags := diagMessages res.stderr
       match diags.findSome? classifyDiag with
       | some err => err
       | none => (classifyStdout res.stdout).getD .commandFailed

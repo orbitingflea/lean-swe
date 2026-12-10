@@ -24,8 +24,9 @@ containing at least one printable ASCII non-whitespace byte outside `'"'`, `'\''
 `detach` with `newBranch?`, and requires at least one of `target?`, `newBranch?`, or `detach`.
 `GitOptions` rejects `maxOutputBytes = some 0`; `maxOutputBytes` bounds exit-0 `stdout` of the
 primary command with a `4096`-byte subprocess combined-pipe slack (saturated to `UInt64.size - 1`),
-while internal helper calls (`rev-parse`, `--show-toplevel`, and `cat-file -t` inside
-`diffNameStatus`, `showFile?`, `add`, `commit`, and `reset`) and the `Unit`-returning `reset`
+while internal helper calls (`rev-parse`, `--show-toplevel`, `cat-file -t`, `for-each-ref`, and
+`worktree list` inside `diffNameStatus`, `showFile?`, `add`, `commit`, `switch`, `reset`, and
+`worktreeAdd`) and the `Unit`-returning `reset`
 command run without `maxOutputBytes` so they do not fail with `.outputTooLarge` on `Unit`-returning
 operations or after mutating state. Direct calls to `repoRoot`, `commonDir`, `headState`, and
 `revParseCommit` apply the caller's `opts.maxOutputBytes`. `timeoutMs = some 0` expires immediately
@@ -403,12 +404,32 @@ def deleteBranch (repoPath : ByteArray) (branch : RefName) (force : Bool := fals
   | .error e => return .error e
   | .ok res => return expectUnit res
 
-/-- Switch the working tree at `repoPath` to an existing branch, newly created/reset branch, or detached revision. -/
+private def hasBranchCollisionWithDeadline (repoPath : ByteArray) (branch : RefName)
+    (opts : GitOptions) (deadlineNs? : Option Nat) : IO (Except GitError Bool) := do
+  let args := (#["for-each-ref", "--format=%(refname)", "refs/heads"]).map String.toUTF8
+  match ← runRepo repoPath args #[] ByteArray.empty opts deadlineNs? with
+  | .error e => return .error e
+  | .ok res =>
+    match res.status with
+    | .exited 0 => return .ok (hasBranchPrefixCollision res.stdout branch)
+    | _ => return .error (classifyGitFailure res)
+
+/-- Switch the working tree at `repoPath` to an existing branch, newly created/reset branch, or detached revision. Creating a branch from an explicit start point fails with `.error .alreadyExists` before invoking Git when it collides with an existing local branch prefix so the index and working tree remain unchanged. -/
 def switch (repoPath : ByteArray) (target : SwitchTarget) (force : Bool := false)
     (opts : GitOptions := {}) : IO (Except GitError Unit) := do
   if !validAbsPath repoPath || !validSwitchTarget target || !validGitOptions opts then
     return .error .invalidInput
   let deadlineNs? ← startDeadline opts.timeoutMs
+  let helperOpts := uncappedOpts opts
+  match target with
+  | .create br (some _) _ =>
+    if let .error e ← repoRootWithDeadline repoPath helperOpts deadlineNs? then
+      return .error e
+    match ← hasBranchCollisionWithDeadline repoPath br helperOpts deadlineNs? with
+    | .error e => return .error e
+    | .ok true => return .error .alreadyExists
+    | .ok false => pure ()
+  | _ => pure ()
   let args := switchArgs target force
   match ← runRepo repoPath args #[] ByteArray.empty opts deadlineNs? with
   | .error e => return .error e
@@ -428,12 +449,8 @@ def reset (repoPath : ByteArray) (mode : ResetMode) (rev : String) (opts : GitOp
   | .error e => return .error e
   | .ok res => return expectUnit res
 
-/-- List all registered worktrees sharing `repoPath`'s common directory. -/
-def listWorktrees (repoPath : ByteArray) (opts : GitOptions := {}) :
-    IO (Except GitError (Array WorktreeInfo)) := do
-  if !validAbsPath repoPath || !validGitOptions opts then
-    return .error .invalidInput
-  let deadlineNs? ← startDeadline opts.timeoutMs
+private def listWorktreesWithDeadline (repoPath : ByteArray) (opts : GitOptions)
+    (deadlineNs? : Option Nat) : IO (Except GitError (Array WorktreeInfo)) := do
   let args := (#["worktree", "list", "--porcelain", "-z"]).map String.toUTF8
   match ← runRepo repoPath args #[] ByteArray.empty opts deadlineNs? with
   | .error e => return .error e
@@ -445,12 +462,27 @@ def listWorktrees (repoPath : ByteArray) (opts : GitOptions := {}) :
       | none => return .error .commandFailed
     | _ => return .error (classifyGitFailure res)
 
-/-- Register and check out a linked worktree described by `wtOpts`. -/
+/-- List all registered worktrees sharing `repoPath`'s common directory. -/
+def listWorktrees (repoPath : ByteArray) (opts : GitOptions := {}) :
+    IO (Except GitError (Array WorktreeInfo)) := do
+  if !validAbsPath repoPath || !validGitOptions opts then
+    return .error .invalidInput
+  let deadlineNs? ← startDeadline opts.timeoutMs
+  listWorktreesWithDeadline repoPath opts deadlineNs?
+
+/-- Register and check out a linked worktree described by `wtOpts`. Without `force`, creating a new branch currently attached as an unborn `HEAD` in a non-bare worktree fails with `.error .branchInUse` before invoking Git so the ref is not materialized on failure. -/
 def worktreeAdd (repoPath : ByteArray) (wtOpts : WorktreeAddOptions) (opts : GitOptions := {}) :
     IO (Except GitError Unit) := do
   if !validAbsPath repoPath || !validWorktreeAddOptions wtOpts || !validGitOptions opts then
     return .error .invalidInput
   let deadlineNs? ← startDeadline opts.timeoutMs
+  if !wtOpts.force then
+    if let some br := wtOpts.newBranch? then
+      match ← listWorktreesWithDeadline repoPath (uncappedOpts opts) deadlineNs? with
+      | .error e => return .error e
+      | .ok wts =>
+        if wts.any (fun wt => !wt.isBare && wt.head?.isNone && wt.branch? == some br) then
+          return .error .branchInUse
   match ← runRepo repoPath (worktreeAddArgs wtOpts) #[] ByteArray.empty opts deadlineNs? with
   | .error e => return .error e
   | .ok res => return expectUnit res

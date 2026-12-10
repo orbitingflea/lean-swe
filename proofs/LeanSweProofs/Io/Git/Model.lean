@@ -366,18 +366,19 @@ private def worktreeEqNoDirs (a b : WorktreeState) : Bool :=
 private def worktreeEq (a b : WorktreeState) : Bool :=
   worktreeEqNoDirs a b && setEq (allWtDirs a.files a.emptyDirs) (allWtDirs b.files b.emptyDirs)
 
-private def emptyDirsAfterFileChange (oldFiles newFiles : FileMap)
+private def emptyDirsAfterFileChange (oldIndex newIndex oldFiles newFiles : FileMap)
     (oldEmpty newEmpty : Std.HashSet ByteArray) : Bool :=
   let oldDirs := allWtDirs oldFiles oldEmpty
   let newDirs := allWtDirs newFiles newEmpty
-  let oldFileDirs := allWtDirs oldFiles {}
+  let vacatedCandidates := oldIndex.fold (init := allWtDirs oldFiles {}) fun acc k _ =>
+    if newIndex.contains k then acc else addStrictPrefixes acc k
   let newFileDirs := allWtDirs newFiles {}
   let blockedByNewFile (d : ByteArray) : Bool :=
     newFiles.fold (init := false) fun acc f _ => acc || isPathUnder f d
   newDirs.fold (init := true) (fun acc d =>
     acc && (newFileDirs.contains d || (oldDirs.contains d && !blockedByNewFile d))) &&
   oldDirs.fold (init := true) fun acc d =>
-    acc && (blockedByNewFile d || oldFileDirs.contains d || newDirs.contains d)
+    acc && (blockedByNewFile d || vacatedCandidates.contains d || newDirs.contains d)
 
 private def repoEq (a b : RepoState) : Bool :=
   a.mainPath == b.mainPath && mapEq commitNodeEq a.commits b.commits &&
@@ -755,7 +756,8 @@ private def worldEqWithFlexEmptyDirs (w : WorldState) (cd : ByteArray) (r1 : Rep
         | none => false
         | some wtActual =>
           worktreeEqNoDirs wtExp wtActual &&
-            emptyDirsAfterFileChange oldWt.files wtExp.files oldWt.emptyDirs wtActual.emptyDirs
+            emptyDirsAfterFileChange oldWt.index wtExp.index oldWt.files wtExp.files
+              oldWt.emptyDirs wtActual.emptyDirs
 
 private def switchWouldClobber (curTree tgtTree : FileMap) (wt : WorktreeState) : Bool :=
   let present := allKeys [wt.index, wt.files]
@@ -952,10 +954,12 @@ private def stepWorktreeAddCore (env : Env) (w w' : WorldState) (repoPath : Byte
             (pathErrs, some { r with worktrees := r.worktrees.insert wtOpts.path nw })
         else if let some br := wtOpts.newBranch? then
           let nameTaken := r.branches.contains br || branchCollides r.branches br
+          let inUse := !wtOpts.force && branchCheckedOut r br
           match wtOpts.target? with
           | some sp =>
             let resolved? := resolveRev r srcWt? sp
-            let es := pathErrs |> pushIf nameTaken .alreadyExists |> pushIf resolved?.isNone .notFound
+            let es := pathErrs |> pushIf nameTaken .alreadyExists |> pushIf inUse .branchInUse
+              |> pushIf resolved?.isNone .notFound
             let next? := resolved?.map fun cid =>
               let t := commitTree r cid
               let r1 := updateBranchHeads r br cid
@@ -965,17 +969,19 @@ private def stepWorktreeAddCore (env : Env) (w w' : WorldState) (repoPath : Byte
           | none =>
             match srcWt?.bind fun s => headCommit? s.head with
             | some cid =>
-              let es := pushIf nameTaken .alreadyExists pathErrs
+              let es := pathErrs |> pushIf nameTaken .alreadyExists |> pushIf inUse .branchInUse
               let t := commitTree r cid
               let r1 := updateBranchHeads r br cid
               let nw : WorktreeState := { head := .attached br (some cid), index := t, files := t }
               (es, some { r1 with worktrees := r1.worktrees.insert wtOpts.path nw })
             | none =>
               if r.branches.isEmpty then
+                let es := pushIf inUse .branchInUse pathErrs
                 let nw : WorktreeState := { head := .attached br none }
-                (pathErrs, some { r with worktrees := r.worktrees.insert wtOpts.path nw })
+                (es, some { r with worktrees := r.worktrees.insert wtOpts.path nw })
               else
-                let es := pathErrs |> pushIf nameTaken .alreadyExists |> pushIf true .notFound
+                let es := pathErrs |> pushIf nameTaken .alreadyExists |> pushIf inUse .branchInUse
+                  |> pushIf true .notFound
                 (es, none)
         else match wtOpts.target? with
           | none => ([.invalidInput], none)
@@ -1405,7 +1411,6 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
                       |> pushIf inUse .branchInUse
                     (es, some (updateBranchHeads r br cid, .attached br (some cid), commitTree r cid))
                   | none =>
-                    -- Switching with `-c`/`-C` and no start point from an unborn HEAD leaves the index and worktree untouched.
                     match existing? with
                     | some existingCid =>
                       let es := []
@@ -1445,7 +1450,6 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
             match resolveRev r (some wt) rev with
             | none => checkMut env opts (some cd) w w' res (fun _ => false) [.notFound]
             | some cid =>
-              -- Bare repositories reject both `--mixed` and `--hard`; a non-bare commonDir allows `--mixed` and rejects `--hard`.
               if (wt.isBare && mode != .soft) || (wt?.isNone && mode == .hard) then
                 checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
               else

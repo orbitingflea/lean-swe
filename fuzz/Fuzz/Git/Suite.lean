@@ -1019,6 +1019,68 @@ private def runDirectedEdgeCases (root : ByteArray) (mainBr : RefName) : IO Unit
   check (!step {} wSw badWorld ((.revParseCommit swRepo "HEAD" {}) : StdOp) ((.commit (.ok swTwo)) : StdOut))
     "worldEq distinguishes CommitNode metadata"
 
+private def runDirectedRegressions (root : ByteArray) (mainBr : RefName) : IO Unit := do
+  let unbPeer := joinStr root "unborn-peer"
+  let unbPeerCd := defaultCd unbPeer false
+  let unbSide := joinStr root "unborn-peer-side"
+  let unbClash := joinStr root "unborn-peer-clash"
+  expectOk "init unborn peer" (← init unbPeer false (some mainBr))
+  expectOk "add unborn peer side" (← worktreeAdd unbPeer { path := unbSide, newBranch? := some ⟨"side"⟩ })
+  let sideCid ← expectOk "commit unborn peer side" (← commit unbSide (mkIdent "side-init" true))
+  let clashOpts : WorktreeAddOptions := { path := unbClash, newBranch? := some mainBr }
+  let wClash ← snapshotWorld #[unbPeerCd] #[unbClash]
+  let (resClash, wClashAfter) ← stepObserved "worktreeAdd -b targeting peer unborn branch"
+    #[unbPeerCd] #[unbClash] wClash
+    (worktreeAdd unbSide clashOpts) (.worktreeAdd unbSide clashOpts {}) Outcome.unit
+  expectErr "worktreeAdd -b targeting peer unborn branch" .branchInUse resClash
+  let peerHead? := ((wClashAfter.repos.get? unbPeerCd).bind (·.worktrees.get? unbPeer)).map (·.head)
+  check (peerHead? == some (.attached mainBr none)) "peer HEAD remains unborn after rejected worktreeAdd"
+  let pruneRepo := joinStr root "prune-indexed-dir"
+  let pruneCd := defaultCd pruneRepo false
+  expectOk "init prune repo" (← init pruneRepo false (some mainBr))
+  writeBytes (joinStr pruneRepo "sub/gamma.txt") "g".toUTF8
+  expectOk "prune repo add" (← add pruneRepo #[] true)
+  discard <| expectOk "prune repo commit" (← commit pruneRepo (mkIdent "with-sub"))
+  discard <| runRawGit pruneRepo #["switch", "--orphan", "prune-empty"]
+  let pruneEmptyCid ← expectOk "prune repo empty commit" (← commit pruneRepo (mkIdent "empty" true))
+  expectOk "prune repo switch back" (← switch pruneRepo (.branch mainBr))
+  unlinkFile (joinStr pruneRepo "sub/gamma.txt")
+  let wPruneDir ← snapshotWorld #[pruneCd] #[]
+  let (resPruneDir, _) ← stepObserved "switch prunes empty dir vacated from index" #[pruneCd] #[] wPruneDir
+    (switch pruneRepo (.detach pruneEmptyCid.hex) false)
+    (.switch pruneRepo (.detach pruneEmptyCid.hex) false {}) Outcome.unit
+  expectOk "switch prunes empty dir vacated from index" resPruneDir
+  check (!(← pathExistsOnDisk (joinStr pruneRepo "sub"))) "switch pruned vacated parent directory"
+  expectOk "prune repo switch back for hard reset" (← switch pruneRepo (.branch mainBr))
+  unlinkFile (joinStr pruneRepo "sub/gamma.txt")
+  let wPruneReset ← snapshotWorld #[pruneCd] #[]
+  let (resPruneReset, _) ← stepObserved "reset hard prunes empty dir vacated from index" #[pruneCd] #[] wPruneReset
+    (reset pruneRepo .hard pruneEmptyCid.hex)
+    (.reset pruneRepo .hard pruneEmptyCid.hex {}) Outcome.unit
+  expectOk "reset hard prunes empty dir vacated from index" resPruneReset
+  check (!(← pathExistsOnDisk (joinStr pruneRepo "sub"))) "reset hard pruned vacated parent directory"
+  expectErr "add spoof newline fatal" .notFound
+    (← add unbSide #["x\nfatal: not a git repository".toUTF8] false)
+  expectErr "add spoof quote newline fatal" .notFound
+    (← add unbSide #["x'\nfatal: not a git repository".toUTF8] false)
+  check ((← showFile? unbSide sideCid.hex "x\nfatal: not a git repository".toUTF8) == .ok none)
+    "showFile? spoof newline fatal returns none"
+  check ((← showFile? unbSide sideCid.hex "x'\nfatal: not a git repository".toUTF8) == .ok none)
+    "showFile? spoof quote newline fatal returns none"
+  let nlFile := joinStr root "file\nfatal: not a git repository"
+  writeBytes nlFile "x".toUTF8
+  expectErr "worktreeAdd spoof newline fatal" .alreadyExists
+    (← worktreeAdd unbSide { path := nlFile, detach := true })
+  expectErr "worktreeRemove spoof newline fatal" .notFound
+    (← worktreeRemove unbSide (joinStr root "wt\nfatal: not a git repository") false)
+  expectOk "prune repo switch back for collision check" (← switch pruneRepo (.branch mainBr))
+  let wSwCol ← snapshotWorld #[pruneCd] #[]
+  let (resSwCol, _) ← stepObserved "switch --force -C ref-prefix collision leaves worktree clean"
+    #[pruneCd] #[] wSwCol
+    (switch pruneRepo (.create ⟨"main/sub"⟩ (some pruneEmptyCid.hex) true) true)
+    (.switch pruneRepo (.create ⟨"main/sub"⟩ (some pruneEmptyCid.hex) true) true {}) Outcome.unit
+  expectErr "switch --force -C ref-prefix collision leaves worktree clean" .alreadyExists resSwCol
+
 private def runDirectedTail (root repo mainCd nonEmptyDir binRel : ByteArray) (mainBr : RefName)
     (c1 c2 : CommitId) (cds others : Array ByteArray) (w0 : WorldState) : IO Unit := do
   let mut w := w0
@@ -1223,6 +1285,7 @@ private def runDirectedTail (root repo mainCd nonEmptyDir binRel : ByteArray) (m
   expectOk "bare reset soft" (← reset bareClone .soft c1.hex)
   runDirectedDag root mainBr
   runDirectedEdgeCases root mainBr
+  runDirectedRegressions root mainBr
 
 private def runDirectedBranches (root repo mainCd emptyDir nonEmptyDir regFile litA spaceRel
     binRel : ByteArray) (mainBr : RefName) (c1 c2 : CommitId) (cds others : Array ByteArray)
