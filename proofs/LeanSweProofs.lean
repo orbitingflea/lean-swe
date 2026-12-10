@@ -16,5 +16,6 @@ import LeanSweProofs.Pure.Json.Proofs
 import LeanSweProofs.Pure.NumParse.Proofs
 import LeanSweProofs.Pure.RegExp.Proofs
 import LeanSweProofs.Pure.Tar.Proofs
+import LeanSweProofs.Pure.Toml.Proofs
 import LeanSweProofs.Pure.Uuid.Proofs
 import LeanSweProofs.World
