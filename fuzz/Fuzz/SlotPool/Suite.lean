@@ -424,7 +424,13 @@ private def checkedWithSlot {α : Type} [BEq α] [Repr α] (tag : String) (h : H
     (allowObserver : Bool := true) : IO (Outcome α String × Nat) := do
   let prevState ← h.stateRef.get
   let (wBefore, mBefore) ← snapshotState s!"{tag}.wBefore" h (some cfg.poolDir)
-  let sBefore : State := { prevState with world := wBefore, host := mBefore }
+  let sBefore : State := {
+    prevState with
+    world := wBefore
+    host := mBefore
+    poolArtifacts := pruneArtifacts prevState.poolArtifacts wBefore mBefore
+  }
+  let (poolRoot?, createdDirs) := poolArtifactScope cfg wBefore mBefore
   h.stateRef.set sBefore
   let canObserve := allowObserver && env.lockingSupported &&
     !mustRejectConfig cfg && !mayRejectConfig cfg && cfg.totalSlots <= 8
@@ -452,7 +458,9 @@ private def checkedWithSlot {α : Type} [BEq α] [Repr α] (tag : String) (h : H
       let fallbackIn := sBefore.held.insert (keyIn, slotIdx)
       let heldIn ← observeHeld s!"{tag}.obsIn" h keyIn cfg.totalSlots env.alwaysBusy
         fallbackIn canObserve
-      let preState : State := { world := wIn, host := mIn, held := heldIn }
+      let preArts :=
+        nextArtifacts poolRoot? createdDirs sBefore.poolArtifacts wBefore mBefore wIn mIn
+      let preState : State := { world := wIn, host := mIn, held := heldIn, poolArtifacts := preArts }
       preRef.set (some preState)
       h.stateRef.set preState
       let actRes : Except IO.Error α ←
@@ -463,17 +471,31 @@ private def checkedWithSlot {α : Type} [BEq α] [Repr α] (tag : String) (h : H
       match actRes with
       | .ok val =>
         resRef.set (some (.ok val))
+        let curState ← h.stateRef.get
         let heldOut ← observeHeld s!"{tag}.obsBodyOk" h keyIn cfg.totalSlots env.alwaysBusy
-          (← h.stateRef.get).held canObserve
+          curState.held canObserve
         let (wBody, mBody) ← snapshotState s!"{tag}.wBodyOk" h (some cfg.poolDir)
-        tracePostRef.set (some { world := wBody, host := mBody, held := heldOut })
+        let bodyArts := pruneArtifacts curState.poolArtifacts wBody mBody
+        tracePostRef.set (some {
+          world := wBody
+          host := mBody
+          held := heldOut
+          poolArtifacts := bodyArts
+        })
         pure val
       | .error e =>
         resRef.set (some (.error e.toString))
+        let curState ← h.stateRef.get
         let heldOut ← observeHeld s!"{tag}.obsBodyErr" h keyIn cfg.totalSlots env.alwaysBusy
-          (← h.stateRef.get).held canObserve
+          curState.held canObserve
         let (wBody, mBody) ← snapshotState s!"{tag}.wBodyErr" h (some cfg.poolDir)
-        tracePostRef.set (some { world := wBody, host := mBody, held := heldOut })
+        let bodyArts := pruneArtifacts curState.poolArtifacts wBody mBody
+        tracePostRef.set (some {
+          world := wBody
+          host := mBody
+          held := heldOut
+          poolArtifacts := bodyArts
+        })
         throw e with
     | .ok (.leased slotIdx val) => pure (.leased slotIdx val)
     | .ok .noSlot => pure .noSlot
@@ -495,7 +517,20 @@ private def checkedWithSlot {α : Type} [BEq α] [Repr α] (tag : String) (h : H
   let keyAfter := poolKeyIn wAfter mAfter cfg.poolDir
   let heldAfter ← observeHeld s!"{tag}.obsAfter" h keyAfter cfg.totalSlots env.alwaysBusy
     sBefore.held (canObserve && !(out matches .err _))
-  let postState : State := { world := wAfter, host := mAfter, held := heldAfter }
+  let tracePost? ← tracePostRef.get
+  let postArts := match tracePost? with
+    | some tp => nextArtifacts poolRoot? [] tp.poolArtifacts tp.world tp.host wAfter mAfter
+    | none =>
+      if mayRejectConfig cfg && (out matches .err .invalidInput) then
+        sBefore.poolArtifacts
+      else
+        nextArtifacts poolRoot? createdDirs sBefore.poolArtifacts wBefore mBefore wAfter mAfter
+  let postState : State := {
+    world := wAfter
+    host := mAfter
+    held := heldAfter
+    poolArtifacts := postArts
+  }
   if let some (keyIn, prevCap) ← trackedKeyRef.get then
     let stillHeld := heldAfter.fold (init := false) fun acc (d, _) => acc || d == keyIn
     if !stillHeld then
@@ -506,7 +541,7 @@ private def checkedWithSlot {α : Type} [BEq α] [Repr α] (tag : String) (h : H
     calls := ← callsRef.get
     slot? := ← slotRef.get
     pre? := ← preRef.get
-    post := (← tracePostRef.get).getD sBefore
+    post := tracePost?.getD sBefore
     result? := ← resRef.get
   }
   let some sAfter := step env sBefore acquireElapsedNs cfg policy trace out postState
@@ -526,7 +561,13 @@ private def checkUnprivDenied (tag probe : String) (h : Harness) (poolDir : Byte
   let unpriv : Option (UInt32 × UInt32 × Array UInt32) := some (65534, 65534, #[])
   let prevState ← h.stateRef.get
   let (w0, m0) ← snapshotState s!"{tag}.w0" h (some poolDir) unpriv
-  let sBefore : State := { prevState with world := w0, host := m0 }
+  let sBefore : State := {
+    prevState with
+    world := w0
+    host := m0
+    poolArtifacts := pruneArtifacts prevState.poolArtifacts w0 m0
+  }
+  let (poolRoot?, createdDirs) := poolArtifactScope cfg w0 m0
   let res ← IO.Process.output { cmd := probe, args := #["unpriv-denied", toHex poolDir] }
   assertTrue s!"{tag}: probe exit={res.exitCode} stdout={res.stdout.trimAscii}" (res.exitCode == 0)
   let parts := res.stdout.trimAscii.toString.splitOn " "
@@ -545,7 +586,8 @@ private def checkUnprivDenied (tag probe : String) (h : Harness) (poolDir : Byte
       pure (.leased idx (), ns)
     | _ => throw (IO.userError s!"{tag}: unexpected output '{res.stdout}'")
   let (w1, m1) ← snapshotState s!"{tag}.w1" h (some poolDir) unpriv
-  let post : State := { sBefore with world := w1, host := m1 }
+  let postArts := nextArtifacts poolRoot? createdDirs sBefore.poolArtifacts w0 m0 w1 m1
+  let post : State := { sBefore with world := w1, host := m1, poolArtifacts := postArts }
   let trace : ActionTrace Unit String := {
     calls := 0
     slot? := none
