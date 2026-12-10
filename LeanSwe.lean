@@ -15,4 +15,5 @@ import LeanSwe.Pure.Json.Interface
 import LeanSwe.Pure.NumParse.Interface
 import LeanSwe.Pure.RegExp.Interface
 import LeanSwe.Pure.Tar.Interface
+import LeanSwe.Pure.Toml.Interface
 import LeanSwe.Pure.Uuid.Interface
