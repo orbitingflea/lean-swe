@@ -28,7 +28,6 @@ enum fs_err {
 };
 
 struct rm_frame {
-  int parent_fd;
   char *name;
   int dir_fd;
   DIR *dp;
@@ -104,7 +103,7 @@ static int validate_mut_abs_path(b_lean_obj_arg path_obj, char out[TEMPDIR_PATH_
 }
 
 static int push_frame(struct rm_frame **stack, size_t *len, size_t *cap,
-                      int parent_fd, char *name, int dir_fd, DIR *dp) {
+                      char *name, int dir_fd, DIR *dp) {
   if (*len == *cap) {
     size_t next_cap = *cap == 0 ? 16 : (*cap > SIZE_MAX / 2 ? 0 : *cap * 2);
     if (next_cap == 0 || next_cap > SIZE_MAX / sizeof(**stack)) return 0;
@@ -113,7 +112,6 @@ static int push_frame(struct rm_frame **stack, size_t *len, size_t *cap,
     *stack = next;
     *cap = next_cap;
   }
-  (*stack)[*len].parent_fd = parent_fd;
   (*stack)[*len].name = name;
   (*stack)[*len].dir_fd = dir_fd;
   (*stack)[*len].dp = dp;
@@ -122,10 +120,74 @@ static int push_frame(struct rm_frame **stack, size_t *len, size_t *cap,
   return 1;
 }
 
-static int enter_dir(struct rm_frame **stack, size_t *len, size_t *cap,
-                     int parent_fd, const char *name,
-                     int *removed, int *err_out, int *is_rmdir, int *raw_io) {
+static void close_frame(struct rm_frame *f) {
+  if (f->dp != NULL) {
+    (void)closedir(f->dp);
+  } else if (f->dir_fd >= 0) {
+    (void)close(f->dir_fd);
+  }
+  f->dp = NULL;
+  f->dir_fd = -1;
+}
+
+static int evict_oldest(struct rm_frame *stack, size_t limit, size_t skip_idx) {
+  for (size_t k = 0; k < limit; k++) {
+    if (k == skip_idx) continue;
+    if (stack[k].dp != NULL || stack[k].dir_fd >= 0) {
+      close_frame(&stack[k]);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int openat_bounded(int dirfd, const char *name, int flags,
+                          struct rm_frame *stack, size_t evict_limit, size_t skip_idx) {
+  for (;;) {
+    int fd;
+    do {
+      fd = openat(dirfd, name, flags);
+    } while (fd < 0 && errno == EINTR);
+    if (fd >= 0) return fd;
+    int err = errno;
+    if ((err == EMFILE || err == ENFILE) && evict_oldest(stack, evict_limit, skip_idx)) {
+      continue;
+    }
+    errno = err;
+    return -1;
+  }
+}
+
+static int open_ancestor_fd(int root_parent_fd, struct rm_frame *stack, size_t count,
+                            size_t evict_limit, int *err_out) {
+  if (count == 0) return root_parent_fd;
+  size_t start = 0;
+  int cur = root_parent_fd;
+  for (size_t i = count; i > 0; i--) {
+    if (stack[i - 1].dir_fd >= 0) {
+      cur = stack[i - 1].dir_fd;
+      start = i;
+      break;
+    }
+  }
+  for (size_t k = start; k < count; k++) {
+    size_t skip_idx = k == 0 ? evict_limit : k - 1;
+    int next = openat_bounded(cur, stack[k].name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                              stack, evict_limit, skip_idx);
+    if (next < 0) {
+      *err_out = errno;
+      return -1;
+    }
+    stack[k].dir_fd = next;
+    cur = next;
+  }
+  return cur;
+}
+
+static int enter_dir(int root_parent_fd, struct rm_frame **stack, size_t *len, size_t *cap,
+                     const char *name, int *removed, int *err_out, int *is_rmdir, int *raw_io) {
   *removed = 0;
+  int parent_fd = *len == 0 ? root_parent_fd : (*stack)[*len - 1].dir_fd;
   if (unlinkat(parent_fd, name, AT_REMOVEDIR) == 0) {
     *removed = 1;
     return 1;
@@ -136,10 +198,9 @@ static int enter_dir(struct rm_frame **stack, size_t *len, size_t *cap,
     *is_rmdir = 1;
     return 0;
   }
-  int dfd;
-  do {
-    dfd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  } while (dfd < 0 && errno == EINTR);
+  size_t evict_keep_top = *len > 0 ? *len - 1 : 0;
+  int dfd = openat_bounded(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                           *stack, evict_keep_top, evict_keep_top);
   if (dfd < 0) {
     *err_out = errno;
     return 0;
@@ -152,13 +213,7 @@ static int enter_dir(struct rm_frame **stack, size_t *len, size_t *cap,
     return 0;
   }
   char *copy = strdup(name);
-  if (copy == NULL) {
-    (void)closedir(dp);
-    *err_out = ENOMEM;
-    *raw_io = 1;
-    return 0;
-  }
-  if (!push_frame(stack, len, cap, parent_fd, copy, dfd, dp)) {
+  if (copy == NULL || !push_frame(stack, len, cap, copy, dfd, dp)) {
     (void)closedir(dp);
     free(copy);
     *err_out = ENOMEM;
@@ -213,10 +268,33 @@ LEAN_EXPORT lean_obj_res leanswe_tempdir_remove_tree(b_lean_obj_arg path_obj) {
   int is_rmdir = 0;
   int raw_io = 0;
   int root_removed = 0;
-  if (!enter_dir(&stack, &len, &cap, parent_fd, base, &root_removed, &err, &is_rmdir, &raw_io)) {
+  if (!enter_dir(parent_fd, &stack, &len, &cap, base, &root_removed, &err, &is_rmdir, &raw_io)) {
     goto fail;
   }
   while (len > 0) {
+    if (stack[len - 1].dp == NULL) {
+      close_frame(&stack[len - 1]);
+      int anc_fd = open_ancestor_fd(parent_fd, stack, len - 1, len - 1, &err);
+      if (anc_fd < 0) goto fail;
+      size_t anc_skip = len >= 2 ? len - 2 : 0;
+      int rdfd = openat_bounded(anc_fd, stack[len - 1].name,
+                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                                stack, len - 1, anc_skip);
+      if (rdfd < 0) {
+        err = errno;
+        goto fail;
+      }
+      DIR *rdp = fdopendir(rdfd);
+      if (rdp == NULL) {
+        err = errno;
+        (void)close(rdfd);
+        raw_io = 1;
+        goto fail;
+      }
+      stack[len - 1].dir_fd = rdfd;
+      stack[len - 1].dp = rdp;
+      stack[len - 1].removed_any = 0;
+    }
     struct rm_frame *f = &stack[len - 1];
     errno = 0;
     struct dirent *ent = readdir(f->dp);
@@ -226,17 +304,19 @@ LEAN_EXPORT lean_obj_res leanswe_tempdir_remove_tree(b_lean_obj_arg path_obj) {
         raw_io = 1;
         goto fail;
       }
-      if (unlinkat(f->parent_fd, f->name, AT_REMOVEDIR) == 0) {
-        (void)closedir(f->dp);
-        free(f->name);
+      int par_fd = open_ancestor_fd(parent_fd, stack, len - 1, len, &err);
+      if (par_fd < 0) goto fail;
+      if (unlinkat(par_fd, stack[len - 1].name, AT_REMOVEDIR) == 0) {
+        close_frame(&stack[len - 1]);
+        free(stack[len - 1].name);
         len--;
-        if (len > 0) stack[len - 1].removed_any = 1;
+        if (len > 0 && stack[len - 1].dp != NULL) stack[len - 1].removed_any = 1;
         continue;
       }
       err = errno;
-      if ((err == ENOTEMPTY || err == EEXIST) && f->removed_any) {
-        f->removed_any = 0;
-        rewinddir(f->dp);
+      if ((err == ENOTEMPTY || err == EEXIST) && stack[len - 1].removed_any) {
+        stack[len - 1].removed_any = 0;
+        if (stack[len - 1].dp != NULL) rewinddir(stack[len - 1].dp);
         continue;
       }
       is_rmdir = 1;
@@ -258,7 +338,8 @@ LEAN_EXPORT lean_obj_res leanswe_tempdir_remove_tree(b_lean_obj_arg path_obj) {
       continue;
     }
     int child_removed = 0;
-    if (!enter_dir(&stack, &len, &cap, dfd, ent->d_name, &child_removed, &err, &is_rmdir, &raw_io)) {
+    if (!enter_dir(parent_fd, &stack, &len, &cap, ent->d_name, &child_removed, &err, &is_rmdir,
+                   &raw_io)) {
       goto fail;
     }
     if (child_removed) stack[len - 1].removed_any = 1;
@@ -270,7 +351,7 @@ LEAN_EXPORT lean_obj_res leanswe_tempdir_remove_tree(b_lean_obj_arg path_obj) {
 fail:
   while (len > 0) {
     len--;
-    (void)closedir(stack[len].dp);
+    close_frame(&stack[len]);
     free(stack[len].name);
   }
   free(stack);
