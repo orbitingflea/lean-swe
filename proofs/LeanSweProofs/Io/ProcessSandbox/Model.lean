@@ -19,7 +19,9 @@ distinct visible mounts containing every entry of `visibleMounts` with any extra
 ancestors, matching host path and access mode), output-cap bounds, and host filesystem frame
 preservation outside uncovered `.readWrite` targets (preserving existence and entry kind at
 `.readWrite` mountpoint endpoints and at canonical host paths backing those strict intermediate
-ancestor directories, including through overlapping `.readWrite` mounts). Optional
+ancestor directories, including through overlapping `.readWrite` mounts, whenever no `.readWrite`
+directory mount exposes an uncovered path strictly beneath its `hostPath` up through (inclusive
+of) the pinning parent mount's `hostPath`). Optional
 `Env.guestLaunchError` permits direct `.notFound` or `.permissionDenied` failure with unchanged host
 state for backends that surface guest exec or unmounted `cwd` rejection before returning an exit
 status. Kernel-internal namespace and network enforcement, PID semantics, preset contents,
@@ -552,11 +554,39 @@ private def sameMutableKind : Option HostEntry → Option HostEntry → Bool
   | some (.dir _), some (.dir _) => true
   | _, _ => false
 
-private def isPinnedAncestorHostPath (mounts : List SandboxMount) (hostPath : ByteArray) : Bool :=
+private def isUncoveredBoxSegs (mounts : List SandboxMount) (bp : ByteArray)
+    (boxSegs : List ByteArray) : Bool :=
+  (resolveBoxMount false mounts boxSegs).map mountBoxPath == some bp
+
+private def hasUncoveredSubpath (mounts : List SandboxMount) (bp : ByteArray)
+    (boxBase : List ByteArray) : List ByteArray → Bool
+  | [] => false
+  | seg :: rest =>
+    let nextBox := boxBase ++ [seg]
+    isUncoveredBoxSegs mounts bp nextBox || hasUncoveredSubpath mounts bp nextBox rest
+
+private def isHostPrefixMovable (before : HostFs) (mounts : List SandboxMount)
+    (targetSegs : List ByteArray) : Bool :=
+  mounts.any fun
+    | .readWrite hp bp =>
+      match parseCanonicalAbsPath hp, parseCanonicalAbsPath bp with
+      | some hpSegs, some bpSegs =>
+        isStrictPrefixOfSegs hpSegs targetSegs &&
+          (before.get? hp matches some (.dir _)) &&
+          hasUncoveredSubpath mounts bp bpSegs (targetSegs.drop hpSegs.length)
+      | _, _ => false
+    | .readOnly _ _ | .scratch _ => false
+
+private def isPinnedAncestorHostPath (before : HostFs) (mounts : List SandboxMount)
+    (hostPath : ByteArray) : Bool :=
   (optionalAncestorPins mounts).any fun pin =>
-    match pin.backing with
-    | .host hp _ => hp == hostPath
-    | .scratch => false
+    match pin.backing, parseCanonicalAbsPath pin.boxPath with
+    | .host hp _, some pinBoxSegs =>
+      hp == hostPath &&
+        match resolveBoxMount true mounts pinBoxSegs >>= mountHostPath? >>= parseCanonicalAbsPath with
+        | some parentHpSegs => !isHostPrefixMovable before mounts parentHpSegs
+        | none => false
+    | _, _ => false
 
 def hostWriteAllowed (before : HostFs) (mounts : List SandboxMount) (hostPath : ByteArray)
     (afterVal? : Option HostEntry) : Bool :=
@@ -564,7 +594,7 @@ def hostWriteAllowed (before : HostFs) (mounts : List SandboxMount) (hostPath : 
   | none => false
   | some hostSegs =>
     let beforeVal? := before.get? hostPath
-    let pinnedAncestor := isPinnedAncestorHostPath mounts hostPath
+    let pinnedAncestor := isPinnedAncestorHostPath before mounts hostPath
     mounts.any fun
       | .readWrite hp bp =>
         match parseCanonicalAbsPath hp, parseCanonicalAbsPath bp with
@@ -573,7 +603,7 @@ def hostWriteAllowed (before : HostFs) (mounts : List SandboxMount) (hostPath : 
             hostSegs == hpSegs ||
               (isStrictPrefixOfSegs hpSegs hostSegs && (before.get? hp matches some (.dir _)))
           let boxSegs := bpSegs ++ hostSegs.drop hpSegs.length
-          let uncovered := (resolveBoxMount false mounts boxSegs).map mountBoxPath == some bp
+          let uncovered := isUncoveredBoxSegs mounts bp boxSegs
           if !inMount || !uncovered then
             false
           else if hostSegs == hpSegs || pinnedAncestor then

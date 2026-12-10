@@ -998,11 +998,64 @@ private def checkDeepNestedPinning (root : ByteArray) (origin : HostMountOrigin)
 
   let eff3 := effectiveMounts spec3
   let w3 ← snapshotWorld c3
-  for pinned in [join rw3 (b "a"), join rw3 (b "a/b"), join rw3 (b "ro_wrap"), join aliasSub (b "inner")] do
+  for pinned in [join rw3 (b "a"), join rw3 (b "a/b"), join rw3 (b "ro_wrap")] do
     assertTrue "model-pin-no-remove" (!hostWriteAllowed w3.fs eff3 pinned none)
     assertTrue "model-pin-no-file" (!hostWriteAllowed w3.fs eff3 pinned (some (.file (b "x"))))
     assertTrue "model-pin-no-symlink" (!hostWriteAllowed w3.fs eff3 pinned (some (.symlink (b "/x"))))
     assertTrue "model-pin-dir-kind" (hostWriteAllowed w3.fs eff3 pinned (some (.dir false)))
+  assertTrue "model-movable-sub-remove-ok"
+    (hostWriteAllowed w3.fs eff3 (join aliasSub (b "inner")) none)
+  assertTrue "model-movable-sub-file-ok"
+    (hostWriteAllowed w3.fs eff3 (join aliasSub (b "inner")) (some (.file (b "x"))))
+  let coveredSubMounts : List SandboxMount := [
+    .readWrite rw3 (b "/rw"),
+    .readOnly aliasSub (b "/rw/sub"),
+    .readWrite aliasSub (b "/rw_sub"),
+    .readOnly leafB (b "/rw/sub/inner/leaf")
+  ]
+  let coveredPin := join aliasSub (b "inner")
+  assertTrue "model-covered-sub-no-remove" (!hostWriteAllowed w3.fs coveredSubMounts coveredPin none)
+  assertTrue "model-covered-sub-no-file"
+    (!hostWriteAllowed w3.fs coveredSubMounts coveredPin (some (.file (b "x"))))
+  assertTrue "model-covered-sub-no-symlink"
+    (!hostWriteAllowed w3.fs coveredSubMounts coveredPin (some (.symlink (b "/x"))))
+  assertTrue "model-covered-sub-dir-kind"
+    (hostWriteAllowed w3.fs coveredSubMounts coveredPin (some (.dir false)))
+  let checkMovableAlias (tag subRel aliasBox renameSrc renameDst : String)
+      (rwAlias recreateFile : Bool) : IO Unit := do
+    let dir := join root (b tag)
+    let rwDir := join dir (b "rw")
+    let subDir := join rwDir (b subRel)
+    let leafDir := join dir (b "leaf")
+    mkDirs [join subDir (b "inner/leaf"), join rwDir (b "ro_wrap/mid"), leafDir]
+    mustFs s!"{tag} leaf" (writeFile (join leafDir (b "f.txt")) (b "leaf-secret"))
+    let aliasMount :=
+      if rwAlias then SandboxMount.readWrite subDir (b aliasBox)
+      else .readOnly subDir (b aliasBox)
+    let recreate :=
+      if recreateFile then
+        s!"os.mkdir({repr renameSrc})\npathlib.Path({repr (renameSrc ++ "/inner")}).write_bytes(b'f')\n"
+      else ""
+    let py :=
+      "import os, pathlib\n" ++
+      s!"os.rename({repr renameSrc}, {repr renameDst})\n" ++
+      recreate ++
+      s!"assert pathlib.Path({repr (aliasBox ++ "/inner/leaf/f.txt")}).read_bytes() == b'leaf-secret'\n"
+    let res ← runChecked tag dir { available := true } {
+      program := b "/usr/bin/python3"
+      args := #[b "-c", b py]
+      env := #[(b "PYTHONCOERCECLOCALE", b "0")]
+      mounts := #[.readWrite rwDir (b "/rw"), aliasMount, .readOnly leafDir (b (aliasBox ++ "/inner/leaf"))]
+    }
+    match res with
+    | .ok r =>
+      assertTrue s!"{tag}-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
+        (r.outcome == .exited 0 && r.stderr.isEmpty)
+    | .error e => fail s!"{tag} unexpected error: {repr e}"
+  checkMovableAlias "pin_move_ro" "sub" "/rw/ro_wrap/mid" "/rw/sub" "/rw/sub_moved" false false
+  checkMovableAlias "pin_move_ro_replace" "sub" "/ro" "/rw/sub" "/rw/sub_moved" false true
+  checkMovableAlias "pin_move_rw" "sub" "/rw2" "/rw/sub" "/rw/sub_moved" true false
+  checkMovableAlias "pin_move_deep" "d1/d2/sub" "/ro" "/rw/d1" "/rw/d1_moved" false false
   assertTrue "model-pin-sibling-allowed"
     (hostWriteAllowed w3.fs eff3 (join rw3 (b "a/other.txt")) (some (.file (b "ok"))))
   let roOnlyMounts : List SandboxMount := [.readOnly expRo (b "/ro"), .readOnly leaf2 (b "/ro/inner/leaf")]
