@@ -1003,6 +1003,12 @@ private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
   expectErr traces "zstd.window2GiBTwoBlock" (.decompress .zstd zWindow2GiBTwoBlock) .corruptData
   expectErr traces "zstd.8192PlusWindowOver128MiB"
     (.decompressWith .zstd { maxOutputBytes := some 64 } (z8192 ++ zOver128)) .corruptData
+  expectErr traces "zstd.8192PlusSingleSegOver128_4"
+    (.decompressWith .zstd { maxOutputBytes := some 64 } (z8192 ++ zSingleSegOver128_4)) .corruptData
+  expectErr traces "zstd.8192PlusSingleSegOver128_8"
+    (.decompressWith .zstd { maxOutputBytes := some 64 } (z8192 ++ zSingleSegOver128_8)) .corruptData
+  expectErr traces "zstd.8192PlusSingleSegHighBits8"
+    (.decompressWith .zstd { maxOutputBytes := some 64 } (z8192 ++ zSingleSegHighBits8)) .corruptData
   let xHiT1Res ← runProgram "/usr/bin/xz" "/bin/xz" #["-c", "-q", "-T1"] hi
   assertTrue "xz -c -q -T1 failed" (xHiT1Res.status == .exited 0 && 29 ≤ xHiT1Res.stdout.size)
   let xzTrunc29 := xHiT1Res.stdout.extract 0 29
