@@ -6,6 +6,11 @@
       "external_boundary": true,
       "fuzz_suite": "clock"
     },
+    "LeanSwe.Io.Compress": {
+      "deps": ["LeanSwe.Io.Process"],
+      "external_boundary": true,
+      "fuzz_suite": "compress"
+    },
     "LeanSwe.Io.EnvVars": {
       "deps": [],
       "external_boundary": true,
