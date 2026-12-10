@@ -21,6 +21,11 @@
       "external_boundary": true,
       "fuzz_suite": "fs"
     },
+    "LeanSwe.Io.Git": {
+      "deps": ["LeanSwe.Io.Clock", "LeanSwe.Io.EnvVars", "LeanSwe.Io.Process"],
+      "external_boundary": true,
+      "fuzz_suite": "git"
+    },
     "LeanSwe.Io.Process": {
       "deps": ["LeanSwe.Io.Fs"],
       "external_boundary": true,
