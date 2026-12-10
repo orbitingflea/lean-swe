@@ -32,12 +32,14 @@ old gzip `1f 9e 08`, pack (`1f 1e`), lzh (`1f a0`), and PKZIP inputs, and traili
 `.corruptData`. `xz` passes `--format=xz`, requires supported integrity-check
 IDs in `{0x0, 0x1, 0x4, 0xa}`, accepts 4-byte-aligned zero stream padding between and after streams
 per the XZ format, and rejects leading, misaligned, or non-zero trailing bytes as `.corruptData`.
-`zstd` is invoked for decompression with `-d -c -q --no-progress --long=31`, accepts RFC 8878 data
-frames whose declared decoding window size is at most `2^31` bytes (2 GiB, matching 64-bit `zstd`'s
-`ZSTD_WINDOWLOG_MAX = 31` limit) and skippable frames, validates frame headers and block boundaries
-across every concatenated frame after exit `0` or `.outputTooLarge` because `zstd -d` auto-detects
-foreign formats, and rejects frames requiring a window larger than `2^31` bytes as well as trailing
-zero or non-zero bytes as `.corruptData`.
+`zstd` is invoked for decompression with `-d -c -q --no-progress` (default `2^27`-byte / 128 MiB
+window limit), accepts RFC 8878 data frames whose declared decoding window size is at most `2^27`
+bytes (128 MiB) and skippable frames, validates frame headers and block boundaries across every
+concatenated frame after exit `0` or subprocess `.outputTooLarge` because `zstd -d` auto-detects
+foreign formats, and rejects frames declaring a window larger than `2^27` bytes
+(`Window_Descriptor > 0x88` when `Single_Segment_Flag = 0`, or decoded `Frame_Content_Size > 2^27`
+when `Single_Segment_Flag = 1`) on both exit `0` and subprocess `.outputTooLarge`, as well as
+trailing zero or non-zero bytes, as `.corruptData`.
 
 Each call invokes `/usr/bin/<codec>` directly via `LeanSwe.Io.Process.run`, falling back to
 `/bin/<codec>` only on `ProcessError.notFound`, with fixed argv arrays and clean environment
@@ -47,8 +49,9 @@ inheritance precondition). When `timeoutMs = some ms`, a single monotonic deadli
 `/usr/bin/<codec>` call, the `/bin/<codec>` fallback on `ProcessError.notFound` (returning
 `.error .timedOut` immediately if expired, otherwise passing the remaining millisecond budget
 rounded up so the fallback cannot time out before the caller's deadline while exceeding it by less
-than 1 millisecond), and post-run `gzip`, `xz`, or `zstd` framing validation (checked between 4,096-step
-chunks on both `.ok (.exited 0)` and `.error .outputTooLarge`). When `timeoutMs = none`, the clock
+than 1 millisecond), and post-run framing validation (checked between 4,096-step chunks on both
+`.ok (.exited 0)` and `.error .outputTooLarge` for `gzip` and `zstd`, and only on subprocess
+`.error .outputTooLarge` for `xz`). When `timeoutMs = none`, the clock
 is not consulted and the incremental framing validator runs to completion using its finite bound.
 
 Error mapping: `notFound`, `permissionDenied`, `notDir`, `notExecutable`, and `symlinkLoop` map to
@@ -56,7 +59,8 @@ Error mapping: `notFound`, `permissionDenied`, `notDir`, `notExecutable`, and `s
 post-symlink `ENAMETOOLONG`), signal termination, and non-zero exit during compression map to
 `.commandFailed`; during decompression, exit codes `126` and `127` and any non-zero exit whose
 `stderr` contains ASCII case-insensitive `"cannot allocate memory"`, `"memory usage limit"`,
-`"out of memory"`, `"not enough memory"`, or `"memory_exhausted"` map to `.commandFailed`, while all
+`"out of memory"`, `"not enough memory"`, `"memory_exhausted"`, or
+`"failed creating i/o thread pool"` map to `.commandFailed`, while all
 remaining non-zero exit codes outside `{126, 127}` without those diagnostic substrings (and
 post-execution `gzip`, `xz`, or `zstd` framing rejections) map to `.corruptData`; `outputTooLarge`
 (passing framing validation on decompression)
@@ -69,13 +73,17 @@ the subprocess pipe cap to `none` when `cap + 4096 >= UInt64.size` while still c
 if outer framing fails (for example, a truncated stream or trailing garbage) and `.outputTooLarge`
 when outer framing passes even if inner unchecked fields are corrupt (`gzip`: `FHCRC`, `CRC32`,
 `ISIZE`, incomplete Huffman trees, and out-of-window LZ77 distances; `zstd`: `Block_Maximum_Size`,
-compressed block payload, `Frame_Content_Size`, missing dictionary, and 4-byte checksum), and `xz`
-validates stream headers, block headers, LZMA2 chunk framing, index records, footers, and 4-byte
-zero stream padding forward up to the first complete LZMA2 chunk pushing cumulative uncompressed
-bytes past `cap` (returning `.corruptData` when an unsupported integrity-check ID or outer framing
-error appears while cumulative uncompressed bytes are at most `cap`, and `.outputTooLarge` once
-cumulative uncompressed bytes in streams with valid supported headers and outer framing exceed
-`cap`).
+compressed block payload, `Frame_Content_Size` decoded-length match, missing dictionary, and 4-byte
+checksum), while for `xz` the incremental Lean framing scan runs only on subprocess
+`ProcessError.outputTooLarge` (because exit `0` from `xz --format=xz` already rejects empty input,
+foreign formats, unsupported integrity-check IDs, and leading, misaligned, or non-zero trailing
+padding). On subprocess `ProcessError.outputTooLarge`, `xz` validates stream headers, block
+headers, LZMA2 chunk framing, index records, footers, and 4-byte zero stream padding forward up to
+the first complete LZMA2 chunk pushing cumulative uncompressed bytes past `cap` (returning
+`.corruptData` when an unsupported integrity-check ID or outer framing error appears while
+cumulative uncompressed bytes are at most `cap`, and `.outputTooLarge` once cumulative uncompressed
+bytes in streams with valid supported headers and outer framing exceed `cap`); standalone block
+check-sum, index CRC-32, and filter-property validation on completed blocks is delegated to `xz`.
 
 Neither `compress`, `compressWith`, `decompress`, nor `decompressWith` modifies filesystem paths or
 the caller's process environment, or leaves live or zombie child processes behind after return
@@ -147,7 +155,7 @@ def decompressWith (codec : Codec) (opts : DecompressOptions) (input : ByteArray
   let deadlineNs? ← startDeadline opts.timeoutMs
   let res ← runCodec codec deadlineNs? opts.timeoutMs fun timeoutMs prog =>
     mkDecompressSpec codec { opts with timeoutMs } input prog
-  match classifyDecompressResult opts.maxOutputBytes res with
+  match classifyDecompressResult codec opts.maxOutputBytes res with
   | .done out => return out
   | .checkFraming ifValid =>
     match ← checkFramingWithDeadline deadlineNs? opts.maxOutputBytes codec input with

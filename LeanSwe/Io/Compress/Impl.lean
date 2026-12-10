@@ -77,7 +77,7 @@ private def compressArgs (codec : Codec) (opts : CompressOptions) : Array ByteAr
   withThreads.map String.toUTF8
 
 private def decompressArgs : Codec → Array ByteArray
-  | .zstd => (#["-d", "-c", "-q", "--no-progress", "--long=31"]).map String.toUTF8
+  | .zstd => (#["-d", "-c", "-q", "--no-progress"]).map String.toUTF8
   | .xz => (#["-d", "-c", "-q", "-T1", "--format=xz"]).map String.toUTF8
   | .gzip => (#["-d", "-c", "-n", "-q"]).map String.toUTF8
 
@@ -398,6 +398,15 @@ private def isZstdSkippableMagic (b0 b1 b2 b3 : UInt8) : Bool :=
 private def isZstdDataMagic (b0 b1 b2 b3 : UInt8) : Bool :=
   b0 == 0x28 && b1 == 0xB5 && b2 == 0x2F && b3 == 0xFD
 
+private def zstdMaxWindowDesc : UInt8 := 0x88
+
+private def zstdMaxWindowBytes : Nat := 134217728
+
+private def readU64LE (bs : ByteArray) (pos : Nat) : Option Nat := do
+  let lo ← readU32LE bs pos
+  let hi ← readU32LE bs (pos + 4)
+  some (lo ||| (hi <<< 32))
+
 private def parseZstdDataHeader (bs : ByteArray) (pos : Nat) : Option (Nat × Bool) :=
   if h : pos + 5 ≤ bs.size then
     let fhd := bs[pos + 4]
@@ -419,9 +428,21 @@ private def parseZstdDataHeader (bs : ByteArray) (pos : Nat) : Option (Nat × Bo
         | 1 => 2
         | 2 => 4
         | _ => 8
-      let afterHdr := pos + 5 + wndBytes + dictBytes + fcsBytes
+      let fcsPos := pos + 5 + wndBytes + dictBytes
+      let afterHdr := fcsPos + fcsBytes
       if afterHdr ≤ bs.size then
-        some (afterHdr, hasChecksum)
+        let windowOk :=
+          if singleSeg then
+            match fcsFlag with
+            | 2 => (readU32LE bs fcsPos).any (· ≤ zstdMaxWindowBytes)
+            | 3 => (readU64LE bs fcsPos).any (· ≤ zstdMaxWindowBytes)
+            | _ => true
+          else
+            (bs[pos + 5]?).any (· ≤ zstdMaxWindowDesc)
+        if windowOk then
+          some (afterHdr, hasChecksum)
+        else
+          none
       else
         none
   else
@@ -741,7 +762,8 @@ private def oomMarkers : Array ByteArray :=
     "memory usage limit".toUTF8,
     "out of memory".toUTF8,
     "not enough memory".toUTF8,
-    "memory_exhausted".toUTF8
+    "memory_exhausted".toUTF8,
+    "failed creating i/o thread pool".toUTF8
   ]
 
 private def isOperationalDecompressExit (code : UInt8) (stderr : ByteArray) : Bool :=
@@ -775,7 +797,7 @@ def classifyCompressResult (maxOutputBytes : Option Nat) :
     | .exited _ | .signaled _ => .error .commandFailed
 
 /-- Classify a raw subprocess result from decompression prior to deadline-bounded framing checks. -/
-def classifyDecompressResult (maxOutputBytes : Option Nat) :
+def classifyDecompressResult (codec : Codec) (maxOutputBytes : Option Nat) :
     Except ProcessError RunResult → DecompressDecision
   | .error e =>
     if isToolMissingError e then .done (.error .toolNotFound)
@@ -786,10 +808,12 @@ def classifyDecompressResult (maxOutputBytes : Option Nat) :
   | .ok res =>
     match res.status with
     | .exited 0 =>
-      if maxOutputBytes.all (res.stdout.size ≤ ·) then
-        .checkFraming (.ok res.stdout)
-      else
-        .checkFraming (.error .outputTooLarge)
+      let out :=
+        if maxOutputBytes.all (res.stdout.size ≤ ·) then
+          .ok res.stdout
+        else
+          .error .outputTooLarge
+      if codec == .xz then .done out else .checkFraming out
     | .exited code =>
       .done (.error (if isOperationalDecompressExit code res.stderr then .commandFailed else .corruptData))
     | .signaled _ => .done (.error .commandFailed)
