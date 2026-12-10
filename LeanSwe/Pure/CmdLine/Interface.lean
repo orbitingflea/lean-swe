@@ -4,7 +4,7 @@ import LeanSwe.Pure.CmdLine.Impl
 namespace LeanSwe.Pure.CmdLine
 
 /--
-Validate `spec` and every nested subcommand against the schema contract.
+Validate `spec` and every nested subcommand against the schema contract, returning `CmdLineError.invalidSpec` when invalid.
 
 Checks command names (non-empty, not starting with `-`, no NUL or whitespace `' '`, `'\t'`, `'\n'`,
 `'\r'`), option names (checked only to be non-empty), at least one of `long` or `short`, long flag
@@ -13,13 +13,13 @@ not `"help"` or `"version"`, and not starting with `"no-"` for `.bool` options),
 in byte range `0x21`..`0x7E` (excluding `'-'` and `'='`), non-empty `.choice` lists of distinct
 non-empty strings, environment variable names (non-empty, no `=` or NUL), disjointness of `default`
 from `required` and `repeatable`, parseability of defaults, visibility uniqueness of `name`, `long`,
-`short`, and `envVar` across inherited ancestor global options and the node's own options (including
+`short`, and `envVar` across inherited ancestor options and the node's own options (including
 collisions with `"no-<bool>"`, `-h` when `shortHelp` is enabled, and `-V` when `shortVersion` is
 enabled with an effective version), parent-command restrictions (commands with subcommands declare
-no positional arguments, mark all local options `global`, and use distinct subcommand names), and
-positional argument layout
-(distinct non-empty names, no argument after a `variadic` argument, no `required` argument after an
-optional argument, and defaults only on optional non-variadic arguments).
+no positional arguments and use distinct subcommand names; all options declared on a command with
+subcommands are inherited unconditionally by every nested subcommand), and positional argument
+layout (distinct non-empty names, no argument after a `variadic` argument, no `required` argument
+after an optional argument, and defaults only on optional non-variadic arguments).
 -/
 def validateSpec (spec : CommandSpec) : Except CmdLineError Unit :=
   Impl.validateSpec spec
@@ -44,8 +44,10 @@ literally as positionals.
 
 Resolution emits visible options in declaration order with precedence CLI over the first matching
 `env` entry when non-empty (an empty first matching `env` entry shadows later entries for the same
-key and falls through), then `default`, then `missingOption` if `required`, then `[.bool false]`
-for unset optional non-repeatable booleans, omitting all other absent options.
+key and falls through; for repeatable `.bool` options, a non-empty `env` value accepts only truthy
+boolean literals and returns `invalidValue` on falsy or unrecognized literals), then `default`,
+then `missingOption` if `required`, then `[.bool false]` for unset optional non-repeatable
+booleans, omitting all other absent options.
 -/
 def parse (spec : CommandSpec) (args : List String) (env : List (String × String) := []) :
     Except CmdLineError ParseResult :=

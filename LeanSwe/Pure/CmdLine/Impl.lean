@@ -220,10 +220,6 @@ def optEnvVarsDistinct : List OptSpec → Bool
     (match opt.envVar with | none => true | some k => !hasEnvEq k rest) &&
     optEnvVarsDistinct rest
 
-def allGlobal : List OptSpec → Bool
-  | [] => true
-  | opt :: rest => opt.global && allGlobal rest
-
 def hasSubName (target : String) : List CommandSpec → Bool
   | [] => false
   | sub :: rest => sub.name == target || hasSubName target rest
@@ -270,77 +266,24 @@ def validNode (inherited : List OptSpec) (effVer : Option String) (node : Comman
   optReservedShortsOk node.shortHelp (node.shortVersion && effVer.isSome) visible &&
   optEnvVarsDistinct visible &&
   (if node.subcommands.isEmpty then true
-   else node.args.isEmpty && allGlobal node.options && subNamesDistinct node.subcommands) &&
+   else node.args.isEmpty && subNamesDistinct node.subcommands) &&
   argNamesDistinct node.args &&
   validArgOrder false false node.args
 
-structure ValidateFrame where
-  inherited : List OptSpec
-  effectiveVersion : Option String
-  node : CommandSpec
-
-def pushSubFrames (visible : List OptSpec) (effVer : Option String) :
-    List CommandSpec → List ValidateFrame → List ValidateFrame
-  | [], acc => acc
-  | sub :: rest, acc =>
-    pushSubFrames visible effVer rest
-      ({ inherited := visible, effectiveVersion := effectiveVersion effVer sub.version, node := sub } :: acc)
-
-private theorem foldl_stackWeight_shift (frames : List ValidateFrame) (init : Nat) :
-    frames.foldl (fun acc frame => acc + sizeOf frame.node) init =
-      init + frames.foldl (fun acc frame => acc + sizeOf frame.node) 0 := by
-  induction frames generalizing init with
-  | nil => simp
-  | cons f fs ih =>
-    simp only [List.foldl_cons, Nat.zero_add]
-    rw [ih (init + sizeOf f.node), ih (sizeOf f.node)]
-    omega
-
-private theorem pushSubFrames_weight (visible : List OptSpec) (effVer : Option String)
-    (subs : List CommandSpec) (acc : List ValidateFrame) :
-    (pushSubFrames visible effVer subs acc).foldl (fun a f => a + sizeOf f.node) 0 ≤
-      sizeOf subs + acc.foldl (fun a f => a + sizeOf f.node) 0 := by
-  induction subs generalizing acc with
-  | nil => simp [pushSubFrames]
-  | cons s ss ih =>
-    simp only [pushSubFrames]
-    have h := ih ({ inherited := visible, effectiveVersion := effectiveVersion effVer s.version, node := s } :: acc)
-    have hcons :
-        ({ inherited := visible, effectiveVersion := effectiveVersion effVer s.version, node := s } :: acc).foldl
-          (fun a f => a + sizeOf f.node) 0 =
-        sizeOf s + acc.foldl (fun a f => a + sizeOf f.node) 0 := by
-      simp only [List.foldl_cons, Nat.zero_add]
-      exact foldl_stackWeight_shift acc (sizeOf s)
-    rw [hcons] at h
-    simp only [List.cons.sizeOf_spec]
-    omega
-
-def validateStack (frames : List ValidateFrame) : Bool :=
-  match frames with
-  | [] => true
-  | frame :: rest =>
-    if validNode frame.inherited frame.effectiveVersion frame.node then
-      let visible := frame.inherited ++ frame.node.options
-      validateStack (pushSubFrames visible frame.effectiveVersion frame.node.subcommands rest)
-    else
-      false
-termination_by frames.foldl (fun acc frame => acc + sizeOf frame.node) 0
-decreasing_by
-  have hpush := pushSubFrames_weight (frame.inherited ++ frame.node.options)
-    frame.effectiveVersion frame.node.subcommands rest
-  have hcons :
-      (frame :: rest).foldl (fun acc f => acc + sizeOf f.node) 0 =
-        sizeOf frame.node + rest.foldl (fun acc f => acc + sizeOf f.node) 0 := by
-    simp only [List.foldl_cons, Nat.zero_add]
-    exact foldl_stackWeight_shift rest (sizeOf frame.node)
-  have hsub : sizeOf frame.node.subcommands < sizeOf frame.node := by
-    cases frame.node
-    simp only [CommandSpec.mk.sizeOf_spec]
-    omega
-  omega
+def validateTree (inherited : List OptSpec) (effVer : Option String) : CommandSpec → Bool
+  | .mk name version shortHelp shortVersion options args subcommands =>
+    let node : CommandSpec := .mk name version shortHelp shortVersion options args subcommands
+    validNode inherited effVer node &&
+      validateSubcommands (inherited ++ options) effVer subcommands
+where
+  validateSubcommands (visible : List OptSpec) (effVer : Option String) : List CommandSpec → Bool
+    | [] => true
+    | sub :: rest =>
+      validateTree visible (effectiveVersion effVer sub.version) sub &&
+        validateSubcommands visible effVer rest
 
 def validateSpec (spec : CommandSpec) : Except CmdLineError Unit :=
-  if validateStack [{ inherited := [], effectiveVersion := spec.version, node := spec }] then
+  if validateTree [] spec.version spec then
     .ok ()
   else
     .error .invalidSpec
@@ -463,9 +406,14 @@ def resolveOptions (visible : List OptSpec) (recorded : List (String × List Opt
           | none => none
       match envVal? with
       | some raw =>
-        match parseValue opt.kind raw with
-        | some v => resolveOptions rest recorded env ((opt.name, [v]) :: acc)
-        | none => .error (.invalidValue opt.name raw)
+        if opt.kind == .bool && opt.repeatable then
+          match parseValue .bool raw with
+          | some (.bool true) => resolveOptions rest recorded env ((opt.name, [.bool true]) :: acc)
+          | _ => .error (.invalidValue opt.name raw)
+        else
+          match parseValue opt.kind raw with
+          | some v => resolveOptions rest recorded env ((opt.name, [v]) :: acc)
+          | none => .error (.invalidValue opt.name raw)
       | none =>
         match resolveOptFallback opt acc with
         | .ok nextAcc => resolveOptions rest recorded env nextAcc

@@ -46,8 +46,6 @@ structure OptSpec where
   default : Option String := none
   /-- Optional environment variable consulted when omitted on CLI. -/
   envVar : Option String := none
-  /-- Parent commands (with non-empty `subcommands`) must set `global := true` on every local option (all of which propagate to subcommands); has no effect on leaf commands. -/
-  global : Bool := false
   deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- Declarative specification for a single positional CLI argument. -/
@@ -74,7 +72,7 @@ structure CommandSpec where
   shortHelp : Bool := true
   /-- Whether `-V` acts as a shorthand for `--version` when an effective version is set. -/
   shortVersion : Bool := true
-  /-- Options declared directly on this command. -/
+  /-- Options declared directly on this command. On a command with subcommands, all declared options are inherited unconditionally by every nested subcommand. -/
   options : List OptSpec := []
   /-- Positional arguments declared on this command. -/
   args : List ArgSpec := []
@@ -161,7 +159,7 @@ inductive CmdLineError where
   | missingArgument (argName : String)
   /-- An extra positional token on a leaf command or any token after `--` on a parent command in `parse`, or an extra or out-of-order trailing argument key or multi-value non-variadic entry (reporting `argName`) in `renderArgs`. -/
   | unexpectedArgument (token : String)
-  /-- A raw string failed parsing for `name`, or `renderArgs` found a mistyped value, a non-`true` repeatable boolean, or `false` on a short-only required or default-`true` non-repeatable boolean. -/
+  /-- A raw string failed parsing for `name` (including a falsy non-empty environment value on a repeatable `.bool` option), or `renderArgs` found a mistyped value, a non-`true` repeatable boolean, or `false` on a short-only required or default-`true` non-repeatable boolean. -/
   | invalidValue (name : String) (raw : String)
   /-- A token did not match any declared subcommand name. -/
   | unknownSubcommand (token : String)
