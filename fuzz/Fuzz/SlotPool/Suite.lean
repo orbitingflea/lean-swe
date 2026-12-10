@@ -1,5 +1,6 @@
 import Fuzz.Common.Rng
 import Fuzz.Common.Suite
+import Fuzz.Fs.Sysctl
 import LeanSwe.Io.Clock.Interface
 import LeanSwe.Io.Fs.Interface
 import LeanSwe.Io.SlotPool.Interface
@@ -24,6 +25,12 @@ private opaque rawMksock (path : @& ByteArray) (mode : UInt32) : IO Bool
 @[extern "leanswe_fuzz_fs_get_creds"]
 private opaque rawGetCreds : IO (UInt32 × UInt32 × Array UInt32)
 
+@[extern "leanswe_fuzz_fs_lstat_meta"]
+private opaque rawLstatMeta (path : @& ByteArray) : IO (Option (UInt32 × UInt32 × UInt32))
+
+@[extern "leanswe_fuzz_fs_set_umask"]
+private opaque rawSetUmask (mask : UInt32) : IO UInt32
+
 private def tightSlackNs : Nat := 500_000_000
 private def clampSlackNs : Nat := 300_000_000
 
@@ -45,6 +52,14 @@ private structure Harness where
   worldRootRef : IO.Ref ByteArray
   skipDirRef : IO.Ref (Option ByteArray)
   trackedPoolsRef : IO.Ref (Std.HashMap ByteArray Nat)
+  protectedSymlinks : Bool
+  protectedRegular : UInt8
+  protectedFifos : UInt8
+
+private structure FsSnap where
+  nodes : Std.HashMap AbsPath Node := {}
+  owners : Std.HashMap AbsPath (UInt32 × UInt32) := {}
+  others : Std.HashMap AbsPath UInt32 := {}
 
 private def b (s : String) : ByteArray := s.toUTF8
 
@@ -64,14 +79,6 @@ private def join (dir name : ByteArray) : ByteArray :=
 
 private def repByte (byte : UInt8) (n : Nat) : ByteArray :=
   ByteArray.mk (Array.replicate n byte)
-
-private def makeMultiSegPath (prefixDir : ByteArray) (targetLen : Nat) : ByteArray := Id.run do
-  let mut out := prefixDir
-  while out.size < targetLen do
-    let rem := targetLen - out.size
-    let segLen := if rem > 201 then 200 else if rem == 201 then 199 else rem - 1
-    out := out.push 0x2f ++ repByte 0x61 segLen
-  out
 
 private def segLensOk (p : ByteArray) : Bool :=
   if p.size <= 1 || p.get! 0 != 0x2f || p.get! (p.size - 1) == 0x2f then
@@ -94,59 +101,157 @@ private def assertTrue (tag : String) (ok : Bool) : IO Unit := do
   if !ok then
     throw (IO.userError s!"slotpool fuzz failed ({tag})")
 
+private def makeMultiSegPath (tag : String) (prefixDir : ByteArray) (targetLen : Nat) :
+    IO ByteArray := do
+  assertTrue s!"{tag}: targetLen too short" (targetLen >= prefixDir.size + 2)
+  let mut out := prefixDir
+  while out.size < targetLen do
+    let rem := targetLen - out.size
+    let segLen := if rem > 202 then 200 else if rem == 202 then 199 else rem - 1
+    out := out.push 0x2f ++ repByte 0x61 segLen
+  assertTrue s!"{tag}: invalid generated path" (out.size == targetLen && segLensOk out)
+  pure out
+
 private def mustFsOk (tag : String) (act : IO (Except FsError Unit)) : IO Unit := do
   match ← act with
   | .ok () => pure ()
   | .error e => throw (IO.userError s!"{tag}: fs op failed: {repr e}")
 
-private def insertAncestors (nodes : Std.HashMap AbsPath Node) (ap : AbsPath) :
-    Std.HashMap AbsPath Node :=
-  let rec go (acc : Std.HashMap AbsPath Node) (built rest : List ByteArray) :
-      Std.HashMap AbsPath Node :=
-    match rest with
-    | [] => acc
-    | seg :: tail =>
-      let next := built ++ [seg]
-      let key : AbsPath := ⟨next⟩
-      let acc' := if acc.contains key then acc else acc.insert key (.dir 0o755)
-      go acc' next tail
-  go (nodes.insert .root (.dir 0o755)) [] ap.segments.dropLast
+private def readUmask : IO UInt32 := do
+  let cur ← rawSetUmask 0o022
+  discard <| rawSetUmask cur
+  pure (cur &&& 0o777)
 
-private partial def collectNodes (tag : String) (skipDir? : Option ByteArray) (dir : ByteArray)
-    (nodes : Std.HashMap AbsPath Node) : IO (Std.HashMap AbsPath Node) := do
-  let some ap := LeanSweProofs.Io.Fs.Model.parseCanonical? dir
-    | throw (IO.userError s!"{tag}: non-canonical snapshot path")
-  match ← lstat dir with
-  | .ok (.file _ mode) =>
-    let .ok bs ← readFile dir
+private def recordEntry (tag : String) (raw : ByteArray) (ap : AbsPath) (snap : FsSnap) :
+    IO FsSnap := do
+  if snap.nodes.contains ap || snap.others.contains ap then
+    return snap
+  let some (md, u, g) ← rawLstatMeta raw
+    | throw (IO.userError s!"{tag}: lstat meta failed")
+  let mode := md &&& modeBitsMask
+  let owners := snap.owners.insert ap (u, g)
+  match ← lstat raw with
+  | .ok (.file _ _) =>
+    let .ok bs ← readFile raw
       | throw (IO.userError s!"{tag}: readFile failed")
-    pure (nodes.insert ap (.file bs (mode &&& modeBitsMask)))
+    pure { snap with nodes := snap.nodes.insert ap (.file bs mode), owners }
   | .ok (.symlink _) =>
-    let .ok tgt ← readLink dir
+    let .ok tgt ← readLink raw
       | throw (IO.userError s!"{tag}: readLink failed")
-    pure (nodes.insert ap (.symlink tgt))
-  | .ok (.other _) => pure nodes
-  | .ok (.dir mode) =>
-    let mut acc := nodes.insert ap (.dir (mode &&& modeBitsMask))
-    if skipDir? == some dir then
-      return acc
-    match ← listDir dir with
-    | .ok names =>
-      for name in names do
-        let child := join dir name
-        if child.size < 4096 then
-          acc ← collectNodes tag skipDir? child acc
-      pure acc
-    | .error e => throw (IO.userError s!"{tag}: listDir failed: {repr e}")
+    pure { snap with nodes := snap.nodes.insert ap (.symlink tgt), owners }
+  | .ok (.other _) =>
+    pure { snap with others := snap.others.insert ap mode, owners }
+  | .ok (.dir _) =>
+    pure { snap with nodes := snap.nodes.insert ap (.dir mode), owners }
   | .error e => throw (IO.userError s!"{tag}: lstat failed: {repr e}")
 
-private def snapshotWorld (tag : String) (skipDir? : Option ByteArray) (root : ByteArray) :
-    IO World := do
-  let some ap := LeanSweProofs.Io.Fs.Model.parseCanonical? root
+private def seedAncestors (tag : String) (ap : AbsPath) (snap0 : FsSnap) : IO FsSnap := do
+  let mut snap ← recordEntry tag (b "/") .root snap0
+  let mut segs : List ByteArray := []
+  for seg in ap.segments.dropLast do
+    segs := segs ++ [seg]
+    let cur : AbsPath := ⟨segs⟩
+    snap ← recordEntry tag (Io.Fs.Model.renderAbsPath cur) cur snap
+  pure snap
+
+private partial def collectNodes (tag : String) (skipDir? : Option ByteArray) (dir : ByteArray)
+    (snap0 : FsSnap) : IO FsSnap := do
+  let some ap := Io.Fs.Model.parseCanonical? dir
+    | throw (IO.userError s!"{tag}: non-canonical snapshot path")
+  let mut snap ← recordEntry tag dir ap snap0
+  if !(snap.nodes.get? ap matches some (.dir _)) || skipDir? == some dir then
+    return snap
+  match ← listDir dir with
+  | .ok names =>
+    for name in names do
+      let child := join dir name
+      if child.size < 4096 then
+        snap ← collectNodes tag skipDir? child snap
+    pure snap
+  | .error e => throw (IO.userError s!"{tag}: listDir failed: {repr e}")
+
+private def resolveLinkRaw (parSegs : List ByteArray) (target : ByteArray) : Option ByteArray :=
+  let (isAbs, segs, _) := Io.Fs.Model.parseTarget target
+  let resolved := segs.foldl (init := if isAbs then [] else parSegs) fun acc seg =>
+    if seg == b "." then acc
+    else if seg == b ".." then acc.dropLast
+    else acc ++ [seg]
+  let raw := Io.Fs.Model.renderAbsPath ⟨resolved⟩
+  if raw.size < 4096 then some raw else none
+
+private partial def seedExistingChain (tag : String) (skipDir? : Option ByteArray)
+    (raw : ByteArray) (snap0 : FsSnap) (fuel : Nat := 40) : IO FsSnap := do
+  if fuel == 0 then
+    return snap0
+  let some ap := Io.Fs.Model.parseCanonical? raw
+    | return snap0
+  let mut snap ← recordEntry tag (b "/") .root snap0
+  let mut segs : List ByteArray := []
+  for seg in ap.segments do
+    let parSegs := segs
+    segs := segs ++ [seg]
+    let cur : AbsPath := ⟨segs⟩
+    let curRaw := Io.Fs.Model.renderAbsPath cur
+    if (← rawLstatMeta curRaw).isNone then
+      return snap
+    snap ← recordEntry tag curRaw cur snap
+    if let some (.symlink tgt) := snap.nodes.get? cur then
+      if let some nextRaw := resolveLinkRaw parSegs tgt then
+        snap ← seedExistingChain tag skipDir? nextRaw snap (fuel - 1)
+  if (snap.nodes.get? ap matches some (.dir _)) && skipDir? != some raw then
+    match ← listDir raw with
+    | .ok names =>
+      for name in names do
+        let child := join raw name
+        if child.size < 4096 then
+          if let some childAp := Io.Fs.Model.parseCanonical? child then
+            snap ← recordEntry tag child childAp snap
+    | .error e => throw (IO.userError s!"{tag}: listDir failed: {repr e}")
+  pure snap
+
+private def snapshotRoot (tag : String) (h : Harness) (root : ByteArray)
+    (extraPath? : Option ByteArray := none)
+    (credsOverride? : Option (UInt32 × UInt32 × Array UInt32) := none) :
+    IO (World × Io.Fs.Model.HostMeta) := do
+  let skipDir? ← h.skipDirRef.get
+  let some ap := Io.Fs.Model.parseCanonical? root
     | throw (IO.userError s!"{tag}: non-canonical root")
-  let base := insertAncestors {} ap
-  let nodes ← collectNodes tag skipDir? root base
-  pure { fs := { nodes }, procs := {} }
+  let base ← seedAncestors tag ap {}
+  let walked ← collectNodes tag skipDir? root base
+  let snap ← match extraPath? with
+    | some p => seedExistingChain tag skipDir? p walked
+    | none => pure walked
+  let (euid, egid, grpArr) ← match credsOverride? with
+    | some creds => pure creds
+    | none => rawGetCreds
+  let groups := grpArr.foldl (init := ({} : Std.HashSet UInt32)) (·.insert ·)
+  let umask ← readUmask
+  let world : World := { fs := { nodes := snap.nodes }, procs := {} }
+  let host : Io.Fs.Model.HostMeta := {
+    umask
+    euid
+    egid
+    groups
+    owners := snap.owners
+    others := snap.others
+    protectedSymlinks := h.protectedSymlinks
+    protectedRegular := h.protectedRegular
+    protectedFifos := h.protectedFifos
+  }
+  pure (world, host)
+
+private def snapshotState (tag : String) (h : Harness) (extraPath? : Option ByteArray := none)
+    (credsOverride? : Option (UInt32 × UInt32 × Array UInt32) := none) :
+    IO (World × Io.Fs.Model.HostMeta) := do
+  snapshotRoot tag h (← h.worldRootRef.get) extraPath? credsOverride?
+
+private def poolKeyIn (w : World) (m : Io.Fs.Model.HostMeta) (raw : ByteArray) : ByteArray :=
+  match Io.Fs.Model.parseCanonical? raw with
+  | none => raw
+  | some ap =>
+    match Io.Fs.Model.resolvePath w m ap .followFinal with
+    | .found resolved _ _ => Io.Fs.Model.renderAbsPath resolved
+    | _ => raw
 
 private def statDevIno (tag : String) (path : ByteArray) : IO String := do
   let some p := String.fromUTF8? path
@@ -299,7 +404,9 @@ private def observeHeld (tag : String) (h : Harness) (poolDir : ByteArray) (tota
     (useObserver : Bool) : IO (Std.HashSet (ByteArray × Nat)) := do
   if !useObserver then
     return fallback
-  let tracked := (← h.trackedPoolsRef.get).insert poolDir totalSlots
+  let curTracked ← h.trackedPoolsRef.get
+  let mergedCap := max (curTracked.getD poolDir 0) totalSlots
+  let tracked := curTracked.insert poolDir mergedCap
   let mut observed : Std.HashSet (ByteArray × Nat) := fallback.fold (init := {}) fun acc kv =>
     if tracked.contains kv.1 then acc else acc.insert kv
   for (dir, cap) in tracked.toList do
@@ -315,17 +422,13 @@ private def observeHeld (tag : String) (h : Harness) (poolDir : ByteArray) (tota
 private def checkedWithSlot {α : Type} [BEq α] [Repr α] (tag : String) (h : Harness)
     (env : Env) (cfg : PoolConfig) (policy : WaitPolicy) (action : Nat → IO α)
     (allowObserver : Bool := true) : IO (Outcome α String × Nat) := do
-  let worldRoot ← h.worldRootRef.get
-  let skipDir? ← h.skipDirRef.get
   let prevState ← h.stateRef.get
-  let wBefore ← snapshotWorld s!"{tag}.wBefore" skipDir? worldRoot
-  let sBefore : State := { prevState with world := wBefore }
+  let (wBefore, mBefore) ← snapshotState s!"{tag}.wBefore" h (some cfg.poolDir)
+  let sBefore : State := { prevState with world := wBefore, host := mBefore }
   h.stateRef.set sBefore
-  let canObserve := allowObserver && env.status == .ready &&
+  let canObserve := allowObserver && env.lockingSupported &&
     !mustRejectConfig cfg && !mayRejectConfig cfg && cfg.totalSlots <= 8
-  let prevCap := (← h.trackedPoolsRef.get).get? cfg.poolDir
-  if canObserve then
-    h.trackedPoolsRef.modify (·.insert cfg.poolDir cfg.totalSlots)
+  let trackedKeyRef ← IO.mkRef (none : Option (ByteArray × Option Nat))
   let callsRef ← IO.mkRef 0
   let slotRef ← IO.mkRef (none : Option Nat)
   let preRef ← IO.mkRef (none : Option State)
@@ -340,47 +443,65 @@ private def checkedWithSlot {α : Type} [BEq α] [Repr α] (tag : String) (h : H
         acqEndRef.set (some tEnter)
       callsRef.modify (· + 1)
       slotRef.set (some slotIdx)
-      let fallbackIn := sBefore.held.insert (cfg.poolDir, slotIdx)
-      let heldIn ← observeHeld s!"{tag}.obsIn" h cfg.poolDir cfg.totalSlots env.alwaysBusy
+      let (wIn, mIn) ← snapshotState s!"{tag}.wIn" h (some cfg.poolDir)
+      let keyIn := poolKeyIn wIn mIn cfg.poolDir
+      if canObserve && (← trackedKeyRef.get).isNone then
+        let prevCap := (← h.trackedPoolsRef.get).get? keyIn
+        trackedKeyRef.set (some (keyIn, prevCap))
+        h.trackedPoolsRef.modify fun mp => mp.insert keyIn (max (mp.getD keyIn 0) cfg.totalSlots)
+      let fallbackIn := sBefore.held.insert (keyIn, slotIdx)
+      let heldIn ← observeHeld s!"{tag}.obsIn" h keyIn cfg.totalSlots env.alwaysBusy
         fallbackIn canObserve
-      let wIn ← snapshotWorld s!"{tag}.wIn" skipDir? worldRoot
-      let preState : State := { world := wIn, held := heldIn }
+      let preState : State := { world := wIn, host := mIn, held := heldIn }
       preRef.set (some preState)
       h.stateRef.set preState
-      try
-        let val ← action slotIdx
+      let actRes : Except IO.Error α ←
+        try
+          pure (.ok (← action slotIdx))
+        catch e =>
+          pure (.error e)
+      match actRes with
+      | .ok val =>
         resRef.set (some (.ok val))
-        let heldOut ← observeHeld s!"{tag}.obsBodyOk" h cfg.poolDir cfg.totalSlots env.alwaysBusy
+        let heldOut ← observeHeld s!"{tag}.obsBodyOk" h keyIn cfg.totalSlots env.alwaysBusy
           (← h.stateRef.get).held canObserve
-        let wBody ← snapshotWorld s!"{tag}.wBodyOk" skipDir? worldRoot
-        tracePostRef.set (some { world := wBody, held := heldOut })
+        let (wBody, mBody) ← snapshotState s!"{tag}.wBodyOk" h (some cfg.poolDir)
+        tracePostRef.set (some { world := wBody, host := mBody, held := heldOut })
         pure val
-      catch e =>
+      | .error e =>
         resRef.set (some (.error e.toString))
-        let heldOut ← observeHeld s!"{tag}.obsBodyErr" h cfg.poolDir cfg.totalSlots env.alwaysBusy
+        let heldOut ← observeHeld s!"{tag}.obsBodyErr" h keyIn cfg.totalSlots env.alwaysBusy
           (← h.stateRef.get).held canObserve
-        let wBody ← snapshotWorld s!"{tag}.wBodyErr" skipDir? worldRoot
-        tracePostRef.set (some { world := wBody, held := heldOut })
+        let (wBody, mBody) ← snapshotState s!"{tag}.wBodyErr" h (some cfg.poolDir)
+        tracePostRef.set (some { world := wBody, host := mBody, held := heldOut })
         throw e with
     | .ok (.leased slotIdx val) => pure (.leased slotIdx val)
     | .ok .noSlot => pure .noSlot
     | .error e => pure (.err e)
   catch e =>
     let some slotIdx := ← slotRef.get | throw e
-    pure (.threw slotIdx e.toString)
+    if (← tracePostRef.get).isSome && ((← resRef.get) matches some (.error _)) then
+      pure (.threw slotIdx e.toString)
+    else
+      if let some (keyIn, prevCap) ← trackedKeyRef.get then
+        match prevCap with
+        | some c => h.trackedPoolsRef.modify (·.insert keyIn c)
+        | none => h.trackedPoolsRef.modify (·.erase keyIn)
+      throw e
   let tEnd ← nowMono
   let acqEnd := (← acqEndRef.get).getD tEnd
   let acquireElapsedNs := acqEnd - tStart
-  let heldAfter ← observeHeld s!"{tag}.obsAfter" h cfg.poolDir cfg.totalSlots env.alwaysBusy
+  let (wAfter, mAfter) ← snapshotState s!"{tag}.wAfter" h (some cfg.poolDir)
+  let keyAfter := poolKeyIn wAfter mAfter cfg.poolDir
+  let heldAfter ← observeHeld s!"{tag}.obsAfter" h keyAfter cfg.totalSlots env.alwaysBusy
     sBefore.held (canObserve && !(out matches .err _))
-  let wAfter ← snapshotWorld s!"{tag}.wAfter" skipDir? worldRoot
-  let postState : State := { world := wAfter, held := heldAfter }
-  if canObserve then
-    let stillHeld := heldAfter.fold (init := false) fun acc (d, _) => acc || d == cfg.poolDir
+  let postState : State := { world := wAfter, host := mAfter, held := heldAfter }
+  if let some (keyIn, prevCap) ← trackedKeyRef.get then
+    let stillHeld := heldAfter.fold (init := false) fun acc (d, _) => acc || d == keyIn
     if !stillHeld then
       match prevCap with
-      | some c => h.trackedPoolsRef.modify (·.insert cfg.poolDir c)
-      | none => h.trackedPoolsRef.modify (·.erase cfg.poolDir)
+      | some c => h.trackedPoolsRef.modify (·.insert keyIn c)
+      | none => h.trackedPoolsRef.modify (·.erase keyIn)
   let trace : ActionTrace α String := {
     calls := ← callsRef.get
     slot? := ← slotRef.get
@@ -395,20 +516,17 @@ private def checkedWithSlot {α : Type} [BEq α] [Repr α] (tag : String) (h : H
 
 private def expectErr (tag : String) (h : Harness) (expected : SlotPoolError) (cfg : PoolConfig)
     (policy : WaitPolicy := .noWait) (alwaysBusy : Std.HashSet Nat := {}) : IO Nat := do
-  let env : Env :=
-    if mustRejectConfig cfg || mayRejectConfig cfg then
-      { alwaysBusy, timeoutSlackNs := tightSlackNs }
-    else
-      { status := .err [expected], alwaysBusy, timeoutSlackNs := tightSlackNs }
+  let env : Env := { alwaysBusy, timeoutSlackNs := tightSlackNs }
   let (out, ns) ← checkedWithSlot tag h env cfg policy fun _ => pure ()
   assertTrue s!"{tag}: expected err({repr expected}), got {fmtOutcome out}" (out == .err expected)
   pure ns
 
 private def checkUnprivDenied (tag probe : String) (h : Harness) (poolDir : ByteArray) : IO Unit := do
   let cfg : PoolConfig := { poolDir, totalSlots := 1, pollIntervalMs := 1 }
-  let worldRoot ← h.worldRootRef.get
-  let skipDir? ← h.skipDirRef.get
-  let sBefore : State := { (← h.stateRef.get) with world := ← snapshotWorld s!"{tag}.w0" skipDir? worldRoot }
+  let unpriv : Option (UInt32 × UInt32 × Array UInt32) := some (65534, 65534, #[])
+  let prevState ← h.stateRef.get
+  let (w0, m0) ← snapshotState s!"{tag}.w0" h (some poolDir) unpriv
+  let sBefore : State := { prevState with world := w0, host := m0 }
   let res ← IO.Process.output { cmd := probe, args := #["unpriv-denied", toHex poolDir] }
   assertTrue s!"{tag}: probe exit={res.exitCode} stdout={res.stdout.trimAscii}" (res.exitCode == 0)
   let parts := res.stdout.trimAscii.toString.splitOn " "
@@ -426,7 +544,8 @@ private def checkUnprivDenied (tag probe : String) (h : Harness) (poolDir : Byte
         | throw (IO.userError s!"{tag}: malformed output '{res.stdout}'")
       pure (.leased idx (), ns)
     | _ => throw (IO.userError s!"{tag}: unexpected output '{res.stdout}'")
-  let post : State := { sBefore with world := ← snapshotWorld s!"{tag}.w1" skipDir? worldRoot }
+  let (w1, m1) ← snapshotState s!"{tag}.w1" h (some poolDir) unpriv
+  let post : State := { sBefore with world := w1, host := m1 }
   let trace : ActionTrace Unit String := {
     calls := 0
     slot? := none
@@ -434,10 +553,9 @@ private def checkUnprivDenied (tag probe : String) (h : Harness) (poolDir : Byte
     post := sBefore
     result? := none
   }
-  let env : Env := { status := .err [.permissionDenied], timeoutSlackNs := tightSlackNs }
-  let some sAfter := step env sBefore elapsedNs cfg .noWait trace out post
+  let env : Env := { timeoutSlackNs := tightSlackNs }
+  let some _ := step env sBefore elapsedNs cfg .noWait trace out post
     | throw (IO.userError s!"{tag}: model rejected out={fmtOutcome out} elapsedNs={elapsedNs}")
-  h.stateRef.set sAfter
   assertTrue s!"{tag}: expected permissionDenied, got {fmtOutcome out}" (out == .err .permissionDenied)
 
 private def runDirected (probe : String) (h : Harness) (sandbox : ByteArray) : IO Unit := do
@@ -445,11 +563,10 @@ private def runDirected (probe : String) (h : Harness) (sandbox : ByteArray) : I
   let sibFile := join sibDir (b "keep.txt")
   mustFsOk "sib.dir" (mkdir sibDir)
   mustFsOk "sib.file" (writeFile sibFile (b "untouched-slotpool-sibling"))
-  let sibBefore ← snapshotWorld "sib.w0" none sibDir
+  let (sibBefore, _) ← snapshotRoot "sib.w0" h sibDir
   let fastEnv : Env := { timeoutSlackNs := tightSlackNs }
   let badDir := join sandbox (b "never-created")
-  let over4096 := makeMultiSegPath ByteArray.empty 4096
-  assertTrue "over4096.len" (over4096.size == 4096 && segLensOk over4096)
+  let over4096 ← makeMultiSegPath "over4096" ByteArray.empty 4096
   let badPaths : Array ByteArray := #[
     b "",
     b "rel",
@@ -483,8 +600,7 @@ private def runDirected (probe : String) (h : Harness) (sandbox : ByteArray) : I
     { poolDir := nonUtf8Pool, totalSlots := 1 } .noWait fun _ => pure (9 : Nat)
   assertTrue s!"pool.nonutf8: got {fmtOutcome nuOut}" (nuOut == .leased 0 9)
   let boundRoot4095 := join sandbox (b "p4095")
-  let path4095 := makeMultiSegPath boundRoot4095 4095
-  assertTrue "path4095.len" (path4095.size == 4095 && segLensOk path4095)
+  let path4095 ← makeMultiSegPath "path4095" boundRoot4095 4095
   let boundaryPaths : Array (String × ByteArray) := #[
     ("bound.seg255", join sandbox (repByte 0x62 255)),
     ("bound.dots3", join sandbox (b "...")),
@@ -513,10 +629,28 @@ private def runDirected (probe : String) (h : Harness) (sandbox : ByteArray) : I
   let symDir := join sandbox (b "symdir")
   mustFsOk "sym.target" (mkdir symTarget)
   mustFsOk "sym.link" (symlink symTarget symDir)
-  let (symOut, _) ← checkedWithSlot "pool.symdir" h
-    { resolvedPoolDir? := some symTarget, timeoutSlackNs := tightSlackNs }
+  let (symOut, _) ← checkedWithSlot "pool.symdir" h fastEnv
     { poolDir := symDir, totalSlots := 1 } .noWait fun _ => pure (7 : Nat)
   assertTrue s!"pool.symdir: got {fmtOutcome symOut}" (symOut == .leased 0 7)
+  let (aliasFullOut, _) ← checkedWithSlot "pool.symalias.outer1" h fastEnv
+    { poolDir := symTarget, totalSlots := 1 } .noWait fun _ => do
+      let (inner, _) ← checkedWithSlot "pool.symalias.inner1" h fastEnv
+        { poolDir := symDir, totalSlots := 1 } .noWait fun _ => pure ()
+      assertTrue s!"pool.symalias.inner1: got {fmtOutcome inner}" (inner == .noSlot)
+      pure true
+  assertTrue s!"pool.symalias.outer1: got {fmtOutcome aliasFullOut}" (aliasFullOut == .leased 0 true)
+  let (aliasTwoOut, _) ← checkedWithSlot "pool.symalias.outer2" h fastEnv
+    { poolDir := symTarget, totalSlots := 2 } .noWait fun s0 => do
+      let (inner, _) ← checkedWithSlot "pool.symalias.inner2" h fastEnv
+        { poolDir := symDir, totalSlots := 2 } .noWait fun s1 => do
+          let (third, _) ← checkedWithSlot "pool.symalias.third2" h fastEnv
+            { poolDir := symTarget, totalSlots := 2 } .noWait fun _ => pure ()
+          assertTrue s!"pool.symalias.third2: got {fmtOutcome third}" (third == .noSlot)
+          pure s1
+      let .leased s1 _ := inner | throw (IO.userError s!"pool.symalias.inner2: {fmtOutcome inner}")
+      assertTrue s!"pool.symalias.distinct: {s0} == {s1}" (s0 != s1)
+      pure (s0, s1)
+  assertTrue s!"pool.symalias.outer2: got {fmtOutcome aliasTwoOut}" (aliasTwoOut == .leased 0 (0, 1))
   let wxDir := join sandbox (b "wx300")
   mustFsOk "wx.mk" (mkdir wxDir)
   mustFsOk "wx.chmod" (chmod wxDir 0o300)
@@ -671,19 +805,38 @@ private def runDirected (probe : String) (h : Harness) (sandbox : ByteArray) : I
       assertTrue s!"ipc.clamp.satPoll: got {fmtOutcome pSatClamp}" (pSatClamp == .noSlot)
     withHolder "ipc.delay1" probe ipcPool 2 80 fun inDelay1 _ hd1 => do
       signalHolder inDelay1 "go"
-      let env1 : Env := { alwaysBusy := setOfList [hs0], sometimesBusy := setOfList [hd1] }
+      let env1 : Env := {
+        alwaysBusy := setOfList [hs0]
+        sometimesBusy := setOfList [hd1]
+        freeAtNs := some 80_000_000
+        timeoutSlackNs := tightSlackNs
+      }
       let (pRel1, _) ← checkedWithSlot "ipc.wait.release" h env1 ipcCfg (.waitUpTo 2000)
         fun _ => pure ()
       assertTrue s!"ipc.wait.release: got {fmtOutcome pRel1}" (pRel1 == .leased hd1 ())
   withHolder "ipc.delay0" probe ipcPool 2 80 fun inDelay0 _ hd0 => do
     withHolder "ipc.hold1" probe ipcPool 2 0 fun _ _ hh1 => do
       signalHolder inDelay0 "go"
-      let envF : Env := { alwaysBusy := setOfList [hh1], sometimesBusy := setOfList [hd0] }
+      let envF : Env := {
+        alwaysBusy := setOfList [hh1]
+        sometimesBusy := setOfList [hd0]
+        freeAtNs := some 80_000_000
+        timeoutSlackNs := tightSlackNs
+      }
       let (pFor, _) ← checkedWithSlot "ipc.waitForever" h envF ipcCfg .waitForever fun _ => pure ()
       assertTrue s!"ipc.waitForever: got {fmtOutcome pFor}" (pFor == .leased hd0 ())
   withHolder "ipc.k0" probe ipcPool 2 0 fun _ _ hk0 => do
-    let (_, chK1, hk1) ← startHolder "ipc.k1" probe ipcPool 2 0
-    killChildSafe chK1
+    let (stdinK1, chK1, hk1) ← startHolder "ipc.k1" probe ipcPool 2 0
+    let killCode ←
+      try
+        assertTrue "ipc.k1.pid" (chK1.pid > 1)
+        chK1.kill
+        chK1.wait
+      catch e =>
+        killChildSafe chK1
+        throw e
+    discard (try stdinK1.isTty catch _ => pure false)
+    assertTrue s!"ipc.k1.killed: expected nonzero exit, got {killCode}" (killCode != 0)
     let (pReclaim, _) ← checkedWithSlot "ipc.sigkill" h
       { alwaysBusy := setOfList [hk0], timeoutSlackNs := tightSlackNs }
       ipcCfg .noWait fun _ => pure ()
@@ -695,14 +848,19 @@ private def runDirected (probe : String) (h : Harness) (sandbox : ByteArray) : I
   try
     let ready := (← chRace.stdout.getLine).trimAscii.toString
     assertTrue s!"race.ready: got '{ready}'" (ready == "READY")
-    let raceCfg : PoolConfig := { poolDir := racePool, totalSlots := 1, pollIntervalMs := 2 }
-    discard <| checkedWithSlot "race.acquire" h { sometimesBusy := setOfList [0] }
-      raceCfg (.waitUpTo 25) (fun _ => pure ()) false
+    let prevSkip ← h.skipDirRef.get
+    h.skipDirRef.set (some racePool)
+    try
+      let raceCfg : PoolConfig := { poolDir := racePool, totalSlots := 1, pollIntervalMs := 2 }
+      discard <| checkedWithSlot "race.acquire" h { sometimesBusy := setOfList [0] }
+        raceCfg (.waitUpTo 25) (fun _ => pure ()) false
+    finally
+      h.skipDirRef.set prevSkip
     waitExitZero "race.wait" chRace
   catch e =>
     killChildSafe chRace
     throw e
-  let sibAfter ← snapshotWorld "sib.w1" none sibDir
+  let (sibAfter, _) ← snapshotRoot "sib.w1" h sibDir
   let sibSame := sibBefore.fs.nodes.size == sibAfter.fs.nodes.size &&
     sibBefore.fs.nodes.fold (init := true) fun acc k v => acc && sibAfter.fs.nodes.get? k == some v
   assertTrue "sib.afterDirected" sibSame
@@ -796,12 +954,18 @@ private def runSlotPool (seed : UInt64) (steps : Nat) : IO Unit := do
     let observer ← startObserver probe
     let mut completed := false
     try
+      let protectedSymlinks := (← Fuzz.Fs.readSysctl "protected_symlinks" 1) == 1
+      let protectedRegular ← Fuzz.Fs.readSysctl "protected_regular" 2
+      let protectedFifos ← Fuzz.Fs.readSysctl "protected_fifos" 2
       let h : Harness := {
         observer
         stateRef := ← IO.mkRef ({} : State)
         worldRootRef := ← IO.mkRef sandbox
         skipDirRef := ← IO.mkRef none
         trackedPoolsRef := ← IO.mkRef {}
+        protectedSymlinks
+        protectedRegular
+        protectedFifos
       }
       runDirected probe h sandbox
       runRandom probe h sandbox seed steps

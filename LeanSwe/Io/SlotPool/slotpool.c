@@ -186,7 +186,8 @@ static struct timespec add_timeout_ms(struct timespec start, uint64_t timeout_ms
 static int open_slot_file(int dirfd, const char *name, int *fd_out, struct stat *st_out,
                           lean_obj_res *err_out) {
   int fd = openat_eintr(
-      dirfd, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666);
+      dirfd, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY,
+      0666);
   int have_probe = 0;
   struct stat st_probe;
   if (fd < 0) {
@@ -208,23 +209,37 @@ static int open_slot_file(int dirfd, const char *name, int *fd_out, struct stat 
       *err_out = map_errno(err);
       return -1;
     }
-    (void)close(pfd);
     if (!S_ISREG(st_probe.st_mode)) {
+      (void)close(pfd);
       *err_out = mk_slot_err(SLOT_INVALID_INPUT);
       return -1;
     }
+    char proc_path[48];
+    int pn = snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", pfd);
+    if (pn < 0 || (size_t)pn >= sizeof(proc_path)) {
+      (void)close(pfd);
+      *err_out = mk_io_err(EIO);
+      return -1;
+    }
     have_probe = 1;
-    fd = openat_eintr(dirfd, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+    do {
+      fd = open(proc_path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
       err = errno;
-      if (err == ENOENT) return 0;
-      if (err == ELOOP || err == EISDIR) {
+      (void)close(pfd);
+      if (err == ENOENT) {
+        *err_out = mk_io_err(err);
+        return -1;
+      }
+      if (err == ELOOP || err == EISDIR || err == ENXIO || err == ENODEV) {
         *err_out = mk_slot_err(SLOT_INVALID_INPUT);
         return -1;
       }
       *err_out = map_errno(err);
       return -1;
     }
+    (void)close(pfd);
   }
   if (fstat(fd, st_out) != 0) {
     int err = errno;

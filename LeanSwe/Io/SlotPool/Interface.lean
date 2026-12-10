@@ -26,13 +26,14 @@ parent setgid bit (`0o2000`) inherited by Linux directory creation, ignoring `EE
 intermediate directories created before a `mkdir(2)` failure remain on disk.
 
 Each scan visits slot indices `0 .. totalSlots - 1` in ascending order and first calls `openat(2)`
-on `slot-<i>.lock` with `O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and mode
-`0666` (masked by `umask`). On `EEXIST`, it probes the entry via `O_PATH | O_NOFOLLOW | O_CLOEXEC`
-and `fstat(2)`, returning `.error .invalidInput` uniformly for any non-regular entry (directories,
-symbolic links, FIFOs, Unix domain sockets, and device nodes) without calling `open(2)` on device
-nodes. Regular entries are then opened with `O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and
-checked with `fstat(2)` to remain regular with matching `(st_dev, st_ino)` (concurrent `ELOOP` or
-`EISDIR` during reopen also yields `.error .invalidInput`). Acquisition then invokes
+on `slot-<i>.lock` with `O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY`
+and mode `0666` (masked by `umask`). On `EEXIST`, it probes the entry via
+`O_PATH | O_NOFOLLOW | O_CLOEXEC` and `fstat(2)`, returning `.error .invalidInput` uniformly for any
+non-regular entry (directories, symbolic links, FIFOs, Unix domain sockets, and device nodes)
+without calling `open(2)` on device nodes. Regular probed entries are reopened via
+`/proc/self/fd/<fd>` (assuming mounted `/proc`) with `O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOCTTY` and
+checked with `fstat(2)` to remain regular with matching `(st_dev, st_ino)` (`ELOOP`, `EISDIR`,
+`ENXIO`, or `ENODEV` during reopen also yields `.error .invalidInput`). Acquisition then invokes
 `flock(fd, LOCK_EX | LOCK_NB)` and re-checks `(st_dev, st_ino)` via `fstatat(2)` with
 `AT_SYMLINK_NOFOLLOW`. Transient `ENOENT` or `(st_dev, st_ino)` mismatches are retried up to `4`
 times per slot within a scan pass; exhausting those `4` race retries marks only that slot busy for
@@ -66,8 +67,8 @@ scans separated by monotonic `TIMER_ABSTIME` sleeps of `pollIntervalMs` until a 
 Error mapping converts `ENOENT` to `.notFound`, `ENOTDIR` to `.notDir`, `EACCES` and `EPERM` to
 `.permissionDenied`, `ELOOP` to `.symlinkLoop`, `EOPNOTSUPP`, `ENOLCK`, and `ENOSYS` to
 `.unsupported`, and `EINVAL`, `ENAMETOOLONG`, and non-regular slot entries to `.invalidInput`. All
-other kernel and host errors (including `EMFILE`, `ENFILE`, `ENOMEM`, `EROFS`, `EIO`, and clock or
-sleep failures) throw `IO.Error`.
+other kernel and host errors (including `EMFILE`, `ENFILE`, `ENOMEM`, `EROFS`, `EIO`, unmounted
+`/proc`, and clock or sleep failures) throw `IO.Error`.
 
 Out of scope: concurrent removal or replacement of `poolDir` itself, external actors unlinking or
 replacing `slot-<i>.lock` files (beyond the bounded per-pass inode retry), filesystems lacking local
