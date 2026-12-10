@@ -7,7 +7,7 @@
       "fuzz_suite": "clock"
     },
     "LeanSwe.Io.Compress": {
-      "deps": ["LeanSwe.Io.Process"],
+      "deps": ["LeanSwe.Io.Clock", "LeanSwe.Io.Process"],
       "external_boundary": true,
       "fuzz_suite": "compress"
     },

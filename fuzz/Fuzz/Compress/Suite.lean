@@ -3,10 +3,11 @@ import Fuzz.Common.Suite
 import LeanSwe.Io.Compress.Interface
 import LeanSwe.Io.Process.Interface
 import LeanSweProofs.Io.Compress.Model
+import LeanSweProofs.World
 import Std.Data.HashMap.Basic
 
 /-!
-Differential fuzz suite and isolated mount-namespace masking probe for `LeanSwe.Io.Compress`.
+Differential fuzz suite and isolated mount-namespace runtime probes for `LeanSwe.Io.Compress`.
 -/
 
 namespace Fuzz.Compress
@@ -15,6 +16,7 @@ open Fuzz.Common
 open LeanSwe.Io.Compress
 open LeanSwe.Io.Process
 open LeanSweProofs.Io.Compress.Model
+open LeanSweProofs.World
 
 private def allCodecs : Array Codec := #[.zstd, .xz, .gzip]
 
@@ -110,67 +112,79 @@ private def runPython (script : String) (stdin : ByteArray) : IO ByteArray := do
     let err := (String.fromUTF8? r.stderr).getD "(non-UTF-8 stderr)"
     throw (IO.userError s!"python3 oracle exited with {repr status}: {err}")
 
+private def pyLoadZstd : String :=
+  "import ctypes, ctypes.util\n" ++
+  "def load_zstd():\n" ++
+  "    for cand in (ctypes.util.find_library('zstd'), 'libzstd.so.1', '/usr/lib/x86_64-linux-gnu/libzstd.so.1'):\n" ++
+  "        if not cand:\n" ++
+  "            continue\n" ++
+  "        try:\n" ++
+  "            return ctypes.CDLL(cand)\n" ++
+  "        except OSError:\n" ++
+  "            pass\n" ++
+  "    raise RuntimeError('libzstd.so.1 unavailable')\n"
+
 private def pyDecodeScript : String :=
-  "import lzma, os, struct, subprocess, sys, threading, zlib\n" ++
+  pyLoadZstd ++
+  "import lzma, struct, sys, zlib\n" ++
   "UNBOUNDED = (1 << 64) - 1\n" ++
   "MAX_ORACLE = 2 * 1024 * 1024\n" ++
-  "zstd_bin = '/usr/bin/zstd' if os.path.exists('/usr/bin/zstd') else '/bin/zstd'\n" ++
+  "XZ_CHECKS = (0x00, 0x01, 0x04, 0x0A)\n" ++
+  "class ZstdInBuffer(ctypes.Structure):\n" ++
+  "    _fields_ = [('src', ctypes.c_void_p), ('size', ctypes.c_size_t), ('pos', ctypes.c_size_t)]\n" ++
+  "class ZstdOutBuffer(ctypes.Structure):\n" ++
+  "    _fields_ = [('dst', ctypes.c_void_p), ('size', ctypes.c_size_t), ('pos', ctypes.c_size_t)]\n" ++
+  "ZSTD = load_zstd()\n" ++
+  "ZSTD.ZSTD_createDStream.argtypes = []\n" ++
+  "ZSTD.ZSTD_createDStream.restype = ctypes.c_void_p\n" ++
+  "ZSTD.ZSTD_freeDStream.argtypes = [ctypes.c_void_p]\n" ++
+  "ZSTD.ZSTD_freeDStream.restype = ctypes.c_size_t\n" ++
+  "ZSTD.ZSTD_initDStream.argtypes = [ctypes.c_void_p]\n" ++
+  "ZSTD.ZSTD_initDStream.restype = ctypes.c_size_t\n" ++
+  "ZSTD.ZSTD_decompressStream.argtypes = [ctypes.c_void_p, ctypes.POINTER(ZstdOutBuffer), ctypes.POINTER(ZstdInBuffer)]\n" ++
+  "ZSTD.ZSTD_decompressStream.restype = ctypes.c_size_t\n" ++
+  "ZSTD.ZSTD_isError.argtypes = [ctypes.c_size_t]\n" ++
+  "ZSTD.ZSTD_isError.restype = ctypes.c_uint\n" ++
+  "ZSTD.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]\n" ++
+  "ZSTD.ZSTD_getErrorName.restype = ctypes.c_char_p\n" ++
   "def fail_kind(out_len, cap):\n" ++
   "    return (3 if cap is not None and out_len > cap else 2, b'')\n" ++
-  "def zstd_prefix(data):\n" ++
-  "    n = len(data)\n" ++
-  "    if n == 0:\n" ++
-  "        return (False, b'')\n" ++
-  "    pos = 0\n" ++
-  "    while pos < n:\n" ++
-  "        if pos + 4 <= n and data[pos:pos + 4] == b'\\x28\\xb5\\x2f\\xfd':\n" ++
-  "            if pos + 9 > n:\n" ++
-  "                return (False, data[:pos])\n" ++
-  "            fhd = data[pos + 4]\n" ++
-  "            if fhd & 0x08:\n" ++
-  "                return (False, data[:pos])\n" ++
-  "            fcs_flag = fhd >> 6\n" ++
-  "            single = (fhd & 0x20) != 0\n" ++
-  "            has_ck = (fhd & 0x04) != 0\n" ++
-  "            did_flag = fhd & 0x03\n" ++
-  "            wnd = 0 if single else 1\n" ++
-  "            did = (0, 1, 2, 4)[did_flag]\n" ++
-  "            fcs = (1 if single else 0, 2, 4, 8)[fcs_flag]\n" ++
-  "            cur = pos + 5 + wnd + did + fcs\n" ++
-  "            if cur > n:\n" ++
-  "                return (False, data[:pos])\n" ++
-  "            while True:\n" ++
-  "                if cur + 3 > n:\n" ++
-  "                    return (False, data)\n" ++
-  "                bh = data[cur] | (data[cur + 1] << 8) | (data[cur + 2] << 16)\n" ++
-  "                last = bh & 1\n" ++
-  "                btype = (bh >> 1) & 3\n" ++
-  "                bsize = bh >> 3\n" ++
-  "                if btype == 3:\n" ++
-  "                    return (False, data[:cur])\n" ++
-  "                payload = 1 if btype == 1 else bsize\n" ++
-  "                cur += 3 + payload\n" ++
-  "                if cur > n:\n" ++
-  "                    return (False, data)\n" ++
-  "                if last:\n" ++
-  "                    break\n" ++
-  "            if has_ck:\n" ++
-  "                cur += 4\n" ++
-  "                if cur > n:\n" ++
-  "                    return (False, data)\n" ++
-  "            pos = cur\n" ++
-  "        elif pos + 8 <= n and 0x50 <= data[pos] <= 0x5F and data[pos + 1:pos + 4] == b'\\x2a\\x4d\\x18':\n" ++
-  "            fsize = struct.unpack_from('<I', data, pos + 4)[0]\n" ++
-  "            if pos + 8 + fsize > n:\n" ++
-  "                return (False, data[:pos])\n" ++
-  "            pos += 8 + fsize\n" ++
-  "        else:\n" ++
-  "            return (False, data[:pos])\n" ++
-  "    return (True, data)\n" ++
   "def step_limit(out_len, cap):\n" ++
   "    if cap is not None and out_len <= cap and cap < MAX_ORACLE:\n" ++
   "        return cap + 1 - out_len\n" ++
   "    return MAX_ORACLE + 1 - out_len\n" ++
+  "def parse_gzip_header(data, pos):\n" ++
+  "    n = len(data)\n" ++
+  "    if n - pos < 20 or data[pos:pos + 3] != b'\\x1f\\x8b\\x08':\n" ++
+  "        return None\n" ++
+  "    flg = data[pos + 3]\n" ++
+  "    if (flg & 0xE0) != 0:\n" ++
+  "        return None\n" ++
+  "    cur = pos + 10\n" ++
+  "    if flg & 0x04:\n" ++
+  "        if cur + 2 > n:\n" ++
+  "            return None\n" ++
+  "        xlen = struct.unpack_from('<H', data, cur)[0]\n" ++
+  "        cur += 2 + xlen\n" ++
+  "        if cur > n:\n" ++
+  "            return None\n" ++
+  "    if flg & 0x08:\n" ++
+  "        end = data.find(0, cur)\n" ++
+  "        if end < 0:\n" ++
+  "            return None\n" ++
+  "        cur = end + 1\n" ++
+  "    if flg & 0x10:\n" ++
+  "        end = data.find(0, cur)\n" ++
+  "        if end < 0:\n" ++
+  "            return None\n" ++
+  "        cur = end + 1\n" ++
+  "    if flg & 0x02:\n" ++
+  "        if cur + 2 > n:\n" ++
+  "            return None\n" ++
+  "        if struct.unpack_from('<H', data, cur)[0] != (zlib.crc32(data[pos:cur]) & 0xFFFF):\n" ++
+  "            return None\n" ++
+  "        cur += 2\n" ++
+  "    return cur if cur + 10 <= n else None\n" ++
   "def dec_gzip(data, cap):\n" ++
   "    n = len(data)\n" ++
   "    if n == 0:\n" ++
@@ -182,26 +196,41 @@ private def pyDecodeScript : String :=
   "            if all(b == 0 for b in data[pos:]):\n" ++
   "                break\n" ++
   "            return fail_kind(len(out), cap)\n" ++
-  "        if n - pos < 20 or data[pos:pos + 3] != b'\\x1f\\x8b\\x08' or (data[pos + 3] & 0xE0) != 0:\n" ++
+  "        cur = parse_gzip_header(data, pos)\n" ++
+  "        if cur is None:\n" ++
   "            return fail_kind(len(out), cap)\n" ++
-  "        d = zlib.decompressobj(16 + zlib.MAX_WBITS)\n" ++
-  "        chunk_in = data[pos:]\n" ++
+  "        d = zlib.decompressobj(-zlib.MAX_WBITS)\n" ++
+  "        chunk_in = data[cur:]\n" ++
+  "        crc = 0\n" ++
+  "        mlen = 0\n" ++
   "        try:\n" ++
   "            while True:\n" ++
   "                if len(out) >= MAX_ORACLE + 1:\n" ++
   "                    if cap is not None and len(out) > cap:\n" ++
-  "                        return (1, b'')\n" ++
+  "                        return (3, b'')\n" ++
   "                    raise RuntimeError('gzip oracle size limit exceeded')\n" ++
-  "                out.extend(d.decompress(chunk_in, step_limit(len(out), cap)))\n" ++
-  "                if not d.unconsumed_tail:\n" ++
+  "                piece = d.decompress(chunk_in, step_limit(len(out), cap))\n" ++
+  "                if piece:\n" ++
+  "                    out.extend(piece)\n" ++
+  "                    crc = zlib.crc32(piece, crc)\n" ++
+  "                    mlen = (mlen + len(piece)) & 0xFFFFFFFF\n" ++
+  "                if d.eof:\n" ++
   "                    break\n" ++
-  "                chunk_in = d.unconsumed_tail\n" ++
-  "            out.extend(d.flush())\n" ++
+  "                if d.unconsumed_tail:\n" ++
+  "                    chunk_in = d.unconsumed_tail\n" ++
+  "                elif piece:\n" ++
+  "                    chunk_in = b''\n" ++
+  "                else:\n" ++
+  "                    break\n" ++
   "        except zlib.error:\n" ++
   "            return fail_kind(len(out), cap)\n" ++
-  "        if not d.eof:\n" ++
+  "        if not d.eof or len(d.unused_data) < 8:\n" ++
   "            return fail_kind(len(out), cap)\n" ++
-  "        pos = n - len(d.unused_data)\n" ++
+  "        trl_off = n - len(d.unused_data)\n" ++
+  "        exp_crc, exp_len = struct.unpack_from('<II', data, trl_off)\n" ++
+  "        if (crc & 0xFFFFFFFF) != exp_crc or mlen != exp_len:\n" ++
+  "            return fail_kind(len(out), cap)\n" ++
+  "        pos = trl_off + 8\n" ++
   "    if cap is not None and len(out) > cap:\n" ++
   "        return (1, b'')\n" ++
   "    return (0, bytes(out))\n" ++
@@ -220,13 +249,15 @@ private def pyDecodeScript : String :=
   "                return fail_kind(len(out), cap)\n" ++
   "            if pos == n:\n" ++
   "                break\n" ++
+  "        if n - pos < 12 or data[pos:pos + 6] != b'\\xfd7zXZ\\x00' or data[pos + 6] != 0 or data[pos + 7] not in XZ_CHECKS:\n" ++
+  "            return fail_kind(len(out), cap)\n" ++
   "        d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)\n" ++
   "        chunk_in = data[pos:]\n" ++
   "        try:\n" ++
   "            while True:\n" ++
   "                if len(out) >= MAX_ORACLE + 1:\n" ++
   "                    if cap is not None and len(out) > cap:\n" ++
-  "                        return (1, b'')\n" ++
+  "                        return (3, b'')\n" ++
   "                    raise RuntimeError('xz oracle size limit exceeded')\n" ++
   "                out.extend(d.decompress(chunk_in, max_length=step_limit(len(out), cap)))\n" ++
   "                if d.eof or d.needs_input:\n" ++
@@ -234,64 +265,51 @@ private def pyDecodeScript : String :=
   "                chunk_in = b''\n" ++
   "        except lzma.LZMAError:\n" ++
   "            return fail_kind(len(out), cap)\n" ++
-  "        if not d.eof:\n" ++
+  "        if not d.eof or not lzma.is_check_supported(d.check):\n" ++
   "            return fail_kind(len(out), cap)\n" ++
   "        pos = n - len(d.unused_data)\n" ++
   "    if cap is not None and len(out) > cap:\n" ++
   "        return (1, b'')\n" ++
   "    return (0, bytes(out))\n" ++
   "def dec_zstd(data, cap):\n" ++
-  "    frames_ok, prefix = zstd_prefix(data)\n" ++
-  "    if not frames_ok and not prefix:\n" ++
+  "    n = len(data)\n" ++
+  "    if n == 0:\n" ++
   "        return (2, b'')\n" ++
-  "    p = subprocess.Popen(\n" ++
-  "        [zstd_bin, '-d', '-c', '-q', '--no-progress'],\n" ++
-  "        stdin=subprocess.PIPE,\n" ++
-  "        stdout=subprocess.PIPE,\n" ++
-  "        stderr=subprocess.DEVNULL,\n" ++
-  "        env={'LC_ALL': 'C'},\n" ++
-  "    )\n" ++
-  "    def feed():\n" ++
-  "        try:\n" ++
-  "            p.stdin.write(prefix)\n" ++
-  "        except OSError:\n" ++
-  "            pass\n" ++
-  "        finally:\n" ++
-  "            try:\n" ++
-  "                p.stdin.close()\n" ++
-  "            except OSError:\n" ++
-  "                pass\n" ++
-  "    t = threading.Thread(target=feed, daemon=True)\n" ++
-  "    t.start()\n" ++
-  "    out = bytearray()\n" ++
-  "    capped = False\n" ++
+  "    dstream = ZSTD.ZSTD_createDStream()\n" ++
+  "    if not dstream:\n" ++
+  "        raise RuntimeError('ZSTD_createDStream failed')\n" ++
   "    try:\n" ++
-  "        limit = MAX_ORACLE + 1\n" ++
-  "        while len(out) < limit:\n" ++
-  "            chunk = p.stdout.read(min(65536, limit - len(out)))\n" ++
-  "            if not chunk:\n" ++
+  "        init_rc = ZSTD.ZSTD_initDStream(dstream)\n" ++
+  "        if ZSTD.ZSTD_isError(init_rc):\n" ++
+  "            raise RuntimeError(ZSTD.ZSTD_getErrorName(init_rc).decode('ascii', 'replace'))\n" ++
+  "        src_buf = (ctypes.c_char * n).from_buffer_copy(data)\n" ++
+  "        in_buf = ZstdInBuffer(ctypes.addressof(src_buf), n, 0)\n" ++
+  "        dst_cap = 65536\n" ++
+  "        dst_buf = ctypes.create_string_buffer(dst_cap)\n" ++
+  "        dst_addr = ctypes.addressof(dst_buf)\n" ++
+  "        out = bytearray()\n" ++
+  "        while True:\n" ++
+  "            want = step_limit(len(out), cap)\n" ++
+  "            if want <= 0:\n" ++
+  "                if cap is not None and len(out) > cap:\n" ++
+  "                    return (3, b'')\n" ++
+  "                raise RuntimeError('zstd oracle size limit exceeded')\n" ++
+  "            out_buf = ZstdOutBuffer(dst_addr, min(dst_cap, want), 0)\n" ++
+  "            prev_in = in_buf.pos\n" ++
+  "            rc = ZSTD.ZSTD_decompressStream(dstream, ctypes.byref(out_buf), ctypes.byref(in_buf))\n" ++
+  "            if out_buf.pos:\n" ++
+  "                out.extend(dst_buf.raw[:out_buf.pos])\n" ++
+  "            if ZSTD.ZSTD_isError(rc):\n" ++
+  "                return fail_kind(len(out), cap)\n" ++
+  "            if in_buf.pos == n and rc == 0:\n" ++
   "                break\n" ++
-  "            out.extend(chunk)\n" ++
-  "        if len(out) >= limit:\n" ++
-  "            capped = True\n" ++
-  "            p.terminate()\n" ++
-  "    finally:\n" ++
-  "        p.stdout.close()\n" ++
-  "        try:\n" ++
-  "            rc = p.wait(timeout=5)\n" ++
-  "        except subprocess.TimeoutExpired:\n" ++
-  "            p.kill()\n" ++
-  "            rc = p.wait()\n" ++
-  "        t.join(timeout=5)\n" ++
-  "    if capped:\n" ++
+  "            if in_buf.pos == prev_in and out_buf.pos == 0:\n" ++
+  "                return fail_kind(len(out), cap)\n" ++
   "        if cap is not None and len(out) > cap:\n" ++
-  "            return (1 if frames_ok else 3, b'')\n" ++
-  "        raise RuntimeError('zstd oracle size limit exceeded')\n" ++
-  "    if not frames_ok or rc != 0:\n" ++
-  "        return fail_kind(len(out), cap)\n" ++
-  "    if cap is not None and len(out) > cap:\n" ++
-  "        return (1, b'')\n" ++
-  "    return (0, bytes(out))\n" ++
+  "            return (1, b'')\n" ++
+  "        return (0, bytes(out))\n" ++
+  "    finally:\n" ++
+  "        ZSTD.ZSTD_freeDStream(dstream)\n" ++
   "buf = sys.stdin.buffer.read()\n" ++
   "count = struct.unpack_from('>I', buf, 0)[0]\n" ++
   "off = 4\n" ++
@@ -315,7 +333,26 @@ private def pyDecodeScript : String :=
   "sys.stdout.buffer.write(resp)\n"
 
 private def pyFixturesScript : String :=
+  pyLoadZstd ++
   "import io, lzma, struct, sys, zipfile, zlib\n" ++
+  "ZSTD = load_zstd()\n" ++
+  "ZSTD.ZSTD_compressBound.argtypes = [ctypes.c_size_t]\n" ++
+  "ZSTD.ZSTD_compressBound.restype = ctypes.c_size_t\n" ++
+  "ZSTD.ZSTD_compress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]\n" ++
+  "ZSTD.ZSTD_compress.restype = ctypes.c_size_t\n" ++
+  "ZSTD.ZSTD_isError.argtypes = [ctypes.c_size_t]\n" ++
+  "ZSTD.ZSTD_isError.restype = ctypes.c_uint\n" ++
+  "ZSTD.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]\n" ++
+  "ZSTD.ZSTD_getErrorName.restype = ctypes.c_char_p\n" ++
+  "def mk_zstd(data):\n" ++
+  "    bound = ZSTD.ZSTD_compressBound(len(data))\n" ++
+  "    dst = ctypes.create_string_buffer(bound)\n" ++
+  "    src = (ctypes.c_char * len(data)).from_buffer_copy(data) if data else None\n" ++
+  "    src_ptr = ctypes.addressof(src) if src is not None else 0\n" ++
+  "    rc = ZSTD.ZSTD_compress(ctypes.addressof(dst), bound, src_ptr, len(data), 3)\n" ++
+  "    if ZSTD.ZSTD_isError(rc):\n" ++
+  "        raise RuntimeError(ZSTD.ZSTD_getErrorName(rc).decode('ascii', 'replace'))\n" ++
+  "    return dst.raw[:rc]\n" ++
   "def mk_gzip(data, flags=0):\n" ++
   "    hdr = bytearray([0x1F, 0x8B, 0x08, flags, 0, 0, 0, 0, 0, 3])\n" ++
   "    if flags & 0x04:\n" ++
@@ -349,6 +386,16 @@ private def pyFixturesScript : String :=
   "res_flg = bytearray(mk_gzip(b'hello', 0))\n" ++
   "res_flg[3] |= 0x20\n" ++
   "legacy_lzma = lzma.compress(b'hello', format=lzma.FORMAT_ALONE)\n" ++
+  "gz_cap65_crc = bytearray(mk_gzip(b'A' * 65, 0))\n" ++
+  "gz_cap65_crc[-5] ^= 1\n" ++
+  "gz_cap65_isize = bytearray(mk_gzip(b'A' * 65, 0))\n" ++
+  "gz_cap65_isize[-1] ^= 1\n" ++
+  "xz_flags2 = bytes([0x00, 0x02])\n" ++
+  "xz_hdr2 = b'\\xfd7zXZ\\x00' + xz_flags2 + struct.pack('<I', zlib.crc32(xz_flags2) & 0xFFFFFFFF)\n" ++
+  "xz_idx_body = b'\\x00\\x00\\x00\\x00'\n" ++
+  "xz_idx2 = xz_idx_body + struct.pack('<I', zlib.crc32(xz_idx_body) & 0xFFFFFFFF)\n" ++
+  "xz_ftr_body = struct.pack('<I', 1) + xz_flags2\n" ++
+  "xz_check2 = xz_hdr2 + xz_idx2 + struct.pack('<I', zlib.crc32(xz_ftr_body) & 0xFFFFFFFF) + xz_ftr_body + b'YZ'\n" ++
   "raw = sys.stdin.buffer.read()\n" ++
   "n = struct.unpack_from('>I', raw, 0)[0]\n" ++
   "off = 4\n" ++
@@ -358,11 +405,13 @@ private def pyFixturesScript : String :=
   "    off += 4\n" ++
   "    payloads.append(raw[off:off + sz])\n" ++
   "    off += sz\n" ++
-  "items = [full_hdr, bytes(bad_hcrc), stored, dyn_src, dyn, raw_zlib, pkzip, bytes(res_flg), legacy_lzma]\n" ++
+  "items = [full_hdr, bytes(bad_hcrc), stored, dyn_src, dyn, raw_zlib, pkzip, bytes(res_flg), legacy_lzma, bytes(gz_cap65_crc), bytes(gz_cap65_isize), xz_check2]\n" ++
   "for p in payloads:\n" ++
   "    items.append(mk_gzip(p, 0))\n" ++
   "for p in payloads:\n" ++
   "    items.append(lzma.compress(p, format=lzma.FORMAT_XZ))\n" ++
+  "for p in payloads:\n" ++
+  "    items.append(mk_zstd(p))\n" ++
   "out = bytearray(struct.pack('>I', len(items)))\n" ++
   "for it in items:\n" ++
   "    out.extend(struct.pack('>I', len(it)))\n" ++
@@ -470,7 +519,63 @@ private def opDecodeQuery? (op : Op) (out : Outcome) : Option DecodeKey :=
 
 private def normalMaxWorkNs : Nat := 5_000_000_000
 
-private def verifyTraces (seed : UInt64) (traces : Array TraceEntry) : IO Unit := do
+private def parseProcStatChild? (bs : ByteArray) : Option (Bool × Nat) :=
+  let rec findRParen : Nat → Option Nat
+    | 0 => none
+    | i + 1 =>
+      if h : i < bs.size then
+        if bs[i] == 0x29 then some i else findRParen i
+      else
+        none
+  let rec readNat : Nat → Nat → Nat → Nat → Option Nat
+    | 0, _, acc, digits => if digits > 0 then some acc else none
+    | rem + 1, pos, acc, digits =>
+      if h : pos < bs.size then
+        let b := bs[pos]
+        if 0x30 ≤ b && b ≤ 0x39 then
+          readNat rem (pos + 1) (acc * 10 + (b - 0x30).toNat) (digits + 1)
+        else if digits > 0 then
+          some acc
+        else
+          none
+      else if digits > 0 then
+        some acc
+      else
+        none
+  match findRParen bs.size with
+  | none => none
+  | some rp =>
+    if h : rp + 4 ≤ bs.size then
+      if bs[rp + 1] == 0x20 && bs[rp + 3] == 0x20 then
+        let isZombie := bs[rp + 2] == 0x5A
+        (readNat (bs.size - (rp + 4)) (rp + 4) 0 0).map (isZombie, ·)
+      else
+        none
+    else
+      none
+
+private def snapshotWorld : IO LeanSweProofs.World := do
+  let mut nodes : Std.HashMap AbsPath Node := ({} : Std.HashMap AbsPath Node).insert .root (.dir 0o755)
+  for entry in ← (← IO.currentDir).readDir do
+    let seg := entry.fileName.toUTF8
+    if AbsPath.isValidSegment seg then
+      nodes := nodes.insert ⟨[seg]⟩ (.file ByteArray.empty 0o644)
+  let selfPid := (← IO.Process.getPID).toNat
+  let mut table : Std.HashMap Pid Proc := ({} : Std.HashMap Pid Proc).insert selfPid {}
+  for entry in ← ("/proc" : System.FilePath).readDir do
+    if let some pid := entry.fileName.toNat? then
+      if pid != selfPid then
+        try
+          let raw ← IO.FS.readBinFile (entry.path / "stat")
+          if let some (zombie, ppid) := parseProcStatChild? raw then
+            if ppid == selfPid then
+              table := table.insert pid { zombie }
+        catch _ =>
+          pure ()
+  pure { fs := { nodes }, procs := { self := selfPid, table } }
+
+private def verifyTraces (seed : UInt64) (wBefore wAfter : LeanSweProofs.World)
+    (traces : Array TraceEntry) : IO Unit := do
   let mut seen : Std.HashMap DecodeKey Unit := {}
   let mut unique : Array DecodeKey := #[]
   for tr in traces do
@@ -485,7 +590,7 @@ private def verifyTraces (seed : UInt64) (traces : Array TraceEntry) : IO Unit :
     maxWorkNs := some normalMaxWorkNs
   }
   for tr in traces do
-    if !step env tr.elapsedNs tr.op tr.out then
+    if !step env wBefore wAfter tr.elapsedNs tr.op tr.out then
       let oracleInfo := match opDecodeQuery? tr.op tr.out with
         | none => "none"
         | some key => fmtDecodeOutcome (table.getD key .corrupt)
@@ -540,6 +645,7 @@ private def boundaryLevelValues : Codec → Array Nat
 
 private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
     IO (Rng × Array (Array (ByteArray × ByteArray))) := do
+  let wBefore ← snapshotWorld
   let traces ← IO.mkRef (#[] : Array TraceEntry)
   let hi := "hello".toUTF8
   let sample := "hello world".toUTF8
@@ -604,8 +710,14 @@ private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
       (.decompressWith codec { timeoutMs := some UInt64.size, maxOutputBytes := some (UInt64.size - 10) } cHuge) hi
     let bombPlain := repByte (1024 * 1024) 0
     let bombComp ← expectOk traces s!"bomb.{name}.comp" (.compress codec bombPlain)
+    let wBomb0 ← snapshotWorld
     expectErr traces s!"bomb.{name}.decomp"
       (.decompressWith codec { maxOutputBytes := some 64 } bombComp) .outputTooLarge
+    let wBomb1 ← snapshotWorld
+    assertTrue s!"bomb.{name}: world child count changed after outputTooLarge"
+      (wBomb1.procs.table.size == wBomb0.procs.table.size)
+    assertTrue s!"bomb.{name}: cwd entry count changed after outputTooLarge"
+      (wBomb1.fs.nodes.size == wBomb0.fs.nodes.size)
     let bombTrunc := bombComp.extract 0 (bombComp.size - 1)
     let bombBadTrailer := flipBit bombComp (bombComp.size - 1) 0
     match codec with
@@ -671,7 +783,7 @@ private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
   let rawFixtures ← runPython pyFixturesScript (encodeByteArrayVec interopPayloads)
   let fixtures ← decodeByteArrayVec rawFixtures
   let pCount := interopPayloads.size
-  assertTrue "unexpected fixture count" (fixtures.size == 9 + 2 * pCount)
+  assertTrue "unexpected fixture count" (fixtures.size == 12 + 3 * pCount)
   let gzipFullHdr := fixtures.getD 0 ByteArray.empty
   let gzipBadHcrc := fixtures.getD 1 ByteArray.empty
   let gzipStored := fixtures.getD 2 ByteArray.empty
@@ -681,6 +793,34 @@ private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
   let pkzip := fixtures.getD 6 ByteArray.empty
   let gzipReservedFlg := fixtures.getD 7 ByteArray.empty
   let legacyLzma := fixtures.getD 8 ByteArray.empty
+  let gzipCap65BadCrc := fixtures.getD 9 ByteArray.empty
+  let gzipCap65BadIsize := fixtures.getD 10 ByteArray.empty
+  let xzUnsupportedCheck2 := fixtures.getD 11 ByteArray.empty
+  let cap65Table ← batchDecode #[
+    (codecTag .gzip, capKey (some 64), gzipCap65BadCrc),
+    (codecTag .gzip, capKey (some 65), gzipCap65BadCrc),
+    (codecTag .gzip, capKey none, gzipCap65BadCrc),
+    (codecTag .gzip, capKey (some 64), gzipCap65BadIsize),
+    (codecTag .gzip, capKey (some 65), gzipCap65BadIsize),
+    (codecTag .gzip, capKey none, gzipCap65BadIsize)
+  ]
+  assertTrue "oracle must classify 65-byte bad-CRC gzip at cap=64 as corruptAfterLimit"
+    (cap65Table.get? (codecTag .gzip, capKey (some 64), gzipCap65BadCrc) == some .corruptAfterLimit)
+  assertTrue "oracle must classify 65-byte bad-CRC gzip at cap=65 as corrupt"
+    (cap65Table.get? (codecTag .gzip, capKey (some 65), gzipCap65BadCrc) == some .corrupt)
+  assertTrue "oracle must classify 65-byte bad-CRC gzip without cap as corrupt"
+    (cap65Table.get? (codecTag .gzip, capKey none, gzipCap65BadCrc) == some .corrupt)
+  assertTrue "oracle must classify 65-byte bad-ISIZE gzip at cap=64 as corruptAfterLimit"
+    (cap65Table.get? (codecTag .gzip, capKey (some 64), gzipCap65BadIsize) == some .corruptAfterLimit)
+  assertTrue "oracle must classify 65-byte bad-ISIZE gzip at cap=65 as corrupt"
+    (cap65Table.get? (codecTag .gzip, capKey (some 65), gzipCap65BadIsize) == some .corrupt)
+  assertTrue "oracle must classify 65-byte bad-ISIZE gzip without cap as corrupt"
+    (cap65Table.get? (codecTag .gzip, capKey none, gzipCap65BadIsize) == some .corrupt)
+  discard <| recordOp traces "gzip.capPlus1BadCrc"
+    (.decompressWith .gzip { maxOutputBytes := some 64 } gzipCap65BadCrc)
+  discard <| recordOp traces "gzip.capPlus1BadIsize"
+    (.decompressWith .gzip { maxOutputBytes := some 64 } gzipCap65BadIsize)
+  expectErr traces "xz.unsupportedCheck2" (.decompress .xz xzUnsupportedCheck2) .corruptData
   expectOkEq traces "gzip.fullHdr" (.decompress .gzip gzipFullHdr) "hello header".toUTF8
   expectErr traces "gzip.badHcrc" (.decompress .gzip gzipBadHcrc) .corruptData
   expectOkEq traces "gzip.stored" (.decompress .gzip gzipStored) "stored block payload".toUTF8
@@ -754,19 +894,26 @@ private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
     (.decompressWith .zstd { maxOutputBytes := some 64 } (zHi ++ gBomb)) .corruptData
   for i in [:pCount] do
     let plain := interopPayloads.getD i ByteArray.empty
-    let pyGz := fixtures.getD (9 + i) ByteArray.empty
-    let pyXz := fixtures.getD (9 + pCount + i) ByteArray.empty
+    let pyGz := fixtures.getD (12 + i) ByteArray.empty
+    let pyXz := fixtures.getD (12 + pCount + i) ByteArray.empty
+    let pyZstd := fixtures.getD (12 + 2 * pCount + i) ByteArray.empty
     discard <| expectOk traces s!"interop.gzip.leanToPy.{i}" (.compress .gzip plain)
     discard <| expectOk traces s!"interop.xz.leanToPy.{i}" (.compress .xz plain)
+    discard <| expectOk traces s!"interop.zstd.leanToPy.{i}" (.compress .zstd plain)
     expectOkEq traces s!"interop.gzip.pyToLean.{i}" (.decompress .gzip pyGz) plain
     expectOkEq traces s!"interop.xz.pyToLean.{i}" (.decompress .xz pyXz) plain
-  let pyGzConcat := fixtures.getD (9 + 2) ByteArray.empty ++ fixtures.getD (9 + 5) ByteArray.empty
+    expectOkEq traces s!"interop.zstd.pyToLean.{i}" (.decompress .zstd pyZstd) plain
+  let pyGzConcat := fixtures.getD (12 + 2) ByteArray.empty ++ fixtures.getD (12 + 5) ByteArray.empty
   expectOkEq traces "interop.gzip.multiMember" (.decompress .gzip pyGzConcat) ("A".toUTF8 ++ rand37)
   let pyXzConcat :=
-    fixtures.getD (9 + pCount + 2) ByteArray.empty ++
+    fixtures.getD (12 + pCount + 2) ByteArray.empty ++
     repByte 4 0 ++
-    fixtures.getD (9 + pCount + 5) ByteArray.empty
+    fixtures.getD (12 + pCount + 5) ByteArray.empty
   expectOkEq traces "interop.xz.multiStream" (.decompress .xz pyXzConcat) ("A".toUTF8 ++ rand37)
+  let pyZstdConcat :=
+    fixtures.getD (12 + 2 * pCount + 2) ByteArray.empty ++
+    fixtures.getD (12 + 2 * pCount + 5) ByteArray.empty
+  expectOkEq traces "interop.zstd.multiFrame" (.decompress .zstd pyZstdConcat) ("A".toUTF8 ++ rand37)
   let mut corpus : Array (Array (ByteArray × ByteArray)) := #[#[], #[], #[]]
   let seedInputs : Array ByteArray := #[
     ByteArray.empty,
@@ -782,7 +929,8 @@ private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
       let comp ← expectOk traces s!"corpus.{codecName codec}.{j}" (.compress codec plain)
       entries := entries.push (plain, comp)
     corpus := corpus.setIfInBounds idx entries
-  verifyTraces seed (← traces.get)
+  let wAfter ← snapshotWorld
+  verifyTraces seed wBefore wAfter (← traces.get)
   pure (rng, corpus)
 
 private def genPayload (rng : Rng) : ByteArray × Rng :=
@@ -883,6 +1031,7 @@ private def mutateStream (codec : Codec) (corpus : Array (Array (ByteArray × By
 
 private def runRandomLoop (seed : UInt64) (steps : Nat) (rng0 : Rng)
     (corpus0 : Array (Array (ByteArray × ByteArray))) : IO Unit := do
+  let wBefore ← snapshotWorld
   let traces ← IO.mkRef (#[] : Array TraceEntry)
   let mut rng := rng0
   let mut corpus := corpus0
@@ -975,7 +1124,8 @@ private def runRandomLoop (seed : UInt64) (steps : Nat) (rng0 : Rng)
         | 1 => { maxOutputBytes := some 0 }
         | _ => { maxInputBytes := some (nonEmpty.size - 1) }
       discard <| recordOp traces label (.decompressWith codec opts nonEmpty)
-  verifyTraces seed (← traces.get)
+  let wAfter ← snapshotWorld
+  verifyTraces seed wBefore wAfter (← traces.get)
 
 private def cLocaleEnv : Array (String × Option String) :=
   #[("LC_ALL", some "C"), ("LANGUAGE", none)]
@@ -989,57 +1139,151 @@ private def realPathOpt (path : System.FilePath) : IO (Option System.FilePath) :
   catch _ =>
     pure none
 
-private def bindMask (blankPath target : String) : IO Unit := do
+private def runMount (mountBin : String) (args : Array String) : IO Unit := do
   let r ← IO.Process.output {
-    cmd := "mount"
-    args := #["--bind", blankPath, target]
+    cmd := mountBin
+    args
     env := cLocaleEnv
   }
-  assertTrue s!"mount --bind {blankPath} {target} failed exit={r.exitCode}: {r.stderr}"
-    (r.exitCode == 0)
+  assertTrue s!"{mountBin} {args} failed exit={r.exitCode}: {r.stderr}" (r.exitCode == 0)
 
-private def checkUnavailable (label : String) (op : Op) (expected : CompressError) : IO Unit := do
-  let env : Env := {
-    available := fun _ => false
-    decode := fun _ _ _ => .corrupt
-    maxWorkNs := some normalMaxWorkNs
+private def bindCodecOverlay (codec : Codec) (replacementPath : String) : IO Unit := do
+  let name := codecName codec
+  let usrPath := s!"/usr/bin/{name}"
+  let binPath := s!"/bin/{name}"
+  let usrReal? ← realPathOpt usrPath
+  let binReal? ← realPathOpt binPath
+  if usrReal?.isSome then
+    runMount "mount" #["--bind", replacementPath, usrPath]
+  if let some binReal := binReal? then
+    if usrReal? != some binReal then
+      runMount "mount" #["--bind", replacementPath, binPath]
+
+private def shadowBinDirWithoutCodecs (mountBin pythonBin : String)
+    (origDir newDir targetDir : System.FilePath) : IO Unit := do
+  IO.FS.createDirAll origDir
+  IO.FS.createDirAll newDir
+  runMount mountBin #["--bind", targetDir.toString, origDir.toString]
+  let script :=
+    "import os, sys\n" ++
+    "orig = os.fsencode(sys.argv[1])\n" ++
+    "dst = os.fsencode(sys.argv[2])\n" ++
+    "skip = {b'gzip', b'xz', b'zstd'}\n" ++
+    "for name in os.listdir(orig):\n" ++
+    "    if name not in skip:\n" ++
+    "        os.symlink(os.path.join(orig, name), os.path.join(dst, name))\n"
+  let r ← IO.Process.output {
+    cmd := pythonBin
+    args := #["-c", script, origDir.toString, newDir.toString]
+    env := cLocaleEnv
   }
-  let (elapsedNs, out) ← execOp op
-  assertTrue s!"{label}: expected error {repr expected}, got {fmtOutcome out}" (isErr out expected)
-  assertTrue s!"{label}: model rejected {fmtOutcome out} (elapsedNs={elapsedNs})"
-    (step env elapsedNs op out)
+  assertTrue s!"shadow symlink setup for {targetDir} failed exit={r.exitCode}: {r.stderr}"
+    (r.exitCode == 0)
+  runMount mountBin #["--bind", newDir.toString, targetDir.toString]
 
-/-- Entry point invoked by `leanswe-compress-probe` inside an isolated mount namespace. -/
+private def checkProbeStep (label : String) (env : Env) (op : Op)
+    (expected : CompressError) (rejectWith? : Option Env := none) : IO Unit := do
+  let w0 ← snapshotWorld
+  let (elapsedNs, out) ← execOp op
+  let w1 ← snapshotWorld
+  assertTrue s!"{label}: expected error {repr expected}, got {fmtOutcome out}" (isErr out expected)
+  assertTrue s!"{label}: leftover direct child process ({w1.procs.table.size})"
+    (w1.procs.table.size == 1)
+  assertTrue s!"{label}: model rejected {fmtOutcome out} (elapsedNs={elapsedNs})"
+    (step env w0 w1 elapsedNs op out)
+  if let some rejectEnv := rejectWith? then
+    assertTrue s!"{label}: strict model unexpectedly accepted {fmtOutcome out}"
+      (!step rejectEnv w0 w1 elapsedNs op out)
+
+private def unavailableEnv : Env := {
+  available := fun _ => false
+  decode := fun _ _ _ => .corrupt
+  maxWorkNs := some 0
+}
+
+private def writeExecScript (path : System.FilePath) (body : String) : IO Unit := do
+  IO.FS.writeFile path body
+  IO.setAccessRights path { user := { read := true, write := true, execution := true } }
+
+/-- Entry point invoked by `leanswe-compress-probe` inside isolated mount namespaces. -/
 def probeMain (args : List String) : IO UInt32 := do
+  let hi := "hello".toUTF8
+  let bad := "not-a-valid-header".toUTF8
+  let legacyZ := ByteArray.mk #[0x1F, 0x9D, 0x90, 0x61]
   match args with
   | ["ping"] => pure 0
   | ["mask", blankPath] =>
     for codec in allCodecs do
-      let name := codecName codec
-      let usrPath := s!"/usr/bin/{name}"
-      let binPath := s!"/bin/{name}"
-      let usrReal? ← realPathOpt usrPath
-      let binReal? ← realPathOpt binPath
-      if usrReal?.isSome then
-        bindMask blankPath usrPath
-      if let some binReal := binReal? then
-        if usrReal? != some binReal then
-          bindMask blankPath binPath
-    let hi := "hello".toUTF8
-    let bad := "not-a-valid-header".toUTF8
-    let legacyZ := ByteArray.mk #[0x1F, 0x9D, 0x90, 0x61]
+      bindCodecOverlay codec blankPath
     for codec in allCodecs do
       let name := codecName codec
-      checkUnavailable s!"ns.{name}.comp" (.compress codec hi) .toolNotFound
-      checkUnavailable s!"ns.{name}.compEmpty" (.compress codec ByteArray.empty) .toolNotFound
-      checkUnavailable s!"ns.{name}.decompBad" (.decompress codec bad) .toolNotFound
-      checkUnavailable s!"ns.{name}.decompLegacyZ" (.decompress codec legacyZ) .toolNotFound
-      checkUnavailable s!"ns.{name}.compInvalidTimeout"
+      checkProbeStep s!"ns.mask.{name}.comp" unavailableEnv (.compress codec hi) .toolNotFound
+      checkProbeStep s!"ns.mask.{name}.compEmpty" unavailableEnv (.compress codec ByteArray.empty) .toolNotFound
+      checkProbeStep s!"ns.mask.{name}.decompBad" unavailableEnv (.decompress codec bad) .toolNotFound
+      checkProbeStep s!"ns.mask.{name}.decompLegacyZ" unavailableEnv (.decompress codec legacyZ) .toolNotFound
+      checkProbeStep s!"ns.mask.{name}.compInvalidTimeout" unavailableEnv
         (.compressWith codec { timeoutMs := some 0 } hi) .invalidInput
-      checkUnavailable s!"ns.{name}.decompInvalidMaxOut"
+      checkProbeStep s!"ns.mask.{name}.decompInvalidMaxOut" unavailableEnv
         (.decompressWith codec { maxOutputBytes := some 0 } bad) .invalidInput
-      checkUnavailable s!"ns.{name}.decompInvalidMaxIn"
+      checkProbeStep s!"ns.mask.{name}.decompInvalidMaxIn" unavailableEnv
         (.decompressWith codec { maxInputBytes := some 2 } bad) .invalidInput
+    pure 0
+  | ["enoent", shadowRoot] =>
+    let root : System.FilePath := shadowRoot
+    let usrReal? ← realPathOpt "/usr/bin"
+    let binReal? ← realPathOpt "/bin"
+    runMount "mount" #["-t", "tmpfs", "tmpfs", root.toString]
+    let origUsr := root / "orig_usr"
+    shadowBinDirWithoutCodecs "mount" "/usr/bin/python3" origUsr (root / "new_usr") "/usr/bin"
+    if let some binReal := binReal? then
+      if usrReal? != some binReal then
+        shadowBinDirWithoutCodecs (origUsr / "mount").toString (origUsr / "python3").toString
+          (root / "orig_bin") (root / "new_bin") "/bin"
+    for codec in allCodecs do
+      let name := codecName codec
+      for prog in #[s!"/usr/bin/{name}", s!"/bin/{name}"] do
+        match ← LeanSwe.Io.Process.run { program := prog.toUTF8 } with
+        | .error .notFound => pure ()
+        | .error e =>
+          throw (IO.userError s!"ns.enoent.{name}: expected ProcessError.notFound for {prog}, got error {repr e}")
+        | .ok r =>
+          throw (IO.userError s!"ns.enoent.{name}: expected ProcessError.notFound for {prog}, got ok {repr r.status}")
+      checkProbeStep s!"ns.enoent.{name}.comp" unavailableEnv (.compress codec hi) .toolNotFound
+      checkProbeStep s!"ns.enoent.{name}.decomp" unavailableEnv (.decompress codec bad) .toolNotFound
+    pure 0
+  | ["timeout", sleepScript, validGzipPath] =>
+    let validGzip ← IO.FS.readBinFile validGzipPath
+    bindCodecOverlay .gzip sleepScript
+    let timeoutEnv : Env := {
+      available := fun _ => true
+      decode := fun _ _ _ => .corrupt
+      maxWorkNs := some 2_000_000_000
+    }
+    checkProbeStep "ns.timeout.gzip.comp" timeoutEnv
+      (.compressWith .gzip { timeoutMs := some 25 } hi) .timedOut
+    checkProbeStep "ns.timeout.gzip.decompValid" timeoutEnv
+      (.decompressWith .gzip { timeoutMs := some 25 } validGzip) .timedOut
+    checkProbeStep "ns.timeout.gzip.decompInvalid" timeoutEnv
+      (.decompressWith .gzip { timeoutMs := some 25 } bad) .timedOut
+    pure 0
+  | ["cmdfail", exit127Script, exit126Script, oomScript, memLimitScript, validGzipPath, validXzPath, validZstdPath] =>
+    let validGzip ← IO.FS.readBinFile validGzipPath
+    let validXz ← IO.FS.readBinFile validXzPath
+    let validZstd ← IO.FS.readBinFile validZstdPath
+    let envFail : Env := {
+      available := fun _ => true
+      decode := fun _ _ _ => .ok hi
+      hostFailure := true
+    }
+    let envStrict : Env := { envFail with hostFailure := false }
+    bindCodecOverlay .gzip exit127Script
+    bindCodecOverlay .xz exit126Script
+    bindCodecOverlay .zstd memLimitScript
+    checkProbeStep "ns.cmdfail.gzip.exit127" envFail (.decompress .gzip validGzip) .commandFailed (some envStrict)
+    checkProbeStep "ns.cmdfail.xz.exit126" envFail (.decompress .xz validXz) .commandFailed (some envStrict)
+    checkProbeStep "ns.cmdfail.zstd.memLimit" envFail (.decompress .zstd validZstd) .commandFailed (some envStrict)
+    bindCodecOverlay .gzip oomScript
+    checkProbeStep "ns.cmdfail.gzip.oom" envFail (.decompress .gzip validGzip) .commandFailed (some envStrict)
     pure 0
   | _ => throw (IO.userError s!"unexpected compress probe args: {repr args}")
 
@@ -1058,6 +1302,20 @@ private def requireNsFlag : IO Bool := do
 private def fmtProcOut (out : IO.Process.Output) : String :=
   let parts := [out.stderr.trimAscii.toString, out.stdout.trimAscii.toString].filter (!·.isEmpty)
   if parts.isEmpty then "(no output)" else " ".intercalate parts
+
+private def runNsSubprobe (label probe : String) (nsFlags subArgs : Array String) : IO Unit := do
+  let r ← IO.Process.output {
+    cmd := "unshare"
+    args := nsFlags ++ #["--", probe] ++ subArgs
+    env := cLocaleEnv
+  }
+  assertTrue s!"compress ns {label} probe failed exit={r.exitCode}: {fmtProcOut r}"
+    (r.exitCode == 0)
+
+private def compressFixtureOrThrow (codec : Codec) (input : ByteArray) : IO ByteArray := do
+  match ← compress codec input with
+  | .ok bs => pure bs
+  | .error e => throw (IO.userError s!"failed to build {codecName codec} probe fixture: {repr e}")
 
 private def runNsMaskProbe : IO Unit := do
   let requireNs ← requireNsFlag
@@ -1087,21 +1345,48 @@ private def runNsMaskProbe : IO Unit := do
         throw (IO.userError s!"compress ns mask probe required but skipped: {reason}")
       IO.eprintln s!"compress ns mask probe skipped: {reason}"
     else
+      let hi := "hello".toUTF8
+      let validGzip ← compressFixtureOrThrow .gzip hi
+      let validXz ← compressFixtureOrThrow .xz hi
+      let validZstd ← compressFixtureOrThrow .zstd hi
       let tmpDir ← IO.FS.createTempDir
       let blank := tmpDir / "blank"
+      let shadowRoot := tmpDir / "shadow"
+      let sleepScript := tmpDir / "sleep.sh"
+      let exit127Script := tmpDir / "exit127.sh"
+      let exit126Script := tmpDir / "exit126.sh"
+      let oomScript := tmpDir / "oom.sh"
+      let memLimitScript := tmpDir / "memlimit.sh"
+      let gzPath := tmpDir / "valid.gz"
+      let xzPath := tmpDir / "valid.xz"
+      let zstPath := tmpDir / "valid.zst"
       try
         IO.FS.writeBinFile blank ByteArray.empty
         IO.setAccessRights blank {}
-        let r ← IO.Process.output {
-          cmd := "unshare"
-          args := nsFlags ++ #["--", probe, "mask", blank.toString]
-          env := cLocaleEnv
-        }
-        assertTrue s!"compress ns mask probe failed exit={r.exitCode}: {fmtProcOut r}"
-          (r.exitCode == 0)
+        IO.FS.createDirAll shadowRoot
+        writeExecScript sleepScript "#!/bin/sh\nexec /bin/sleep 2\n"
+        writeExecScript exit127Script "#!/bin/sh\nexit 127\n"
+        writeExecScript exit126Script "#!/bin/sh\nexit 126\n"
+        writeExecScript oomScript "#!/bin/sh\necho \"gzip: Cannot allocate memory\" >&2\nexit 1\n"
+        writeExecScript memLimitScript "#!/bin/sh\necho \"zstd: Memory usage limit reached\" >&2\nexit 1\n"
+        IO.FS.writeBinFile gzPath validGzip
+        IO.FS.writeBinFile xzPath validXz
+        IO.FS.writeBinFile zstPath validZstd
+        runNsSubprobe "mask" probe nsFlags #["mask", blank.toString]
+        runNsSubprobe "enoent" probe nsFlags #["enoent", shadowRoot.toString]
+        runNsSubprobe "timeout" probe nsFlags #["timeout", sleepScript.toString, gzPath.toString]
+        runNsSubprobe "cmdfail" probe nsFlags #[
+          "cmdfail",
+          exit127Script.toString,
+          exit126Script.toString,
+          oomScript.toString,
+          memLimitScript.toString,
+          gzPath.toString,
+          xzPath.toString,
+          zstPath.toString
+        ]
       finally
-        try IO.FS.removeFile blank catch _ => pure ()
-        try IO.FS.removeDir tmpDir catch _ => pure ()
+        try IO.FS.removeDirAll tmpDir catch _ => pure ()
 
 private def runSuite (seed : UInt64) (steps : Nat) : IO Unit := do
   let (rng, corpus) ← runDirectedChecks seed (Rng.seed seed)

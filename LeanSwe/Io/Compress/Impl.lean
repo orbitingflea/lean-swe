@@ -107,47 +107,12 @@ private def readU16LE (bs : ByteArray) (pos : Nat) : Option Nat :=
   else
     none
 
-private def skipCString (bs : ByteArray) (start : Nat) : Option Nat :=
-  let rec go (pos : Nat) : Option Nat :=
-    if h : pos < bs.size then
-      if bs[pos] == 0 then some (pos + 1) else go (pos + 1)
-    else
-      none
-  termination_by bs.size - pos
-  go start
+private def finishGzipHeader (bs : ByteArray) (pos : Nat) (hasCrc : Bool) : Option Nat :=
+  let p := if hasCrc then pos + 2 else pos
+  if p + 10 ≤ bs.size then some p else none
 
-private def allZeroFrom (bs : ByteArray) (start : Nat) : Bool :=
-  let rec go (pos : Nat) : Bool :=
-    if h : pos < bs.size then
-      bs[pos] == 0 && go (pos + 1)
-    else
-      true
-  termination_by bs.size - pos
-  go start
-
-private def skipGzipHeader (bs : ByteArray) (pos : Nat) : Option Nat := do
-  if h : pos + 20 ≤ bs.size then
-    let flg := bs[pos + 3]
-    if bs[pos] != 0x1F || bs[pos + 1] != 0x8B || bs[pos + 2] != 0x08 || (flg &&& 0xE0) != 0 then
-      none
-    else
-      let mut p := pos + 10
-      if (flg &&& 0x04) != 0 then
-        let xlen ← readU16LE bs p
-        if p + 2 + xlen > bs.size then none
-        p := p + 2 + xlen
-      if (flg &&& 0x08) != 0 then
-        p ← skipCString bs p
-      if (flg &&& 0x10) != 0 then
-        p ← skipCString bs p
-      if (flg &&& 0x02) != 0 then
-        if p + 2 > bs.size then none
-        p := p + 2
-      if p + 10 ≤ bs.size then some p else none
-  else
-    none
-
-private structure BitReader where
+/-- Cursor reading least-significant-bit-first fields from a compressed byte stream. -/
+structure BitReader where
   bs : ByteArray
   bytePos : Nat
   bitBuf : UInt64
@@ -179,7 +144,8 @@ private def BitReader.readBits (r : BitReader) (n : Nat) : Option (Nat × BitRea
 private def BitReader.skipBits (r : BitReader) (n : Nat) : Option BitReader :=
   (r.readBits n).map Prod.snd
 
-private structure HuffTable where
+/-- Canonical prefix-code lookup table for DEFLATE symbol traversal. -/
+structure HuffTable where
   counts : Array Nat
   symbols : Array Nat
 
@@ -291,74 +257,29 @@ private def skipDynHeader (r : BitReader) : Option (HuffTable × HuffTable × Bi
   let distTable ← buildHuff (allLens.extract hlit total) 15
   some (litTable, distTable, r)
 
-private def skipHuffBlock (r : BitReader) (litTable distTable : HuffTable) : Option BitReader :=
-  let fuel := (r.bs.size - r.bytePos) * 8 + r.bitCount + 1
-  let rec go : Nat → BitReader → Option BitReader
-    | 0, _ => none
-    | rem + 1, cur => do
-      let (sym, next) ← decodeSym cur litTable 15
-      if sym < 256 then
-        go rem next
-      else if sym == 256 then
-        some next
-      else if sym ≤ 285 then
-        let next2 ← next.skipBits (lenExtraBits.getD (sym - 257) 0)
-        let (distSym, next3) ← decodeSym next2 distTable 15
-        if distSym ≥ 30 then none
-        let next4 ← next3.skipBits (distExtraBits.getD distSym 0)
-        go rem next4
-      else
-        none
-  go fuel r
+/-- Result of running a bounded chunk of pure container framing validation. -/
+inductive ScanStep (σ : Type) where
+  | done (ok : Bool)
+  | more (state : σ)
 
-private def skipDeflate (bs : ByteArray) (start : Nat) : Option Nat :=
-  let rec go : Nat → BitReader → Option Nat
-    | 0, _ => none
-    | rem + 1, cur => do
-      let (bfinal, r1) ← cur.readBits 1
-      let (btype, r2) ← r1.readBits 2
-      let r3 ← match btype with
-        | 0 => do
-          let p := r2.bytePos
-          let len ← readU16LE bs p
-          let nlen ← readU16LE bs (p + 2)
-          if (len ^^^ nlen) != 0xFFFF || p + 4 + len > bs.size then none
-          some { bs, bytePos := p + 4 + len, bitBuf := 0, bitCount := 0 }
-        | 1 => skipHuffBlock r2 fixedLitTable fixedDistTable
-        | 2 => do
-          let (litTable, distTable, rHdr) ← skipDynHeader r2
-          skipHuffBlock rHdr litTable distTable
-        | _ => none
-      if bfinal == 1 then
-        some r3.bytePos
-      else
-        go rem r3
-  go (bs.size - start + 1) { bs, bytePos := start, bitBuf := 0, bitCount := 0 }
+/-- Incremental state for strict `gzip` member and `zstd` frame boundary scanning. -/
+inductive FramingState where
+  | gzMember (bs : ByteArray) (pos : Nat)
+  | gzZeros (bs : ByteArray) (pos : Nat)
+  | gzHeaderStr (bs : ByteArray) (pos : Nat) (nextComment : Bool) (hasCrc : Bool)
+  | gzDeflateBlock (bs : ByteArray) (reader : BitReader)
+  | gzHuff (bs : ByteArray) (isFinal : Bool) (reader : BitReader) (litTable distTable : HuffTable)
+  | zstdFrame (bs : ByteArray) (pos : Nat)
+  | zstdBlock (bs : ByteArray) (pos : Nat) (hasChecksum : Bool)
 
-private def hasOnlyGzipMembers (bs : ByteArray) : Bool :=
-  if bs.isEmpty then
-    false
-  else
-    let rec go : (rem pos : Nat) → pos ≤ bs.size → Bool
-      | 0, _, _ => false
-      | rem + 1, pos, _ =>
-        if h : pos < bs.size then
-          if pos > 0 && bs[pos] == 0 then
-            allZeroFrom bs pos
-          else
-            match skipGzipHeader bs pos with
-            | none => false
-            | some deflateStart =>
-              match skipDeflate bs deflateStart with
-              | none => false
-              | some deflateEnd =>
-                if hnext : deflateEnd + 8 ≤ bs.size then
-                  go rem (deflateEnd + 8) hnext
-                else
-                  false
-        else
-          true
-    go (bs.size + 1) 0 (Nat.zero_le _)
+/-- Number of incremental framing transitions executed between monotonic deadline checks. -/
+def framingChunkSize : Nat := 4096
+
+/-- Finite transition bound guaranteed to terminate framing validation for `codec` on `bs`. -/
+def framingFuel : Codec → ByteArray → Nat
+  | .gzip, bs => bs.size * 8 + 2
+  | .zstd, bs => bs.size + 1
+  | .xz, _ => 0
 
 private def isZstdSkippableMagic (b0 b1 b2 b3 : UInt8) : Bool :=
   0x50 ≤ b0 && b0 ≤ 0x5F && b1 == 0x2A && b2 == 0x4D && b3 == 0x18
@@ -395,101 +316,227 @@ private def parseZstdDataHeader (bs : ByteArray) (pos : Nat) : Option (Nat × Bo
   else
     none
 
-private def hasZstdHeader (bs : ByteArray) : Bool :=
-  if h : 8 ≤ bs.size then
-    let b0 := bs[0]
-    let b1 := bs[1]
-    let b2 := bs[2]
-    let b3 := bs[3]
-    if isZstdSkippableMagic b0 b1 b2 b3 then
-      true
-    else if isZstdDataMagic b0 b1 b2 b3 && 9 ≤ bs.size then
-      match parseZstdDataHeader bs 0 with
-      | some (afterHdr, hasChecksum) =>
-        afterHdr + 3 + (if hasChecksum then 4 else 0) ≤ bs.size
-      | none => false
-    else
-      false
-  else
-    false
+private def startGzipDeflate (bs : ByteArray) (pos : Nat) (hasCrc : Bool) : ScanStep FramingState :=
+  match finishGzipHeader bs pos hasCrc with
+  | none => .done false
+  | some p => .more (.gzDeflateBlock bs { bs, bytePos := p, bitBuf := 0, bitCount := 0 })
 
-private def skipZstdBlocks (bs : ByteArray) (start : Nat) : Option Nat :=
-  let rec go : Nat → Nat → Option Nat
-    | 0, _ => none
-    | rem + 1, pos =>
-      if h : pos + 3 ≤ bs.size then
-        let bh := bs[pos].toNat ||| (bs[pos + 1].toNat <<< 8) ||| (bs[pos + 2].toNat <<< 16)
-        let lastBlock := (bh &&& 1) != 0
-        let blockType := (bh >>> 1) &&& 3
-        let blockSize := bh >>> 3
-        let payload? := match blockType with
-          | 0 | 2 => some blockSize
-          | 1 => some 1
-          | _ => none
-        match payload? with
-        | none => none
-        | some payload =>
-          let next := pos + 3 + payload
-          if next > bs.size then
-            none
-          else if lastBlock then
-            some next
-          else
-            go rem next
+private def finishDeflateBlock (bs : ByteArray) (isFinal : Bool) (r : BitReader) :
+    ScanStep FramingState :=
+  if isFinal then
+    let next := r.bytePos + 8
+    if next ≤ bs.size then .more (.gzMember bs next) else .done false
+  else
+    .more (.gzDeflateBlock bs r)
+
+private def stepFramingOne : FramingState → ScanStep FramingState
+  | .gzMember bs pos =>
+    if h : pos < bs.size then
+      if pos > 0 && bs[pos] == 0 then
+        .more (.gzZeros bs pos)
+      else if h2 : pos + 20 ≤ bs.size then
+        let flg := bs[pos + 3]
+        if bs[pos] != 0x1F || bs[pos + 1] != 0x8B || bs[pos + 2] != 0x08 || (flg &&& 0xE0) != 0 then
+          .done false
+        else
+          let afterExtra? :=
+            if (flg &&& 0x04) != 0 then
+              match readU16LE bs (pos + 10) with
+              | some xlen =>
+                let next := pos + 12 + xlen
+                if next ≤ bs.size then some next else none
+              | none => none
+            else
+              some (pos + 10)
+          match afterExtra? with
+          | none => .done false
+          | some p =>
+            let hasName := (flg &&& 0x08) != 0
+            let hasComment := (flg &&& 0x10) != 0
+            let hasCrc := (flg &&& 0x02) != 0
+            if hasName then
+              .more (.gzHeaderStr bs p hasComment hasCrc)
+            else if hasComment then
+              .more (.gzHeaderStr bs p false hasCrc)
+            else
+              startGzipDeflate bs p hasCrc
       else
-        none
-  go (bs.size - start + 1) start
+        .done false
+    else
+      .done true
+  | .gzZeros bs pos =>
+    if h : pos < bs.size then
+      if bs[pos] == 0 then .more (.gzZeros bs (pos + 1)) else .done false
+    else
+      .done true
+  | .gzHeaderStr bs pos nextComment hasCrc =>
+    if h : pos < bs.size then
+      if bs[pos] == 0 then
+        let next := pos + 1
+        if nextComment then
+          .more (.gzHeaderStr bs next false hasCrc)
+        else
+          startGzipDeflate bs next hasCrc
+      else
+        .more (.gzHeaderStr bs (pos + 1) nextComment hasCrc)
+    else
+      .done false
+  | .gzDeflateBlock bs cur =>
+    match cur.readBits 1 with
+    | none => .done false
+    | some (bfinal, r1) =>
+      match r1.readBits 2 with
+      | none => .done false
+      | some (btype, r2) =>
+        let isFinal := bfinal == 1
+        match btype with
+        | 0 =>
+          let p := r2.bytePos - r2.bitCount / 8
+          match readU16LE bs p, readU16LE bs (p + 2) with
+          | some len, some nlen =>
+            if (len ^^^ nlen) != 0xFFFF || p + 4 + len > bs.size then
+              .done false
+            else
+              finishDeflateBlock bs isFinal { bs, bytePos := p + 4 + len, bitBuf := 0, bitCount := 0 }
+          | _, _ => .done false
+        | 1 => .more (.gzHuff bs isFinal r2 fixedLitTable fixedDistTable)
+        | 2 =>
+          match skipDynHeader r2 with
+          | none => .done false
+          | some (litTable, distTable, rHdr) =>
+            .more (.gzHuff bs isFinal rHdr litTable distTable)
+        | _ => .done false
+  | .gzHuff bs isFinal cur litTable distTable =>
+    match decodeSym cur litTable 15 with
+    | none => .done false
+    | some (sym, next) =>
+      if sym < 256 then
+        .more (.gzHuff bs isFinal next litTable distTable)
+      else if sym == 256 then
+        finishDeflateBlock bs isFinal next
+      else if sym ≤ 285 then
+        match next.skipBits (lenExtraBits.getD (sym - 257) 0) with
+        | none => .done false
+        | some next2 =>
+          match decodeSym next2 distTable 15 with
+          | none => .done false
+          | some (distSym, next3) =>
+            if distSym ≥ 30 then
+              .done false
+            else
+              match next3.skipBits (distExtraBits.getD distSym 0) with
+              | none => .done false
+              | some next4 => .more (.gzHuff bs isFinal next4 litTable distTable)
+      else
+        .done false
+  | .zstdFrame bs pos =>
+    if pos == bs.size then
+      .done true
+    else if h : pos + 8 ≤ bs.size then
+      let b0 := bs[pos]
+      let b1 := bs[pos + 1]
+      let b2 := bs[pos + 2]
+      let b3 := bs[pos + 3]
+      if isZstdSkippableMagic b0 b1 b2 b3 then
+        let frameSize :=
+          bs[pos + 4].toNat |||
+            (bs[pos + 5].toNat <<< 8) |||
+            (bs[pos + 6].toNat <<< 16) |||
+            (bs[pos + 7].toNat <<< 24)
+        let next := pos + 8 + frameSize
+        if next ≤ bs.size then .more (.zstdFrame bs next) else .done false
+      else if isZstdDataMagic b0 b1 b2 b3 then
+        match parseZstdDataHeader bs pos with
+        | none => .done false
+        | some (afterHdr, hasChecksum) => .more (.zstdBlock bs afterHdr hasChecksum)
+      else
+        .done false
+    else
+      .done false
+  | .zstdBlock bs pos hasChecksum =>
+    if h : pos + 3 ≤ bs.size then
+      let bh := bs[pos].toNat ||| (bs[pos + 1].toNat <<< 8) ||| (bs[pos + 2].toNat <<< 16)
+      let lastBlock := (bh &&& 1) != 0
+      let blockType := (bh >>> 1) &&& 3
+      let blockSize := bh >>> 3
+      let payload? := match blockType with
+        | 0 | 2 => some blockSize
+        | 1 => some 1
+        | _ => none
+      match payload? with
+      | none => .done false
+      | some payload =>
+        let next := pos + 3 + payload
+        if next > bs.size then
+          .done false
+        else if lastBlock then
+          let frameEnd := next + if hasChecksum then 4 else 0
+          if frameEnd ≤ bs.size then .more (.zstdFrame bs frameEnd) else .done false
+        else
+          .more (.zstdBlock bs next hasChecksum)
+    else
+      .done false
 
-private def hasOnlyZstdFrames (bs : ByteArray) : Bool :=
-  if bs.isEmpty then
-    false
-  else
-    let rec go : Nat → Nat → Bool
-      | 0, _ => false
-      | rem + 1, pos =>
-        if pos == bs.size then
-          true
-        else if h : pos + 8 ≤ bs.size then
-          let b0 := bs[pos]
-          let b1 := bs[pos + 1]
-          let b2 := bs[pos + 2]
-          let b3 := bs[pos + 3]
-          if isZstdSkippableMagic b0 b1 b2 b3 then
-            let frameSize :=
-              bs[pos + 4].toNat |||
-                (bs[pos + 5].toNat <<< 8) |||
-                (bs[pos + 6].toNat <<< 16) |||
-                (bs[pos + 7].toNat <<< 24)
-            let next := pos + 8 + frameSize
-            next ≤ bs.size && go rem next
-          else if isZstdDataMagic b0 b1 b2 b3 then
-            match parseZstdDataHeader bs pos with
-            | none => false
-            | some (afterHdr, hasChecksum) =>
-              match skipZstdBlocks bs afterHdr with
-              | none => false
-              | some afterBlocks =>
-                let next := afterBlocks + if hasChecksum then 4 else 0
-                next ≤ bs.size && go rem next
-          else
-            false
+/-- Create the initial incremental container framing state for `codec` over `input`. -/
+def initFraming : Codec → ByteArray → ScanStep FramingState
+  | .gzip, input => if input.isEmpty then .done false else .more (.gzMember input 0)
+  | .zstd, input => if input.isEmpty then .done false else .more (.zstdFrame input 0)
+  | .xz, _ => .done true
+
+/-- Advance incremental container framing validation by at most `budget` transitions. -/
+def stepFraming : Nat → FramingState → ScanStep FramingState
+  | 0, st => .more st
+  | rem + 1, st =>
+    match stepFramingOne st with
+    | .done ok => .done ok
+    | .more next => stepFraming rem next
+
+private def toAsciiLower (b : UInt8) : UInt8 :=
+  if 0x41 ≤ b && b ≤ 0x5A then b + 0x20 else b
+
+private def matchesAtAsciiLower (haystack needle : ByteArray) (start : Nat) : Bool :=
+  let rec go : Nat → Bool
+    | 0 => true
+    | rem + 1 =>
+      let idx := start + rem
+      if h1 : idx < haystack.size then
+        if h2 : rem < needle.size then
+          toAsciiLower haystack[idx] == needle[rem] && go rem
         else
           false
-    go (bs.size + 1) 0
+      else
+        false
+  go needle.size
 
-private def hasLeadingCodecHeader : Codec → ByteArray → Bool
-  | .gzip, input => (skipGzipHeader input 0).isSome
-  | .zstd, input => hasZstdHeader input
-  | .xz, _ => true
+private def containsAsciiLower (haystack needle : ByteArray) : Bool :=
+  if needle.isEmpty then
+    true
+  else if needle.size > haystack.size then
+    false
+  else
+    let rec go : Nat → Bool
+      | 0 => matchesAtAsciiLower haystack needle 0
+      | rem + 1 => matchesAtAsciiLower haystack needle (rem + 1) || go rem
+    go (haystack.size - needle.size)
 
-private def hasStrictCodecFraming : Codec → ByteArray → Bool
-  | .gzip, input => hasOnlyGzipMembers input
-  | .zstd, input => hasOnlyZstdFrames input
-  | .xz, _ => true
+private def oomMarkers : Array ByteArray :=
+  #[
+    "cannot allocate memory".toUTF8,
+    "memory usage limit".toUTF8,
+    "out of memory".toUTF8
+  ]
+
+private def isOperationalDecompressExit (code : UInt8) (stderr : ByteArray) : Bool :=
+  code == 126 || code == 127 || oomMarkers.any (containsAsciiLower stderr ·)
 
 private def isToolMissingError : ProcessError → Bool
   | .notFound | .permissionDenied | .notDir | .notExecutable | .symlinkLoop => true
   | .invalidInput | .outputTooLarge | .timedOut => false
+
+/-- Pre-framing classification of a decompression subprocess outcome. -/
+inductive DecompressDecision where
+  | done (out : Except CompressError ByteArray)
+  | checkFraming (ifValid : Except CompressError ByteArray)
 
 /-- Map a raw subprocess result from compression into `Except CompressError ByteArray`. -/
 def classifyCompressResult (maxOutputBytes : Option Nat) :
@@ -509,27 +556,24 @@ def classifyCompressResult (maxOutputBytes : Option Nat) :
         .error .outputTooLarge
     | .exited _ | .signaled _ => .error .commandFailed
 
-/-- Map a raw subprocess result from decompression into `Except CompressError ByteArray`. -/
-def classifyDecompressResult (codec : Codec) (maxOutputBytes : Option Nat) (input : ByteArray) :
-    Except ProcessError RunResult → Except CompressError ByteArray
+/-- Classify a raw subprocess result from decompression prior to deadline-bounded framing checks. -/
+def classifyDecompressResult (maxOutputBytes : Option Nat) :
+    Except ProcessError RunResult → DecompressDecision
   | .error e =>
-    if isToolMissingError e then .error .toolNotFound
+    if isToolMissingError e then .done (.error .toolNotFound)
     else match e with
-      | .outputTooLarge =>
-        if hasStrictCodecFraming codec input then .error .outputTooLarge else .error .corruptData
-      | .timedOut =>
-        if hasLeadingCodecHeader codec input then .error .timedOut else .error .corruptData
-      | _ => .error .commandFailed
+      | .outputTooLarge => .checkFraming (.error .outputTooLarge)
+      | .timedOut => .done (.error .timedOut)
+      | _ => .done (.error .commandFailed)
   | .ok res =>
     match res.status with
     | .exited 0 =>
-      if !hasStrictCodecFraming codec input then
-        .error .corruptData
-      else if maxOutputBytes.all (res.stdout.size ≤ ·) then
-        .ok res.stdout
+      if maxOutputBytes.all (res.stdout.size ≤ ·) then
+        .checkFraming (.ok res.stdout)
       else
-        .error .outputTooLarge
-    | .exited _ => .error .corruptData
-    | .signaled _ => .error .commandFailed
+        .checkFraming (.error .outputTooLarge)
+    | .exited code =>
+      .done (.error (if isOperationalDecompressExit code res.stderr then .commandFailed else .corruptData))
+    | .signaled _ => .done (.error .commandFailed)
 
 end LeanSwe.Io.Compress.Impl
