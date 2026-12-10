@@ -277,22 +277,25 @@ private def runBracket {α : Type} [BEq α] (tag : String) (s : State)
       argRef.set (some dir)
       preRef.set (some sCr)
       postRef.set sCr
-      let (sAfter, val) ← body sCr dir postRef.set
-      postRef.set sAfter
-      resRef.set (some (.ok val))
-      pure val with
+      try
+        let (sAfter, val) ← body sCr dir postRef.set
+        postRef.set sAfter
+        resRef.set (some (.ok val))
+        pure val
+      catch e =>
+        resRef.set (some (.error e.toString))
+        throw e with
     | .ok val =>
       let some dir := ← argRef.get | throw (IO.userError s!"{tag}: missing bracket dir")
       pure (.bracketOk dir val)
     | .error e => pure (.err e)
   catch e =>
     let some dir := ← argRef.get | throw e
-    resRef.set (some (.error e.toString))
     pure (.bracketThrew dir e.toString)
   let calls ← callsRef.get
   let sAfter ← postRef.get
   let trace : ActionTrace α String := {
-    called := calls > 0
+    calls
     arg? := ← argRef.get
     pre? := ← preRef.get
     post := sAfter
@@ -491,7 +494,7 @@ private def runDirected (sandbox : ByteArray) (priv : Bool) : IO State := do
     let (s1, p) ← doCreateOk s!"pfx.ok[{i}]" s (some sandbox) validPrefixes[i]
     s ← doRemoveOk s!"pfx.rm[{i}]" s1 p
   let badPrefixes : Array ByteArray := #[
-    repByte 0x7a 224, repByte 0x7a 255, repByte 0x7a 256,
+    repByte 0x7a 224, repByte 0x7a 243, repByte 0x7a 244, repByte 0x7a 255, repByte 0x7a 256,
     b "a/b", b "/", ⟨#[0x61, 0x00, 0x62]⟩, ⟨#[0x00]⟩
   ]
   for h : i in [0 : badPrefixes.size] do
@@ -600,6 +603,9 @@ private def runDirected (sandbox : ByteArray) (priv : Bool) : IO State := do
   let deep5000 := join sandbox (b "deep5000")
   s ← buildDeepTree "deep5000" s deep5000 25 200
   s ← doRemoveOk "deep5000.rm" s deep5000
+  let deep80 := join sandbox (b "deep80")
+  s ← buildDeepTree "deep80" s deep80 80 1
+  s ← doRemoveOk "deep80.rm" s deep80
   let (sW, wOut) ← runBracket "withTempDir.ok" s (some sandbox) (b "ok-")
     (fun sCr dir _ => do
       let s1 ← applyFs "withTempDir.ok.file" sCr (.writeFile (join dir (b "k")) (b "v"))

@@ -6,12 +6,13 @@ import LeanSweProofs.World
 /-!
 Logical behavioral model for `LeanSwe.Io.TempDir`.
 
-`stepCreate` leaves suffix encoding, exact suffix width, and retry limit unconstrained while
-requiring canonical prefixes up to `223` bytes to be accepted whenever joining `root`, the prefix,
-and `32` bytes of suffix fits strictly under `4096` bytes, rejecting prefixes with zero room for a
-suffix, and tracking previously emitted suffixes in `usedSuffixes` so generated suffixes never
-repeat. Collision exhaustion (`.err .alreadyExists`) on finite directories is excluded under the
-repository's 12-byte entropy uniqueness assumption, matching
+`stepCreate` leaves suffix encoding, exact suffix width (at least `12` bytes), and retry limit
+unconstrained while requiring canonical prefixes up to `223` bytes to be accepted whenever joining
+`root`, the prefix, and `32` bytes of suffix fits strictly under `4096` bytes, rejecting prefixes
+that leave fewer than `12` bytes of suffix room, requiring generated suffixes to be at least `12`
+bytes long, and tracking previously emitted suffixes in `usedSuffixes` so generated suffixes never
+repeat. Spontaneous collision exhaustion (`.err .alreadyExists`) on finite directories is excluded
+from the model under the repository's `12`-byte entropy uniqueness assumption, matching
 `LeanSweProofs.Io.Random.Model.uniqueThreshold`.
 
 `stepRemove` resolves the parent directory of the canonical non-root target once, modeling
@@ -39,6 +40,7 @@ private def tmpDirKey : ByteArray := "TMPDIR".toUTF8
 private def defaultTmpDir : ByteArray := "/tmp".toUTF8
 private def pathLimit : Nat := 4096
 private def segLimit : Nat := 255
+private def minSuffixLen : Nat := 12
 private def guaranteedPrefixLimit : Nat := 223
 private def guaranteedSuffixRoom : Nat := 32
 
@@ -60,7 +62,7 @@ def State.isValid (s : State) : Bool :=
     segsBounded s.world.fs.nodes && segsBounded s.host.others
 
 structure ActionTrace (α ε : Type) where
-  called : Bool
+  calls : Nat
   arg? : Option ByteArray
   pre? : Option State
   post : State
@@ -92,7 +94,8 @@ private def baseLenOf (root : ByteArray) : Nat :=
 
 private def mustRejectPrefix (root dirPrefix : ByteArray) : Bool :=
   dirPrefix.data.contains 0 || dirPrefix.data.contains slashByte ||
-    dirPrefix.size >= segLimit || baseLenOf root + 1 + dirPrefix.size + 1 >= pathLimit
+    dirPrefix.size + minSuffixLen > segLimit ||
+    baseLenOf root + 1 + dirPrefix.size + minSuffixLen >= pathLimit
 
 private def mayRejectPrefix (root dirPrefix : ByteArray) : Bool :=
   dirPrefix.size > guaranteedPrefixLimit ||
@@ -258,7 +261,7 @@ private def stepCreate {α ε : Type} (s : State) (root? : Option ByteArray)
     guard (path.size < pathLimit)
     let some seg := ap.segments.getLast? | none
     guard (path == joinPath root seg)
-    guard (seg.size > dirPrefix.size && seg.extract 0 dirPrefix.size == dirPrefix)
+    guard (seg.size >= dirPrefix.size + minSuffixLen && seg.extract 0 dirPrefix.size == dirPrefix)
     let suffix := seg.extract dirPrefix.size seg.size
     guard (!s.usedSuffixes.contains suffix)
     let (w', m') ← Fs.Model.step s.world masked (.mkdir path) .unit
@@ -354,7 +357,7 @@ private def stepWithTempDir {α ε : Type} [BEq α] [BEq ε] (s : State)
     (path : ByteArray) (expected : Except ε α)
     (post? : Option (World × Fs.Model.HostMeta)) : Option State := do
   let sCreated ← stepCreate (α := Unit) (ε := Unit) s root? dirPrefix (.created path) none
-  guard trace.called
+  guard (trace.calls == 1)
   guard (trace.arg? == some path)
   let some pre := trace.pre? | none
   guard (stateEq pre sCreated)
@@ -381,7 +384,7 @@ def step {α ε : Type} [BEq α] [BEq ε] (s : State) (op : Op α ε) (out : Out
   | .withTempDir root? dirPrefix trace =>
     match out with
     | .err e =>
-      guard (!trace.called && trace.arg?.isNone && trace.pre?.isNone &&
+      guard (trace.calls == 0 && trace.arg?.isNone && trace.pre?.isNone &&
         trace.result?.isNone && stateEq trace.post s)
       stepCreate (α := Unit) (ε := Unit) s root? dirPrefix (.err e) post?
     | .bracketOk path value => stepWithTempDir s root? dirPrefix trace path (.ok value) post?
