@@ -51,6 +51,10 @@
       "deps": [],
       "external_boundary": false
     },
+    "LeanSwe.Pure.RegExp": {
+      "deps": [],
+      "external_boundary": false
+    },
     "LeanSwe.Pure.Tar": {
       "deps": [],
       "external_boundary": false
