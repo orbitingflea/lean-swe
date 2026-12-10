@@ -579,13 +579,22 @@ private def endsWithAsciiLower (haystack needle : ByteArray) : Bool :=
 private def equalsAsciiLower (a b : ByteArray) : Bool :=
   a.size == b.size && startsWithAsciiLower a b
 
-private def dropFirstLineIf (bs pfx : ByteArray) : ByteArray :=
-  if startsWithAsciiLower bs pfx then
-    match findFirstAsciiLower? bs "\n".toUTF8 with
-    | some nl => bs.extract (nl + 1) bs.size
-    | none => bs
-  else
-    bs
+private def lineEnd (bs : ByteArray) (start : Nat) : Nat :=
+  let rec go : Nat → Nat → Nat
+    | 0, idx => idx
+    | rem + 1, idx =>
+      if h : idx < bs.size then
+        if bs[idx] == 0x0A then idx else go rem (idx + 1)
+      else
+        idx
+  go (bs.size - start) start
+
+private def trimCr (bs : ByteArray) (start stop : Nat) : ByteArray :=
+  let stop' := if stop > start && bs[stop - 1]? == some 0x0D then stop - 1 else stop
+  bs.extract start stop'
+
+private def firstLine (bs : ByteArray) : ByteArray :=
+  trimCr bs 0 (lineEnd bs 0)
 
 private def stripTrailingAsciiWs (bs : ByteArray) : ByteArray :=
   let rec go : Nat → Nat
@@ -602,21 +611,9 @@ private def stripTrailingDot (bs : ByteArray) : ByteArray :=
   else
     bs
 
-private def stripDiagHeaderAt (bs : ByteArray) (pos : Nat) : Option (Bool × Nat) :=
-  if startsWithAsciiLowerAt bs "fatal: ".toUTF8 pos then
-    some (true, pos + 7)
-  else if startsWithAsciiLowerAt bs "error: ".toUTF8 pos then
-    some (true, pos + 7)
-  else if startsWithAsciiLowerAt bs "warning: ".toUTF8 pos then
-    some (false, pos + 9)
-  else if startsWithAsciiLowerAt bs "hint: ".toUTF8 pos then
-    some (false, pos + 6)
-  else if startsWithAsciiLowerAt bs "preparing worktree ".toUTF8 pos then
-    some (false, pos)
-  else if startsWithAsciiLowerAt bs "aborting".toUTF8 pos then
-    some (false, pos)
-  else if startsWithAsciiLowerAt bs "please ".toUTF8 pos then
-    some (false, pos)
+private def stripDiagPrefix? (bs : ByteArray) : Option ByteArray :=
+  if startsWithAsciiLower bs "fatal: ".toUTF8 || startsWithAsciiLower bs "error: ".toUTF8 then
+    some (bs.extract 7 bs.size)
   else
     none
 
@@ -627,9 +624,7 @@ private def cannotChangeSep : ByteArray := "': ".toUTF8
 private def colonSpaceSep : ByteArray := ": ".toUTF8
 
 private def stripLeadingDiag (bs : ByteArray) : ByteArray :=
-  match stripDiagHeaderAt bs 0 with
-  | some (true, bodyStart) => bs.extract bodyStart bs.size
-  | _ => bs
+  (stripDiagPrefix? bs).getD bs
 
 private def startsWithCannotChange (stderr : ByteArray) : Bool :=
   startsWithAsciiLower (stripLeadingDiag stderr) cannotChangePrefix
@@ -641,30 +636,58 @@ private def cannotChangeReason? (stderr : ByteArray) : Option ByteArray := do
   let sepIdx ← findLastAsciiLowerFrom? body cannotChangeSep cannotChangePrefix.size
   some (stripTrailingAsciiWs (body.extract (sepIdx + cannotChangeSep.size) body.size))
 
-private def extractDiagMessages (stderr : ByteArray) : Array ByteArray :=
-  let flush (acc : Array ByteArray) (active : Option Nat) (stop : Nat) : Array ByteArray :=
-    match active with
-    | some start =>
-      let msg := stripTrailingAsciiWs (stderr.extract start stop)
-      if msg.isEmpty then acc else acc.push msg
-    | none => acc
-  let rec go : Nat → Nat → Option Nat → Array ByteArray → Array ByteArray
-    | 0, _, active, acc => flush acc active stderr.size
-    | rem + 1, idx, active, acc =>
-      if idx < stderr.size then
-        let atLineStart := idx == 0 || stderr[idx - 1]? == some 0x0A
-        let (active', acc') :=
-          if atLineStart then
-            match stripDiagHeaderAt stderr idx with
-            | some (true, bodyStart) => (some bodyStart, flush acc active idx)
-            | some (false, _) => (none, flush acc active idx)
-            | none => (active, acc)
+private def isAmbiguousRefWarning (line : ByteArray) : Bool :=
+  startsWithAsciiLower line "warning: refname '".toUTF8 &&
+    endsWithAsciiLower line "' is ambiguous.".toUTF8
+
+private def skipObjectNameWarning (bs : ByteArray) (start : Nat) : Nat :=
+  let first := trimCr bs start (lineEnd bs start)
+  if !startsWithAsciiLower first "git normally never creates a ref that ends with ".toUTF8 then
+    start
+  else
+    let rec go : Nat → Nat → Nat
+      | 0, _ => start
+      | rem + 1, pos =>
+        if pos ≥ bs.size then
+          start
+        else
+          let nl := lineEnd bs pos
+          let next := if nl < bs.size then nl + 1 else bs.size
+          let line := trimCr bs pos nl
+          if endsWithAsciiLower line "advice.objectnamewarning false\"".toUTF8 then
+            next
           else
-            (active, acc)
-        go rem (idx + 1) active' acc'
+            go rem next
+    go (bs.size - start) start
+
+private def isSingleLinePrelude (line : ByteArray) : Bool :=
+  line.isEmpty ||
+    startsWithAsciiLower line "no possible source branch, inferring '--orphan'".toUTF8 ||
+    startsWithAsciiLower line "preparing worktree ".toUTF8 ||
+    equalsAsciiLower line "warning: head points to an invalid (or orphaned) reference.".toUTF8 ||
+    startsWithAsciiLower line "hint: ".toUTF8 ||
+    equalsAsciiLower line "hint:".toUTF8
+
+private def dropPreludeLines (bs : ByteArray) : ByteArray :=
+  let rec go : Nat → Nat → ByteArray
+    | 0, pos => bs.extract pos bs.size
+    | rem + 1, pos =>
+      if pos ≥ bs.size then
+        ByteArray.empty
       else
-        flush acc active stderr.size
-  go stderr.size 0 none #[]
+        let nl := lineEnd bs pos
+        let next := if nl < bs.size then nl + 1 else bs.size
+        let line := trimCr bs pos nl
+        if isSingleLinePrelude line then
+          go rem next
+        else if isAmbiguousRefWarning line then
+          go rem (skipObjectNameWarning bs next)
+        else
+          bs.extract pos bs.size
+  go bs.size 0
+
+private def leadingDiagBody? (stderr : ByteArray) : Option ByteArray :=
+  stripDiagPrefix? (stripTrailingAsciiWs (dropPreludeLines stderr))
 
 private def afterLastSep? (bs sep : ByteArray) (minStart : Nat) : Option ByteArray := do
   let idx ← findLastAsciiLowerFrom? bs sep minStart
@@ -680,7 +703,7 @@ private def noSpaceColonOrNl (bs : ByteArray) : Bool :=
   !bs.isEmpty && allBytes bs fun b => b != 0x20 && b != 0x3A && b != 0x0A && b != 0x0D
 
 private def hasQuotedRefThen (msg sep : ByteArray) : Bool :=
-  if !startsWithAsciiLower msg "'".toUTF8 then
+  if !startsWithAsciiLower msg "'".toUTF8 || msg[1]? == some 0x2F then
     false
   else match findFirstAsciiLower? msg sep with
     | none => false
@@ -793,32 +816,11 @@ private def isMissingTreeDiag (msg : ByteArray) : Bool :=
     startsWithAsciiLower msg "not a valid object name".toUTF8 ||
     isMissingTreePathBody msg
 
-private def anchoredFatalDiag? (stderr : ByteArray) : Option ByteArray :=
-  let s1 := dropFirstLineIf stderr "no possible source branch, inferring '--orphan'".toUTF8
-  let s2 := dropFirstLineIf s1 "preparing worktree ".toUTF8
-  let trimmed := stripTrailingAsciiWs s2
-  if !startsWithAsciiLower trimmed "fatal: ".toUTF8 then
-    none
-  else
-    let body := trimmed.extract 7 trimmed.size
-    let noDot := stripTrailingDot body
-    let matched :=
-      isPathspecNotFound body ||
-        isMissingTreePathBody body ||
-        (startsWithAsciiLower body "'".toUTF8 &&
-          (endsWithAsciiLower noDot "' is not a working tree".toUTF8 ||
-            endsWithAsciiLower noDot "' already exists".toUTF8)) ||
-        isLeadingDirExists body
-    if matched then some body else none
-
-private def diagMessages (stderr : ByteArray) : Array ByteArray :=
-  match anchoredFatalDiag? stderr with
-  | some body => #[body]
-  | none => extractDiagMessages stderr
-
 private def classifyDiag (msg : ByteArray) : Option GitError :=
   let singleLine := !containsByte msg 0x0A
   let noDot := stripTrailingDot msg
+  let line0 := firstLine msg
+  let line0NoDot := stripTrailingDot line0
   if startsWithAny msg notRepoPrefixes || (singleLine && endsWithAny noDot notRepoSuffixes) then
     some .notARepo
   else if isPathspecNotFound msg then
@@ -852,16 +854,19 @@ private def classifyDiag (msg : ByteArray) : Option GitError :=
   else if startsWithAny msg conflictPrefixes || (singleLine && endsWithAsciiLower msg ": needs merge".toUTF8) then
     some .conflict
   else if startsWithAny msg dirtyWorktreePrefixes ||
-      (startsWithAsciiLower msg "the branch '".toUTF8 &&
-        endsWithAsciiLower noDot "' is not fully merged".toUTF8) ||
+      (startsWithAsciiLower line0 "the branch '".toUTF8 &&
+        endsWithAsciiLower line0NoDot "' is not fully merged".toUTF8) ||
       (startsWithAsciiLower msg "entry '".toUTF8 &&
         endsWithAsciiLower noDot "' not uptodate. cannot merge".toUTF8) then
     some .dirtyWorktree
   else if startsWithAny msg notFoundPrefixes || isMissingTreeDiag msg ||
-      (startsWithAsciiLower msg "object ".toUTF8 &&
-        endsWithAsciiLower noDot ", not a commit".toUTF8) ||
-      (match afterLastSep? msg colonSpaceSep 0 with
-        | some tail => startsWithAsciiLower tail "expected commit type, but the object dereferences to".toUTF8
+      (startsWithAsciiLower line0 "object ".toUTF8 &&
+        endsWithAsciiLower line0NoDot ", not a commit".toUTF8) ||
+      (match findFirstAsciiLower? line0 colonSpaceSep with
+        | some idx =>
+          noSpaceColonOrNl (line0.extract 0 idx) &&
+            startsWithAsciiLower (line0.extract (idx + colonSpaceSep.size) line0.size)
+              "expected commit type, but the object dereferences to".toUTF8
         | none => false) ||
       (startsWithAsciiLower msg "ambiguous argument '".toUTF8 &&
         containsAsciiLower msg ": unknown revision or path not in the working tree".toUTF8) ||
@@ -920,14 +925,14 @@ def isNotRepoOrMissing (res : RunResult) : Bool :=
           startsWithAsciiLower reason "not a directory".toUTF8
       | none => false
     else
-      (diagMessages res.stderr).any (startsWithAsciiLower · "not a git repository".toUTF8)
+      (leadingDiagBody? res.stderr).any (startsWithAsciiLower · "not a git repository".toUTF8)
   | .signaled _ => false
 
 def isMissingTreePath (res : RunResult) : Bool :=
   match res.status with
   | .exited _ =>
     !startsWithCannotChange res.stderr &&
-      (diagMessages res.stderr).any isMissingTreeDiag
+      (leadingDiagBody? res.stderr).any isMissingTreeDiag
   | .signaled _ => false
 
 def mapProcessError : ProcessError → GitError
@@ -951,8 +956,7 @@ def classifyGitFailure (res : RunResult) : GitError :=
           .commandFailed
       | none => .commandFailed
     else
-      let diags := diagMessages res.stderr
-      match diags.findSome? classifyDiag with
+      match (leadingDiagBody? res.stderr).bind classifyDiag with
       | some err => err
       | none => (classifyStdout res.stdout).getD .commandFailed
 

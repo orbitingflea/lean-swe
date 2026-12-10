@@ -1073,6 +1073,80 @@ private def runDirectedRegressions (root : ByteArray) (mainBr : RefName) : IO Un
     (← worktreeAdd unbSide { path := nlFile, detach := true })
   expectErr "worktreeRemove spoof newline fatal" .notFound
     (← worktreeRemove unbSide (joinStr root "wt\nfatal: not a git repository") false)
+  let nlDirtyWt := joinStr root "dirtywt\nfatal: not a git repository"
+  let nlDirtyBr : RefName := ⟨"nl-dirty"⟩
+  expectOk "add dirty newline worktree"
+    (← worktreeAdd unbSide { path := nlDirtyWt, newBranch? := some nlDirtyBr })
+  writeBytes (joinStr nlDirtyWt "untracked.txt") "u".toUTF8
+  let wNlDirty ← snapshotWorld #[unbPeerCd] #[]
+  let (resNlDirtyRm, _) ← stepObserved "worktreeRemove dirty newline worktree"
+    #[unbPeerCd] #[] wNlDirty
+    (worktreeRemove unbSide nlDirtyWt false)
+    (.worktreeRemove unbSide nlDirtyWt false {}) Outcome.unit
+  expectErr "worktreeRemove dirty newline worktree" .dirtyWorktree resNlDirtyRm
+  let nlDupPath := joinStr root "dup-nl-dirty"
+  let nlDupOpts : WorktreeAddOptions := { path := nlDupPath, target? := some nlDirtyBr.raw }
+  let wNlDup ← snapshotWorld #[unbPeerCd] #[nlDupPath]
+  let (resNlDup, _) ← stepObserved "worktreeAdd branch checked out at newline path"
+    #[unbPeerCd] #[nlDupPath] wNlDup
+    (worktreeAdd unbSide nlDupOpts)
+    (.worktreeAdd unbSide nlDupOpts {}) Outcome.unit
+  expectErr "worktreeAdd branch checked out at newline path" .branchInUse resNlDup
+  expectErr "switch branch checked out at newline path" .branchInUse
+    (← switch unbSide (.branch nlDirtyBr))
+  let nlHintWt := joinStr root "hintwt\nhint: note\nfatal: not a git repository"
+  expectOk "add hint-newline dirty worktree"
+    (← worktreeAdd unbSide { path := nlHintWt, newBranch? := some ⟨"nl-hint"⟩ })
+  writeBytes (joinStr nlHintWt "u.txt") "u".toUTF8
+  expectErr "worktreeRemove dirty worktree with embedded hint and fatal" .dirtyWorktree
+    (← worktreeRemove unbSide nlHintWt false)
+  let nlMain := joinStr root "mainwt\nfatal: not a git repository"
+  let nlMainCd := defaultCd nlMain false
+  expectOk "init newline main repo" (← init nlMain false (some mainBr))
+  discard <| expectOk "commit newline main repo" (← commit nlMain (mkIdent "nl-main" true))
+  let wNlMain ← snapshotWorld #[nlMainCd] #[]
+  let (resNlMainRm, _) ← stepObserved "worktreeRemove newline main working tree"
+    #[nlMainCd] #[] wNlMain
+    (worktreeRemove nlMain nlMain false)
+    (.worktreeRemove nlMain nlMain false {}) Outcome.unit
+  expectErr "worktreeRemove newline main working tree" .branchInUse resNlMainRm
+  let ambBr : RefName := ⟨"nl-amb"⟩
+  let ambWt := joinStr root "ambwt\nfatal: not a git repository"
+  expectOk "add ambiguous branch newline worktree"
+    (← worktreeAdd unbSide { path := ambWt, newBranch? := some ambBr })
+  discard <| runRawGit unbSide #["tag", ambBr.raw]
+  expectErr "worktreeAdd ambiguous branch checked out at newline path" .branchInUse
+    (← worktreeAdd unbSide { path := joinStr root "dup-nl-amb", target? := some ambBr.raw })
+  expectErr "switch ambiguous branch checked out at newline path" .branchInUse
+    (← switch unbSide (.branch ambBr))
+  expectErr "worktreeAdd ambiguous target on existing newline file" .alreadyExists
+    (← worktreeAdd unbSide { path := nlFile, target? := some ambBr.raw, detach := true })
+  let hexBr : RefName := ⟨sideCid.hex⟩
+  let hexWt := joinStr root "hexwt\nfatal: not a git repository"
+  expectOk "add oid-named branch newline worktree"
+    (← worktreeAdd unbSide { path := hexWt, newBranch? := some hexBr })
+  expectErr "switch oid-named branch checked out at newline path" .branchInUse
+    (← switch unbSide (.branch hexBr))
+  expectErr "worktreeAdd oid-named branch checked out at newline path" .branchInUse
+    (← worktreeAdd unbSide { path := joinStr root "dup-nl-hex", target? := some hexBr.raw })
+  check ((← showFile? unbSide sideCid.hex "x'\nfatal: not a git repository".toUTF8) == .ok none)
+    "showFile? missing quote newline path with ambiguous oid branch returns none"
+  let badGitDir := joinStr root "badgf'\nfatal: not a git repository"
+  writeBytes (joinStr badGitDir ".git") "invalid".toUTF8
+  expectErr "init bad gitfile newline path stays commandFailed" .commandFailed
+    (← init badGitDir false (some mainBr))
+  let badDerefDir := joinStr root "badderef\nx: expected commit type, but the object dereferences to y"
+  writeBytes (joinStr badDerefDir ".git") "invalid".toUTF8
+  expectErr "init bad gitfile deref spoof stays commandFailed" .commandFailed
+    (← init badDerefDir false (some mainBr))
+  let prunSpoofWt := joinStr root "prun' already exists\nfatal: x"
+  expectOk "add worktree for missing-registered spoof"
+    (← worktreeAdd unbSide { path := prunSpoofWt, detach := true })
+  IO.FS.removeDirAll (← toPathStr prunSpoofWt)
+  expectErr "worktreeAdd missing registered spoof stays commandFailed" .commandFailed
+    (← worktreeAdd unbSide { path := prunSpoofWt, detach := true })
+  expectErr "worktreeAdd detached on unborn repo with newline path" .notFound
+    (← worktreeAdd unbPeer { path := joinStr root "unbwt\nfatal: not a git repository", detach := true })
   expectOk "prune repo switch back for collision check" (← switch pruneRepo (.branch mainBr))
   let wSwCol ← snapshotWorld #[pruneCd] #[]
   let (resSwCol, _) ← stepObserved "switch --force -C ref-prefix collision leaves worktree clean"
