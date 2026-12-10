@@ -118,7 +118,11 @@ lean_exe «leanswe-stdio-probe» where
   root := `Fuzz.Stdio.Probe
 
 @[default_target]
+lean_exe «leanswe-tempdir-probe» where
+  root := `Fuzz.TempDir.Probe
+
+@[default_target]
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
   moreLinkArgs := rlimitWrapLinkArgs ++ #["-Wl,--wrap=getrandom"]
-  needs := #[«leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-stdio-probe», «leanswe-fs-probe»]
+  needs := #[«leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-stdio-probe», «leanswe-fs-probe», «leanswe-tempdir-probe»]
