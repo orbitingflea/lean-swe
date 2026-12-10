@@ -4,16 +4,22 @@ import Std.Data.HashMap.Basic
 /-!
 Implementation-agnostic behavioral model for `LeanSwe.Io.ProcessSandbox`.
 
-Constrains specification validation, symlink-free regular-file and directory mount prechecks,
-host-backed `cwd` ancestor prechecks (allowing an untraversable final `cwd` directory through
-precheck), optional `.ioError` when a joined nested host path reaches `4096` bytes, availability
-reporting, last-write-wins environment shaping with default `PATH` and logical `PWD` matching
-`effectiveCwd`, unordered visible mount set equality, output-cap bounds, and host filesystem frame
-preservation outside uncovered `.readWrite` targets. Optional `Env.guestLaunchError` permits direct
-`.notFound` or `.permissionDenied` failure with unchanged host state for backends that surface guest
-exec or unmounted `cwd` rejection before returning an exit status. Kernel-internal namespace and
-network enforcement, PID semantics, preset contents, pre-existing hard-link aliases, concurrent
-TOCTOU races, and opaque guest exit codes or stream contents remain outside the model.
+Constrains specification validation, symlink-free regular-file and directory mount prechecks
+(allowing `.notFound` or `.invalidInput` on nested mount kind mismatches without imposing
+source-before-destination ordering), host-backed `cwd` ancestor prechecks (allowing non-zero guest
+termination with unchanged host state when only `cwd` precheck fails and direct `.permissionDenied`
+when the final host-backed `cwd` entry is untraversable), optional `.ioError` when a joined nested
+host path reaches `4096` bytes, availability reporting, last-write-wins environment shaping with
+default `PATH` (with or without `PWD` set to `effectiveCwd`), physically resolved canonical `cwd`
+when traversing symlinks inside modeled host-backed mounts (falling back to canonical absolute
+syntax only if a symlink leaves modeled mounts), unordered visible mount set equality, output-cap
+bounds, and host filesystem frame preservation outside uncovered `.readWrite` targets (preserving
+existence and entry kind at `.readWrite` mountpoint endpoints themselves). Optional
+`Env.guestLaunchError` permits direct `.notFound` or `.permissionDenied` failure with unchanged host
+state for backends that surface guest exec or unmounted `cwd` rejection before returning an exit
+status. Kernel-internal namespace and network enforcement, PID semantics, preset contents,
+pre-existing hard-link aliases, concurrent TOCTOU races, and opaque guest exit codes or stream
+contents remain outside the model.
 -/
 
 namespace LeanSweProofs.Io.ProcessSandbox.Model
@@ -80,6 +86,7 @@ private def pathLimit : Nat := 4096
 private def segLimit : Nat := 255
 private def dotSeg : ByteArray := ⟨#[0x2e]⟩
 private def dotDotSeg : ByteArray := ⟨#[0x2e, 0x2e]⟩
+private def maxCwdSymlinks : Nat := 40
 private def rootPath : ByteArray := "/".toUTF8
 private def tmpPath : ByteArray := "/tmp".toUTF8
 private def pathKey : ByteArray := "PATH".toUTF8
@@ -101,9 +108,10 @@ private def hasByte (bs : ByteArray) (target : UInt8) : Bool :=
 private def isValidSeg (seg : ByteArray) : Bool :=
   1 ≤ seg.size && seg.size ≤ segLimit && seg != dotSeg && seg != dotDotSeg
 
-def parseCanonicalAbsPath (p : ByteArray) : Option (List ByteArray) :=
+private def parseCanonicalAbsSegs (enforceLimit : Bool) (p : ByteArray) :
+    Option (List ByteArray) :=
   let n := p.size
-  if n == 0 || n ≥ pathLimit || byteAt p 0 != slashByte || hasByte p 0 then
+  if n == 0 || (enforceLimit && n ≥ pathLimit) || byteAt p 0 != slashByte || hasByte p 0 then
     none
   else if n == 1 then
     some []
@@ -120,6 +128,9 @@ def parseCanonicalAbsPath (p : ByteArray) : Option (List ByteArray) :=
           go (i + 1) segStart acc rem
     go 1 1 [] (n - 1)
 
+def parseCanonicalAbsPath (p : ByteArray) : Option (List ByteArray) :=
+  parseCanonicalAbsSegs true p
+
 def formatAbsSegs : List ByteArray → ByteArray
   | [] => rootPath
   | segs => segs.foldl (init := ByteArray.empty) fun acc seg => acc.push slashByte ++ seg
@@ -128,6 +139,9 @@ private def isPrefixOfSegs : List ByteArray → List ByteArray → Bool
   | [], _ => true
   | _ :: _, [] => false
   | x :: xs, y :: ys => x == y && isPrefixOfSegs xs ys
+
+private def isStrictPrefixOfSegs (xs ys : List ByteArray) : Bool :=
+  xs.length < ys.length && isPrefixOfSegs xs ys
 
 private def mountBoxPath : SandboxMount → ByteArray
   | .readOnly _ bp | .readWrite _ bp | .scratch bp => bp
@@ -190,7 +204,10 @@ def effectiveEnv (spec : BoxSpec) : Array (ByteArray × ByteArray) :=
   let withPath :=
     if deduped.any (fun kv => kv.1 == pathKey) then deduped
     else deduped ++ [(pathKey, defaultPath)]
-  (setEnvPair withPath pwdKey (effectiveCwd spec)).toArray
+  withPath.toArray
+
+def effectiveEnvWithPwd (spec : BoxSpec) : Array (ByteArray × ByteArray) :=
+  (setEnvPair (effectiveEnv spec).toList pwdKey (effectiveCwd spec)).toArray
 
 private def mountDepth (m : SandboxMount) : Nat :=
   match parseCanonicalAbsPath (mountBoxPath m) with
@@ -225,6 +242,10 @@ private def resolveBoxMount (strict : Bool) (mounts : List SandboxMount) (boxSeg
         best)
   |>.map Prod.snd
 
+private def nextSegTooLong (baseSegs : List ByteArray) : List ByteArray → Bool
+  | [] => false
+  | seg :: _ => (formatAbsSegs (baseSegs ++ [seg])).size ≥ pathLimit
+
 private def walkNoSymlinkLeaf (fs : HostFs) (segs : List ByteArray) :
     Except SandboxError Bool × Bool :=
   let p := formatAbsSegs segs
@@ -246,23 +267,25 @@ private def walkNoSymlink (fs : HostFs) (baseSegs : List ByteArray) :
     let long := p.size ≥ pathLimit
     match fs.get? p with
     | none => (.error .notFound, long)
-    | some (.symlink _) | some (.dir false) => (.error .permissionDenied, long)
+    | some (.symlink _) => (.error .permissionDenied, long)
+    | some (.dir false) => (.error .permissionDenied, long || nextSegTooLong nextBase rest)
     | some (.dir true) =>
       let (res, restLong) := walkNoSymlink fs nextBase rest
       (res, long || restLong)
-    | some _ => (.error .notFound, long)
+    | some (.file _) => (.error .notFound, long || nextSegTooLong nextBase rest)
+    | some .other => (.error .notFound, long)
 
 private def walkDirLeafOrSymlink (fs : HostFs) (segs : List ByteArray) :
-    Option SandboxError × Bool :=
+    Option SandboxError × Bool × Bool :=
   let p := formatAbsSegs segs
   let long := p.size ≥ pathLimit
-  let err? := match fs.get? p with
-    | some (.symlink _) | some (.dir _) => none
-    | _ => some .notFound
-  (err?, long)
+  match fs.get? p with
+  | some (.dir false) => (none, long, true)
+  | some (.symlink _) | some (.dir true) => (none, long, false)
+  | _ => (some .notFound, long, false)
 
 private def walkDirStopAtSymlink (fs : HostFs) (baseSegs : List ByteArray) :
-    List ByteArray → Option SandboxError × Bool
+    List ByteArray → Option SandboxError × Bool × Bool
   | [] => walkDirLeafOrSymlink fs baseSegs
   | [last] => walkDirLeafOrSymlink fs (baseSegs ++ [last])
   | seg :: rest =>
@@ -270,12 +293,13 @@ private def walkDirStopAtSymlink (fs : HostFs) (baseSegs : List ByteArray) :
     let p := formatAbsSegs nextBase
     let long := p.size ≥ pathLimit
     match fs.get? p with
-    | some (.symlink _) => (none, long)
-    | some (.dir false) => (some .permissionDenied, long)
+    | some (.symlink _) => (none, long, false)
+    | some (.dir false) => (some .permissionDenied, long || nextSegTooLong nextBase rest, false)
     | some (.dir true) =>
-      let (err?, restLong) := walkDirStopAtSymlink fs nextBase rest
-      (err?, long || restLong)
-    | _ => (some .notFound, long)
+      let (err?, restLong, finalUntrav) := walkDirStopAtSymlink fs nextBase rest
+      (err?, long || restLong, finalUntrav)
+    | some (.file _) => (some .notFound, long || nextSegTooLong nextBase rest, false)
+    | _ => (some .notFound, long, false)
 
 private def checkRootTraversable (fs : HostFs) (segs : List ByteArray) : Option SandboxError :=
   match segs with
@@ -287,8 +311,30 @@ private def checkRootTraversable (fs : HostFs) (segs : List ByteArray) : Option 
     | some (.dir false) | some (.symlink _) => some .permissionDenied
     | some _ => some .notFound
 
+private def walkProperAncestors (fs : HostFs) (baseSegs : List ByteArray) :
+    List ByteArray → Option SandboxError
+  | [] | [_] => none
+  | seg :: rest =>
+    let nextBase := baseSegs ++ [seg]
+    match fs.get? (formatAbsSegs nextBase) with
+    | some (.dir true) => walkProperAncestors fs nextBase rest
+    | some (.dir false) | some (.symlink _) => some .permissionDenied
+    | _ => some .notFound
+
+private def resolveHostEntry (fs : HostFs) (segs : List ByteArray) :
+    Except SandboxError HostEntry :=
+  match checkRootTraversable fs segs with
+  | some e => .error e
+  | none =>
+    match walkProperAncestors fs [] segs with
+    | some e => .error e
+    | none =>
+      match fs.get? (formatAbsSegs segs) with
+      | none => .error .notFound
+      | some entry => .ok entry
+
 private def mountPrecheck (fs : HostFs) (mounts : List SandboxMount) (m : SandboxMount) :
-    Option SandboxError × Bool :=
+    List SandboxError × Bool :=
   let (srcRes, srcLong) : Except SandboxError Bool × Bool := match mountHostPath? m with
     | none => (.ok true, false)
     | some hp => match parseCanonicalAbsPath hp with
@@ -297,75 +343,187 @@ private def mountPrecheck (fs : HostFs) (mounts : List SandboxMount) (m : Sandbo
         match checkRootTraversable fs hpSegs with
         | some e => (.error e, false)
         | none => walkNoSymlink fs [] hpSegs
-  match srcRes with
-  | .error e => (some e, srcLong)
-  | .ok srcIsDir =>
+  let srcErrs := match srcRes with
+    | .error e => [e]
+    | .ok _ => []
+  let (dstErrs, dstLong) : List SandboxError × Bool :=
     match parseCanonicalAbsPath (mountBoxPath m) with
-    | none => (some .invalidInput, srcLong)
+    | none => ([.invalidInput], false)
     | some cSegs =>
       match resolveBoxMount true mounts cSegs with
+      | none => ([], false)
       | some parent =>
         match mountHostPath? parent, parseCanonicalAbsPath (mountBoxPath parent) with
         | some php, some pbpSegs =>
           match parseCanonicalAbsPath php with
-          | none => (some .invalidInput, srcLong)
+          | none => ([.invalidInput], false)
           | some phpSegs =>
             let rel := cSegs.drop pbpSegs.length
-            let (dstRes, dstLong) := match fs.get? php with
-              | some (.dir true) => walkNoSymlink fs phpSegs rel
-              | some (.dir false) | some (.symlink _) => (.error .permissionDenied, false)
-              | _ => (.error .notFound, false)
-            let anyLong := srcLong || dstLong
-            match dstRes with
-            | .error e => (some e, anyLong)
-            | .ok dstIsDir => (if dstIsDir != srcIsDir then some .notFound else none, anyLong)
-        | _, _ => (none, srcLong)
-      | none => (none, srcLong)
+            let (dstRes, dLong) : Except SandboxError Bool × Bool :=
+              match resolveHostEntry fs phpSegs with
+              | .error e => (.error e, false)
+              | .ok (.dir true) => walkNoSymlink fs phpSegs rel
+              | .ok (.dir false) => (.error .permissionDenied, nextSegTooLong phpSegs rel)
+              | .ok (.symlink _) => (.error .permissionDenied, false)
+              | .ok (.file _) => (.error .notFound, nextSegTooLong phpSegs rel)
+              | .ok .other => (.error .notFound, false)
+            let errs := match dstRes, srcRes with
+              | .error e, _ => [e]
+              | .ok dstIsDir, .ok srcIsDir =>
+                if dstIsDir != srcIsDir then [.notFound, .invalidInput] else []
+              | .ok _, .error _ => []
+            (errs, dLong)
+        | _, _ => ([], false)
+  (srcErrs ++ dstErrs, srcLong || dstLong)
 
 private def cwdPrecheck (fs : HostFs) (mounts : List SandboxMount) (cwd : ByteArray) :
-    Option SandboxError × Bool :=
+    Option SandboxError × Bool × Bool :=
   match parseCanonicalAbsPath cwd with
-  | none => (some .invalidInput, false)
+  | none => (some .invalidInput, false, false)
   | some cwdSegs =>
     match resolveBoxMount false mounts cwdSegs with
     | some parent =>
       match mountHostPath? parent, parseCanonicalAbsPath (mountBoxPath parent) with
       | some php, some pbpSegs =>
         match parseCanonicalAbsPath php with
-        | none => (some .invalidInput, false)
+        | none => (some .invalidInput, false, false)
         | some phpSegs =>
           let rel := cwdSegs.drop pbpSegs.length
-          if rel.isEmpty then walkDirStopAtSymlink fs phpSegs []
-          else match fs.get? php with
-            | some (.dir true) => walkDirStopAtSymlink fs phpSegs rel
-            | some (.dir false) => (some .permissionDenied, false)
-            | some (.symlink _) => (none, false)
-            | _ => (some .notFound, false)
-      | _, _ => (none, false)
-    | none => (none, false)
+          match resolveHostEntry fs phpSegs with
+          | .error e => (some e, false, false)
+          | .ok entry =>
+            if rel.isEmpty then
+              match entry with
+              | .dir true => (none, false, false)
+              | .dir false => (none, false, true)
+              | .symlink _ => (none, false, false)
+              | .file _ | .other => (some .notFound, false, false)
+            else
+              match entry with
+              | .dir true => walkDirStopAtSymlink fs phpSegs rel
+              | .dir false => (some .permissionDenied, nextSegTooLong phpSegs rel, false)
+              | .symlink _ => (none, false, false)
+              | .file _ => (some .notFound, nextSegTooLong phpSegs rel, false)
+              | .other => (some .notFound, false, false)
+      | _, _ => (none, false, false)
+    | none => (none, false, false)
+
+private structure PrecheckSummary where
+  mountErrs : List SandboxError
+  cwdErr? : Option SandboxError
+  allowPathLimitIo : Bool
+  cwdFinalUntraversable : Bool
 
 private def precheckSummary (fs : HostFs) (mounts : List SandboxMount) (cwd : ByteArray) :
-    List SandboxError × Bool :=
+    PrecheckSummary :=
   let mRes := mounts.map (mountPrecheck fs mounts)
-  let (cErr?, cLong) := cwdPrecheck fs mounts cwd
-  (mRes.filterMap Prod.fst ++ cErr?.toList, mRes.any Prod.snd || cLong)
+  let (cwdErr?, cLong, cwdFinalUntraversable) := cwdPrecheck fs mounts cwd
+  { mountErrs := mRes.flatMap Prod.fst
+    cwdErr?
+    allowPathLimitIo := mRes.any Prod.snd || cLong
+    cwdFinalUntraversable }
 
-def hostPathWritable (fs : HostFs) (mounts : List SandboxMount) (hostPath : ByteArray) : Bool :=
-  match parseCanonicalAbsPath hostPath with
+private def splitLinkTarget (target : ByteArray) : Option (Bool × List ByteArray) :=
+  let n := target.size
+  if n == 0 || hasByte target 0 then
+    none
+  else
+    let isAbs := byteAt target 0 == slashByte
+    let rec go (i segStart : Nat) (acc : List ByteArray) : Nat → List ByteArray
+      | 0 =>
+        let seg := target.extract segStart n
+        (if seg.isEmpty then acc else seg :: acc).reverse
+      | rem + 1 =>
+        if byteAt target i == slashByte then
+          let seg := target.extract segStart i
+          go (i + 1) (i + 1) (if seg.isEmpty then acc else seg :: acc) rem
+        else
+          go (i + 1) segStart acc rem
+    let start := if isAbs then 1 else 0
+    some (isAbs, go start start [] (n - start))
+
+private inductive ResolvedCwd where
+  | exact (path : ByteArray)
+  | unmodeled
+  | invalid
+
+private def isMountAncestor (mounts : List SandboxMount) (segs : List ByteArray) : Bool :=
+  mounts.any fun m => (parseCanonicalAbsPath (mountBoxPath m)).any (isStrictPrefixOfSegs segs)
+
+private def resolveBoxCwd (fs : HostFs) (mounts : List SandboxMount) (cwdSegs : List ByteArray) :
+    ResolvedCwd :=
+  let rec go (linksLeft : Nat) (sawSymlink : Bool) (resolvedRev pending : List ByteArray) :
+      Nat → ResolvedCwd
+    | 0 => if sawSymlink then .unmodeled else .exact (formatAbsSegs cwdSegs)
+    | fuel + 1 =>
+      match pending with
+      | [] => .exact (formatAbsSegs resolvedRev.reverse)
+      | seg :: rest =>
+        if seg == dotSeg then
+          go linksLeft sawSymlink resolvedRev rest fuel
+        else if seg == dotDotSeg then
+          go linksLeft sawSymlink (resolvedRev.drop 1) rest fuel
+        else
+          let nextRev := seg :: resolvedRev
+          let nextSegs := nextRev.reverse
+          match resolveBoxMount false mounts nextSegs with
+          | some parent =>
+            match mountHostPath? parent, parseCanonicalAbsPath (mountBoxPath parent) with
+            | some php, some pbpSegs =>
+              match parseCanonicalAbsPath php with
+              | none => .invalid
+              | some phpSegs =>
+                let hostSegs := phpSegs ++ nextSegs.drop pbpSegs.length
+                match fs.get? (formatAbsSegs hostSegs) with
+                | some (.dir _) => go linksLeft sawSymlink nextRev rest fuel
+                | some (.symlink target) =>
+                  match linksLeft, splitLinkTarget target with
+                  | l + 1, some (isAbs, targetSegs) =>
+                    let baseRev := if isAbs then [] else resolvedRev
+                    go l true baseRev (targetSegs ++ rest) fuel
+                  | _, _ => .invalid
+                | _ => .invalid
+            | _, _ =>
+              if sawSymlink then .unmodeled else go linksLeft false nextRev rest fuel
+          | none =>
+            if !sawSymlink || isMountAncestor mounts nextSegs then
+              go linksLeft sawSymlink nextRev rest fuel
+            else
+              .unmodeled
+  go maxCwdSymlinks false [] cwdSegs (pathLimit + cwdSegs.length)
+
+private def cwdMatches (fs : HostFs) (mounts : List SandboxMount) (cwd obsCwd : ByteArray) : Bool :=
+  match parseCanonicalAbsPath cwd with
+  | none => obsCwd == cwd
+  | some cwdSegs =>
+    match resolveBoxCwd fs mounts cwdSegs with
+    | .exact resolved => obsCwd == resolved
+    | .unmodeled => (parseCanonicalAbsSegs false obsCwd).isSome
+    | .invalid => false
+
+private def sameMutableKind : Option HostEntry → Option HostEntry → Bool
+  | some (.file _), some (.file _) => true
+  | some (.dir _), some (.dir _) => true
+  | _, _ => false
+
+def hostWriteAllowed (before : HostFs) (mounts : List SandboxMount) (hostPath : ByteArray)
+    (afterVal? : Option HostEntry) : Bool :=
+  match parseCanonicalAbsSegs false hostPath with
   | none => false
   | some hostSegs =>
+    let beforeVal? := before.get? hostPath
     mounts.any fun
       | .readWrite hp bp =>
         match parseCanonicalAbsPath hp, parseCanonicalAbsPath bp with
         | some hpSegs, some bpSegs =>
-          let matchesHost := match fs.get? hp with
-            | some (.file _) => hostSegs == hpSegs
-            | _ => isPrefixOfSegs hpSegs hostSegs
-          if matchesHost then
-            let boxSegs := bpSegs ++ hostSegs.drop hpSegs.length
-            (resolveBoxMount false mounts boxSegs).map mountBoxPath == some bp
-          else
+          let boxSegs := bpSegs ++ hostSegs.drop hpSegs.length
+          let uncovered := (resolveBoxMount false mounts boxSegs).map mountBoxPath == some bp
+          if !uncovered then
             false
+          else if hostSegs == hpSegs then
+            sameMutableKind beforeVal? afterVal?
+          else
+            isStrictPrefixOfSegs hpSegs hostSegs && (before.get? hp matches some (.dir _))
         | _, _ => false
       | .readOnly _ _ | .scratch _ => false
 
@@ -374,10 +532,11 @@ private def fsEq (a b : HostFs) : Bool :=
     a.fold (init := true) fun acc k va => acc && b.get? k == some va
 
 def framePreserved (mounts : List SandboxMount) (before after : HostFs) : Bool :=
-  let checkHalf (src dst : HostFs) :=
-    src.fold (init := true) fun acc k v =>
-      acc && (hostPathWritable before mounts k || dst.get? k == some v)
-  checkHalf before after && checkHalf after before
+  let checkKey (k : ByteArray) :=
+    let afterVal? := after.get? k
+    before.get? k == afterVal? || hostWriteAllowed before mounts k afterVal?
+  before.fold (init := true) (fun acc k _ => acc && checkKey k) &&
+    after.fold (init := true) (fun acc k _ => acc && checkKey k)
 
 private def envMatches (expected actual : Array (ByteArray × ByteArray)) : Bool :=
   let expList := expected.toList
@@ -406,42 +565,55 @@ def step (env : Env) (w : WorldState) (op : Op) (out : Outcome) (w' : WorldState
     else
       let mounts := effectiveMounts spec
       let cwd := effectiveCwd spec
-      let (errs, allowPathLimitIo) := precheckSummary w.fs mounts cwd
-      if !errs.isEmpty then
+      let pre := precheckSummary w.fs mounts cwd
+      let outcomeOk (r : SandboxResult) : Bool := match r.outcome with
+        | .exited _ => withinOutputCap spec.maxOutputBytes r
+        | .signaled sig => 1 ≤ sig && sig ≤ 64 && withinOutputCap spec.maxOutputBytes r
+        | .timedOut => spec.timeoutMs.isSome && env.timedOut && withinOutputCap spec.maxOutputBytes r
+        | .outputTooLarge =>
+          spec.maxOutputBytes.isSome && env.outputLimitHit && withinOutputCap spec.maxOutputBytes r
+      if !pre.mountErrs.isEmpty then
         let errOk := match res with
           | .error .unavailable => !env.available
-          | .error .ioError => allowPathLimitIo
-          | .error e => errs.contains e
+          | .error .ioError => pre.allowPathLimitIo
+          | .error e =>
+            pre.mountErrs.contains e || pre.cwdErr? == some e ||
+              (pre.cwdFinalUntraversable && e == .permissionDenied)
           | .ok _ => false
         errOk && obs?.isNone && fsEq w.fs w'.fs
+      else if let some cwdErr := pre.cwdErr? then
+        let ok := match res with
+          | .error .unavailable => !env.available
+          | .error .ioError => pre.allowPathLimitIo
+          | .error e => e == cwdErr
+          | .ok r => env.available && !(r.outcome matches .exited 0) && outcomeOk r
+        ok && obs?.isNone && fsEq w.fs w'.fs
       else if !env.available then
         let errOk := match res with
           | .error .unavailable => true
-          | .error .ioError => allowPathLimitIo
+          | .error .ioError => pre.allowPathLimitIo
+          | .error .permissionDenied => pre.cwdFinalUntraversable
           | _ => false
         errOk && obs?.isNone && fsEq w.fs w'.fs
       else
         match res with
-        | .error .ioError => (env.hostFailure || allowPathLimitIo) && obs?.isNone && fsEq w.fs w'.fs
-        | .error .notFound | .error .permissionDenied =>
-          env.guestLaunchError && obs?.isNone && fsEq w.fs w'.fs
+        | .error .ioError =>
+          (env.hostFailure || pre.allowPathLimitIo) && obs?.isNone && fsEq w.fs w'.fs
+        | .error .notFound => env.guestLaunchError && obs?.isNone && fsEq w.fs w'.fs
+        | .error .permissionDenied =>
+          (env.guestLaunchError || pre.cwdFinalUntraversable) && obs?.isNone && fsEq w.fs w'.fs
         | .error _ => false
         | .ok r =>
           let obsOk := match obs? with
             | none => true
             | some obs =>
-              envMatches (effectiveEnv spec) obs.env &&
-                obs.cwd == cwd &&
+              (envMatches (effectiveEnv spec) obs.env ||
+                  envMatches (effectiveEnvWithPwd spec) obs.env) &&
+                cwdMatches w.fs mounts cwd obs.cwd &&
                 mountsMatch (visibleMounts mounts) obs.mounts &&
                 obs.network == spec.network &&
-                obs.writes.all fun (p, v?) => hostPathWritable w.fs mounts p && w'.fs.get? p == v?
-          let outcomeOk := match r.outcome with
-            | .exited _ => withinOutputCap spec.maxOutputBytes r
-            | .signaled sig => 1 ≤ sig && sig ≤ 64 && withinOutputCap spec.maxOutputBytes r
-            | .timedOut => spec.timeoutMs.isSome && env.timedOut && withinOutputCap spec.maxOutputBytes r
-            | .outputTooLarge =>
-              spec.maxOutputBytes.isSome && env.outputLimitHit && withinOutputCap spec.maxOutputBytes r
-          framePreserved mounts w.fs w'.fs && obsOk && outcomeOk
+                obs.writes.all fun (p, v?) => hostWriteAllowed w.fs mounts p v? && w'.fs.get? p == v?
+          framePreserved mounts w.fs w'.fs && obsOk && outcomeOk r
   | _, _ => false
 
 end LeanSweProofs.Io.ProcessSandbox.Model

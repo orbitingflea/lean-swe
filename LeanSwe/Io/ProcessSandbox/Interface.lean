@@ -47,7 +47,7 @@ Execution defaults and environment semantics:
   not pass extra file descriptors for `--ro-bind-data` and this package avoids creating host
   temporary files.
 - Isolation flags always include `--proc /proc`, `--dev /dev`, `--remount-ro /`, `--unshare-all`,
-  `--die-with-parent`, and `--new-session` (without `--as-pid-1`). The guest runs as PID `2` under
+  `--cap-drop ALL`, `--die-with-parent`, and `--new-session` (without `--as-pid-1`). The guest runs as PID `2` under
   `bwrap`'s built-in PID-1 monitor, which reaps descendants on exit and lets unhandled fatal signals
   such as `SIGTERM`, `SIGKILL`, and `SIGABRT` terminate the guest normally. `bwrap` encodes guest
   signal termination as exit status `128 + sig`; `SandboxOutcome.signaled` occurs only when `bwrap`
@@ -61,7 +61,8 @@ symlinks:
   rejected with `.permissionDenied`.
 - Every mount nested beneath an earlier host-backed mount must target an existing symlink-free
   regular file or directory inside that parent mount with matching directory-versus-non-directory
-  kind (`.scratch` counts as a directory), rejecting `EntryInfo.other` with `.permissionDenied` and
+  kind (`.scratch` counts as a directory). This implementation maps a directory-versus-non-directory
+  kind mismatch to `.error .notFound` and rejects `EntryInfo.other` with `.permissionDenied`,
   avoiding unexpected writes or mountpoint creation on host-backed parents.
 - When the effective `cwd` falls under a host-backed mount, its relative segments are inspected via
   `LeanSwe.Io.Fs.lstat`; missing entries or non-directory targets map to `.notFound` and
@@ -77,7 +78,10 @@ Limits, availability, and error mapping:
 - `timeoutMs` (including `some 0`) and `maxOutputBytes` (including `some 0`) follow
   `LeanSwe.Io.Process.run` directly. Because `LeanSwe.Io.Process.ProcessError.timedOut` and
   `.outputTooLarge` carry no partial stream buffers, this implementation returns empty `stdout` and
-  `stderr` for those outcomes.
+  `stderr` for those outcomes. On `.timedOut` or `.outputTooLarge`, the outer `bwrap` process is
+  killed and waited synchronously while `--die-with-parent` tears down the inner PID-1 monitor and
+  guest PID namespace asynchronously because `LeanSwe.Io.Process` does not pass extra sync file
+  descriptors.
 - After host prechecks succeed and before spawning the guest, `run` executes the same availability
   probe as `isAvailable` (bounded at `5000` ms and `4096` output bytes, separate from
   `spec.timeoutMs`) and returns `.error .unavailable` without starting the guest if the probe fails.
@@ -94,8 +98,10 @@ Out of scope: Landlock, seccomp filters, cgroup resource limits, port forwarding
 `--setenv` arguments, inherited non-`FD_CLOEXEC` file descriptors `>= 3`, pre-existing nested host
 submounts under `.readOnly` bind mounts, inherited signal masks and `SIG_IGN` dispositions,
 setuid-root `bwrap` installations, concurrent host filesystem or availability TOCTOU races, and
-pre-existing hard-link aliases spanning mounted trees. Inherits `LeanSwe.Io.Process`'s Linux `5.3+`
-requirement when `timeoutMs = some _` and throws `IO.Error` on fatal host syscall failures.
+pre-existing hard-link aliases spanning mounted trees. Because the availability probe sets a
+`5000` ms timeout, both `isAvailable` and `run` (even when `spec.timeoutMs = none`) require Linux
+`5.3+` (`pidfd_open`) support from `LeanSwe.Io.Process` and throw `IO.Error` on fatal host syscall
+failures.
 -/
 
 namespace LeanSwe.Io.ProcessSandbox

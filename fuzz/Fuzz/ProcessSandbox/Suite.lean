@@ -323,6 +323,33 @@ private def checkInvalidDirected (root : ByteArray) (avail : Bool) : IO Unit := 
   assertInvalid "dup-box-path" root avail
     { program := b "/bin/true", mounts := #[.readOnly okDir (b "/dup"), .scratch (b "/dup")] }
 
+private def osRootArgs : IO (Array String) := do
+  let mut args : Array String := #[]
+  for p in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] do
+    match ← lstat (b p) with
+    | .ok (.symlink _) =>
+      if let .ok target := ← readLink (b p) then
+        args := args ++ #["--symlink", String.fromUTF8! target, p]
+    | .ok (.dir _) =>
+      args := args ++ #["--ro-bind", p, p]
+    | _ => pure ()
+  pure args
+
+private def probeBwrapDirect : IO Bool := do
+  let args := (← osRootArgs) ++ #[
+    "--proc", "/proc", "--dev", "/dev",
+    "--perms", "1777", "--tmpfs", "/tmp",
+    "--remount-ro", "/", "--unshare-all", "--cap-drop", "ALL",
+    "--die-with-parent", "--new-session", "--clearenv",
+    "--setenv", "PATH", "/usr/bin:/bin",
+    "--chdir", "/tmp", "--", "true"
+  ]
+  try
+    let out ← IO.Process.output { cmd := "/usr/bin/bwrap", args, cwd := some "/" }
+    pure (out.exitCode == 0)
+  catch _ =>
+    pure false
+
 private def checkEnvProbe : IO Unit := do
   let probe := ((← IO.appDir) / "leanswe-processsandbox-probe").toString
   let out ← IO.Process.output {
@@ -332,6 +359,25 @@ private def checkEnvProbe : IO Unit := do
   }
   if out.exitCode != 0 || !out.stderr.isEmpty then
     fail s!"env-probe failed rc={out.exitCode} stderr={out.stderr} stdout={out.stdout}"
+
+private def checkUnavailableProbe : IO Unit := do
+  let probePath ← IO.FS.realPath ((← IO.appDir) / "leanswe-processsandbox-probe")
+  let probe := probePath.toString
+  let args := (← osRootArgs) ++ #[
+    "--proc", "/proc", "--dev", "/dev",
+    "--perms", "1777", "--tmpfs", "/tmp",
+    "--ro-bind", probe, probe,
+    "--ro-bind", "/dev/null", "/usr/bin/bwrap",
+    "--unshare-user-try", "--die-with-parent",
+    "--", probe, "--unavailable"
+  ]
+  let out ← IO.Process.output {
+    cmd := "/usr/bin/bwrap"
+    args
+    env := #[("TMPDIR", some "/tmp")]
+  }
+  if out.exitCode != 0 || !out.stderr.isEmpty then
+    fail s!"unavailable-probe failed rc={out.exitCode} stderr={out.stderr} stdout={out.stdout}"
 
 private def checkLoopbackIsolation (root : ByteArray) : IO Unit := do
   let serverCode :=
@@ -436,6 +482,9 @@ private def checkIsolationDirected (root : ByteArray) (origin : HostMountOrigin)
     "pathlib.Path('/sc/ephem.txt').write_bytes(b'scratch-only')\n" ++
     "assert pathlib.Path('/tmp/ephem.txt').read_bytes() == b'tmp-only'\n" ++
     "assert pathlib.Path('/sc/ephem.txt').read_bytes() == b'scratch-only'\n" ++
+    "status = dict(line.split(':\\t', 1) for line in pathlib.Path('/proc/self/status').read_text().splitlines() if ':\\t' in line)\n" ++
+    "for cap_key in ('CapEff', 'CapPrm', 'CapBnd'):\n" ++
+    "    assert int(status[cap_key].strip(), 16) == 0, (cap_key, status[cap_key])\n" ++
     "out = sys.stdout.buffer\n" ++
     "out.write(os.getcwd().encode('utf-8', 'surrogateescape') + b'\\0')\n" ++
     "out.write(pathlib.Path('/proc/self/mountinfo').read_bytes() + b'\\0')\n" ++
@@ -476,18 +525,29 @@ private def checkIsolationDirected (root : ByteArray) (origin : HostMountOrigin)
   assertTrue "ephemeral-reset-ok"
     (exceptEq ephemRes (.ok { outcome := .exited 0, stdout := .empty, stderr := .empty }))
 
-  let cwdSymRes ← runChecked "cwd-symlink" root { available := true } {
-    program := b "/usr/bin/env"
-    args := #[b "-0"]
+  let cwdSymSpec : BoxSpec := {
+    program := b "/usr/bin/python3"
+    args := #[b "-c", b (
+      "import os, pathlib, sys\n" ++
+      "out = sys.stdout.buffer\n" ++
+      "out.write(os.getcwd().encode('utf-8', 'surrogateescape') + b'\\0')\n" ++
+      "out.write(pathlib.Path('/proc/self/mountinfo').read_bytes() + b'\\0')\n" ++
+      "for k, v in os.environb.items():\n" ++
+      "    out.write(k + b'=' + v + b'\\0')\n")]
+    env := #[(b "PYTHONCOERCECLOCALE", b "0")]
     cwd := some (b "/rw/cwd_link")
     mounts := #[.readWrite rwDir (b "/rw")]
   }
+  let cwdSymRes ← runChecked "cwd-symlink" root { available := true } cwdSymSpec fun r _ => do
+    let obs ← parseGuestObservation "cwd-symlink" origin r.stdout .closed #[]
+    assertTrue "cwd-symlink-physical" (obs.cwd == b "/rw/cwd_real")
+    assertTrue "cwd-symlink-pwd"
+      (obs.env.any fun kv => kv.1 == b "PWD" && kv.2 == b "/rw/cwd_link")
+    pure (some obs)
   match cwdSymRes with
   | .ok r =>
-    assertTrue "cwd-symlink-exit" (r.outcome == .exited 0 && r.stderr.isEmpty)
-    let parsed ← parseEnv "cwd-symlink" r.stdout
-    assertTrue "cwd-symlink-pwd"
-      (parsed.any fun kv => kv.1 == b "PWD" && kv.2 == b "/rw/cwd_link")
+    assertTrue s!"cwd-symlink-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
+      (r.outcome == .exited 0 && r.stderr.isEmpty)
   | .error e => fail s!"cwd-symlink unexpected error: {repr e}"
 
   let dashEnvSpec : BoxSpec := {
@@ -499,7 +559,7 @@ private def checkIsolationDirected (root : ByteArray) (origin : HostMountOrigin)
   match dashEnvRes with
   | .ok r =>
     assertTrue "dash-env-exit" (r.outcome == .exited 0 && r.stderr.isEmpty)
-    assertEnvEq "dash-env-match" (effectiveEnv dashEnvSpec) (← parseEnv "dash-env" r.stdout)
+    assertEnvEq "dash-env-match" (effectiveEnvWithPwd dashEnvSpec) (← parseEnv "dash-env" r.stdout)
   | .error e => fail s!"dash-env unexpected error: {repr e}"
 
   let bareRes ← runChecked "bare-program-true" root { available := true } {
@@ -833,7 +893,7 @@ private def runRandomEnv (stepIdx : Nat) (root : ByteArray) (r0 : Rng) : IO Rng 
   match res with
   | .ok r =>
     assertTrue s!"rand-env-{stepIdx}-exit" (r.outcome == .exited 0 && r.stderr.isEmpty)
-    assertEnvEq s!"rand-env-{stepIdx}-env" (effectiveEnv spec)
+    assertEnvEq s!"rand-env-{stepIdx}-env" (effectiveEnvWithPwd spec)
       (← parseEnv s!"rand-env-{stepIdx}" r.stdout)
   | .error e => fail s!"rand-env-{stepIdx}: unexpected error {repr e}"
   pure r2
@@ -859,7 +919,26 @@ private def runRandomCap (stepIdx : Nat) (root : ByteArray) (r0 : Rng) : IO Rng 
       (exceptEq res (.ok { outcome := .exited 0, stdout := b outStr, stderr := b errStr }))
   pure r3
 
-def probeMain (_args : List String) : IO UInt32 := do
+def probeMain (args : List String) : IO UInt32 := do
+  if args == ["--unavailable"] then
+    let rawTmp ← IO.FS.createTempDir
+    let tmpPath ← IO.FS.realPath rawTmp
+    let root := b tmpPath.toString
+    try
+      let expectedAvail ← probeBwrapDirect
+      assertTrue "unavail-probe-direct-false" (!expectedAvail)
+      let w0 ← snapshotWorld root
+      let avail ← LeanSwe.Io.ProcessSandbox.isAvailable
+      let w1 ← snapshotWorld root
+      checkStep "unavail-probe-isAvailable" { available := expectedAvail } w0 .isAvailable
+        (.available avail) w1
+      assertTrue "unavail-probe-false" (!avail)
+      let res ← runChecked "unavail-probe-run" root { available := expectedAvail }
+        { program := b "/bin/true" }
+      assertTrue "unavail-probe-run-error" (exceptEq res (.error .unavailable))
+      return 0
+    finally
+      IO.FS.removeDirAll tmpPath
   assertTrue "probe-secret-present" ((← IO.getEnv "LEANSWE_SANDBOX_SECRET") == some "leak")
   let w := minimalWorld
   let cases : List (String × BoxSpec) := [
@@ -888,7 +967,7 @@ def probeMain (_args : List String) : IO UInt32 := do
       assertTrue s!"probe-{tag}-exit" (r.outcome == .exited 0 && r.stderr.isEmpty)
       let parsed ← parseEnv s!"probe-{tag}" r.stdout
       assertTrue s!"probe-{tag}-no-secret" (!parsed.any (fun kv => kv.1 == b "LEANSWE_SANDBOX_SECRET"))
-      assertEnvEq s!"probe-{tag}-env" (effectiveEnv spec) parsed
+      assertEnvEq s!"probe-{tag}-env" (effectiveEnvWithPwd spec) parsed
       checkStep s!"probe-{tag}" { available := true } w (.run spec) (.runResult (.ok r) none) w
   pure 0
 
@@ -898,18 +977,25 @@ private def runSuite (seed : UInt64) (steps : Nat) : IO Unit := do
   let root := b tmpPath.toString
   let locked := join root (b "rand/locked")
   try
+    let expectedAvail ← probeBwrapDirect
+    let wBefore ← snapshotWorld root
     let avail ← LeanSwe.Io.ProcessSandbox.isAvailable
-    let w0 ← snapshotWorld root
-    checkStep "isAvailable" { available := avail } w0 .isAvailable (.available avail) w0
+    let wAfter ← snapshotWorld root
+    checkStep "isAvailable" { available := expectedAvail } wBefore .isAvailable
+      (.available avail) wAfter
     let dirRoot := join root (b "directed")
     mustFs "mkdir directed" (mkdir dirRoot)
     checkInvalidDirected dirRoot avail
     if !avail then
+      let unavailRes ← runChecked "unavailable-run" dirRoot { available := expectedAvail }
+        { program := b "/bin/true" }
+      assertTrue "unavailable-run-error" (exceptEq unavailRes (.error .unavailable))
       if ← requireNs then
         fail "bwrap sandbox unavailable while LEANSWE_FS_REQUIRE_NS=1"
       return
     let origin ← findHostMountOrigin root
     checkEnvProbe
+    checkUnavailableProbe
     checkIsolationDirected dirRoot origin
     checkStreamsExitAndLimits dirRoot
     checkLoopbackIsolation dirRoot
@@ -948,10 +1034,11 @@ private def runSuite (seed : UInt64) (steps : Nat) : IO Unit := do
       else if bucket < 98 then
         rng ← runRandomCap i randRoot nextRng
       else
+        let expectedOk ← probeBwrapDirect
         let w ← snapshotWorld randRoot
         let ok ← LeanSwe.Io.ProcessSandbox.isAvailable
         let w' ← snapshotWorld randRoot
-        checkStep s!"rand-avail-{i}" { available := ok } w .isAvailable (.available ok) w'
+        checkStep s!"rand-avail-{i}" { available := expectedOk } w .isAvailable (.available ok) w'
         assertTrue s!"rand-avail-{i}-true" ok
         rng := nextRng
   finally

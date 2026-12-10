@@ -231,7 +231,7 @@ private def networkFlags : NetworkMode → List ByteArray
   | .open => [flag "--share-net"]
 
 private def commonIsolationFlags : List ByteArray :=
-  [flag "--remount-ro", rootPath, flag "--unshare-all"]
+  [flag "--remount-ro", rootPath, flag "--unshare-all", flag "--cap-drop", flag "ALL"]
 
 private def commonSessionFlags : List ByteArray :=
   [flag "--die-with-parent", flag "--new-session", flag "--clearenv"]
