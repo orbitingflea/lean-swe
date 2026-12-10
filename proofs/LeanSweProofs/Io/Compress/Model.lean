@@ -15,11 +15,12 @@ documented on `Env.decode`), deadline slack `timeoutSlackNs`, an optional upper 
 on completion work (defaulting to `some 0` so timeouts fail closed beyond scheduling slack), a
 codec-parameterized encoded-size bound `maxEncodedSize` (defaulting to `maxEncodedBound`), and a
 per-call environmental fault flag `hostFailure` (defaulting to `false`). `step` checks world
-validity and preservation first, enforces mandatory input validation (`timeoutMs != some 0`,
-`maxOutputBytes != some 0`, `maxInputBytes`, and format preset `level`), enforces `withinDeadline`,
+validity and preservation first, enforces `withinDeadline`, enforces mandatory input validation
+(`timeoutMs != some 0`, `maxOutputBytes != some 0`, `maxInputBytes`, and format preset `level`),
 allows optional `.error .invalidInput` only when `threads` satisfies `mayRejectThreads`, delegates
-unavailable codecs to `stepUnavailable`, and otherwise checks leading container magic via
-`hasCodecMagic`, round-trip equivalence, `maxEncodedSize` headroom on compression
+unavailable codecs to `stepUnavailable` (with zero workload budget `some 0`), and otherwise checks
+leading container framing via `hasCodecMagic` (and `hasCodecHeaderPrefix` for `.corruptAfterLimit`),
+round-trip equivalence, `maxEncodedSize` headroom on compression
 `.error .outputTooLarge`, and decoder agreement on decompression.
 -/
 
@@ -48,20 +49,20 @@ def maxEncodedBound (inputSize : Nat) : Nat :=
 private def isSupportedXzCheck (flagByte : UInt8) : Bool :=
   flagByte == 0x00 || flagByte == 0x01 || flagByte == 0x04 || flagByte == 0x0A
 
-/-- Return `true` when `bs` begins with a valid leading container header and meets the minimum
-encoded frame size for `codec`: RFC 1952 `gzip` (`1f 8b 08`, reserved flag bits clear, at least 20
-bytes), XZ (`fd 37 7a 58 5a 00`, zero stream flag byte 0, clear reserved upper nibble with check
-ID in `{0x0, 0x1, 0x4, 0xa}`, at least 32 bytes), or RFC 8878 `zstd` skippable (`50..5f 2a 4d 18`,
-at least 8 bytes) or data (`28 b5 2f fd`, reserved descriptor bit `0x08` clear, at least 9
-bytes). -/
-def hasCodecMagic : Codec → ByteArray → Bool
+/-- Return `true` when `bs` begins with the minimum leading container header prefix required before
+uncompressed output can stream for `codec`: RFC 1952 `gzip` (`1f 8b 08`, reserved flag bits clear,
+at least 10 bytes), XZ (`fd 37 7a 58 5a 00`, zero stream flag byte 0, clear reserved upper nibble
+with check ID in `{0x0, 0x1, 0x4, 0xa}`, at least 12 bytes), or RFC 8878 `zstd` skippable
+(`50..5f 2a 4d 18`, at least 8 bytes) or data (`28 b5 2f fd`, reserved descriptor bit `0x08` clear,
+at least 9 bytes). -/
+def hasCodecHeaderPrefix : Codec → ByteArray → Bool
   | .gzip, bs =>
-    if h : 20 ≤ bs.size then
+    if h : 10 ≤ bs.size then
       bs[0] == 0x1F && bs[1] == 0x8B && bs[2] == 0x08 && (bs[3] &&& 0xE0) == 0
     else
       false
   | .xz, bs =>
-    if h : 32 ≤ bs.size then
+    if h : 12 ≤ bs.size then
       bs[0] == 0xFD && bs[1] == 0x37 && bs[2] == 0x7A && bs[3] == 0x58 &&
         bs[4] == 0x5A && bs[5] == 0x00 && bs[6] == 0x00 && isSupportedXzCheck bs[7]
     else
@@ -81,15 +82,31 @@ def hasCodecMagic : Codec → ByteArray → Bool
     else
       false
 
+/-- Return `true` when `bs` satisfies `hasCodecHeaderPrefix` and meets the minimum complete encoded
+frame size for `codec` (20 bytes for `gzip`, 32 bytes for `xz`, 8 bytes for a `zstd` skippable
+frame, or 9 bytes for a `zstd` data frame). -/
+def hasCodecMagic (codec : Codec) (bs : ByteArray) : Bool :=
+  let minSize := match codec with
+    | .gzip => 20
+    | .xz => 32
+    | .zstd => 8
+  minSize ≤ bs.size && hasCodecHeaderPrefix codec bs
+
 /-- Abstract per-call environment parameterizing stream compression and decompression transitions. -/
 structure Env where
   available : Codec → Bool
-  /-- Format decoder oracle satisfying `Env.decodeConsistent` for: RFC 1952 `gzip` (concatenated
-  members, trailing all-zero EOF padding, rejecting legacy `.Z`, old gzip `1f 9e 08`, pack, lzh,
-  PKZIP, and non-zero bytes after zero padding); XZ File Format `xz` (concatenated streams,
-  4-byte-aligned zero stream padding, supported integrity-check IDs `{0x0, 0x1, 0x4, 0xa}`); and
-  RFC 8878 `zstd` (concatenated data and skippable frames, rejecting trailing zero or non-zero
-  bytes). -/
+  /-- Format decoder oracle satisfying `Env.decodeConsistent` for: strict RFC 1952 `gzip`
+  (concatenated members, rejecting trailing zero bytes, zero bytes between members, legacy `.Z`,
+  old gzip `1f 9e 08`, pack, lzh, PKZIP, and trailing garbage); XZ File Format `xz` (concatenated
+  streams, 4-byte-aligned zero stream padding, supported integrity-check IDs `{0x0, 0x1, 0x4, 0xa}`);
+  and RFC 8878 `zstd` (concatenated data and skippable frames, rejecting trailing zero or non-zero
+  bytes; data frames whose declared window size, from `Window_Descriptor` when
+  `Single_Segment_Flag = 0` or `Frame_Content_Size` when `Single_Segment_Flag = 1`, is at most
+  `2^27` bytes (128 MiB) must be decoded per RFC 8878, while frames declaring a larger window may
+  either be decoded per RFC 8878 or rejected as `.corrupt` under a decoder policy window cap of at
+  least `2^27` bytes). For `some cap`, `.corruptAfterLimit` holds only when the unbounded decode is
+  `.corrupt` and strictly more than `cap` uncompressed bytes are decoded before hitting truncation,
+  corruption, or a trailer error. -/
   decode : Codec → Option Nat → ByteArray → DecodeOutcome
   timeoutSlackNs : Nat := 10_000_000_000
   /-- Optional upper bound in nanoseconds on operation work excluding scheduling slack. Defaults to
@@ -105,15 +122,20 @@ structure Env where
   `false`, forbidding `.error .commandFailed` on normal calls. -/
   hostFailure : Bool := false
 
-/-- Consistency invariant linking unbounded and output-capped views of `Env.decode` and tying valid
-decoded streams to `hasCodecMagic`. -/
+/-- Consistency invariant linking unbounded and output-capped views of `Env.decode`, tying valid
+decoded streams to `hasCodecMagic` and `.corruptAfterLimit` prefixes to `hasCodecHeaderPrefix`. -/
 def Env.decodeConsistent (decode : Codec → Option Nat → ByteArray → DecodeOutcome) : Prop :=
   ∀ (c : Codec) (bs : ByteArray),
     (∀ p, decode c none bs = .ok p →
       hasCodecMagic c bs = true ∧
         ∀ cap, decode c (some cap) bs = if p.size ≤ cap then .ok p else .exceedsLimit) ∧
     (decode c none bs = .corrupt →
-      ∀ cap, decode c (some cap) bs = .corrupt ∨ decode c (some cap) bs = .corruptAfterLimit) ∧
+      (∀ cap,
+        decode c (some cap) bs = .corrupt ∨
+          (decode c (some cap) bs = .corruptAfterLimit ∧
+            hasCodecHeaderPrefix c bs = true ∧
+            ∀ cap', cap' ≤ cap → decode c (some cap') bs = .corruptAfterLimit)) ∧
+      ∃ bound, decode c (some bound) bs = .corrupt) ∧
     decode c none bs ≠ .exceedsLimit ∧
     decode c none bs ≠ .corruptAfterLimit
 
@@ -152,10 +174,10 @@ private def validLevel : Codec → Nat → Bool
   | .gzip, level => 1 ≤ level && level ≤ 9
 
 /-- Return `true` when an explicit thread count lies outside the guaranteed cross-implementation
-range (`0..16384` for `zstd` and `xz`; `none` only for `gzip`), allowing an implementation either to
+range (`0..1` for `zstd` and `xz`; `none` only for `gzip`), allowing an implementation either to
 return `.error .invalidInput` or to proceed normally. -/
 def mayRejectThreads : Codec → Nat → Bool
-  | .zstd, threads | .xz, threads => threads > 16384
+  | .zstd, threads | .xz, threads => threads > 1
   | .gzip, _ => true
 
 /-- Return `true` when mandatory compression options and input byte length satisfy the contract. -/
@@ -195,17 +217,17 @@ private def stepUnavailable (env : Env) (timeoutMs? : Option Nat) (elapsedNs : N
   match out with
   | .error .toolNotFound => true
   | .error .timedOut =>
-    timedOutAllowed timeoutMs? elapsedNs env.timeoutSlackNs env.maxWorkNs
+    timedOutAllowed timeoutMs? elapsedNs env.timeoutSlackNs (some 0)
   | .error .commandFailed =>
     env.hostFailure
   | _ => false
 
 private def stepCompress (env : Env) (elapsedNs : Nat) (codec : Codec)
     (opts : CompressOptions) (input : ByteArray) (out : Outcome) : Bool :=
-  if !validCompressInput codec opts input then
-    outcomeEq out (.error .invalidInput)
-  else if !withinDeadline opts.timeoutMs elapsedNs env.timeoutSlackNs then
+  if !withinDeadline opts.timeoutMs elapsedNs env.timeoutSlackNs then
     false
+  else if !validCompressInput codec opts input then
+    outcomeEq out (.error .invalidInput)
   else if opts.threads.any (mayRejectThreads codec) && outcomeEq out (.error .invalidInput) then
     true
   else if !env.available codec then
@@ -228,10 +250,10 @@ private def stepCompress (env : Env) (elapsedNs : Nat) (codec : Codec)
 
 private def stepDecompress (env : Env) (elapsedNs : Nat) (codec : Codec)
     (opts : DecompressOptions) (input : ByteArray) (out : Outcome) : Bool :=
-  if !validDecompressInput opts input then
-    outcomeEq out (.error .invalidInput)
-  else if !withinDeadline opts.timeoutMs elapsedNs env.timeoutSlackNs then
+  if !withinDeadline opts.timeoutMs elapsedNs env.timeoutSlackNs then
     false
+  else if !validDecompressInput opts input then
+    outcomeEq out (.error .invalidInput)
   else if !env.available codec then
     stepUnavailable env opts.timeoutMs elapsedNs out
   else
@@ -249,6 +271,8 @@ private def stepDecompress (env : Env) (elapsedNs : Nat) (codec : Codec)
       | .exceedsLimit => opts.maxOutputBytes.isSome && outcomeEq out (.error .outputTooLarge)
       | .corruptAfterLimit =>
         opts.maxOutputBytes.isSome &&
+          hasCodecHeaderPrefix codec input &&
+          env.decode codec none input == .corrupt &&
           (outcomeEq out (.error .corruptData) || outcomeEq out (.error .outputTooLarge))
       | .corrupt => outcomeEq out (.error .corruptData)
 

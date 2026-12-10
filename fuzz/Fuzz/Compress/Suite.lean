@@ -129,6 +129,8 @@ private def pyDecodeScript : String :=
   "import lzma, struct, sys, zlib\n" ++
   "UNBOUNDED = (1 << 64) - 1\n" ++
   "MAX_ORACLE = 2 * 1024 * 1024\n" ++
+  "ZSTD_MAX_WINDOW_DESC = 0x88\n" ++
+  "ZSTD_MAX_WINDOW_BYTES = 1 << 27\n" ++
   "XZ_CHECKS = (0x00, 0x01, 0x04, 0x0A)\n" ++
   "class ZstdInBuffer(ctypes.Structure):\n" ++
   "    _fields_ = [('src', ctypes.c_void_p), ('size', ctypes.c_size_t), ('pos', ctypes.c_size_t)]\n" ++
@@ -155,7 +157,7 @@ private def pyDecodeScript : String :=
   "    return MAX_ORACLE + 1 - out_len\n" ++
   "def parse_gzip_header(data, pos):\n" ++
   "    n = len(data)\n" ++
-  "    if n - pos < 20 or data[pos:pos + 3] != b'\\x1f\\x8b\\x08':\n" ++
+  "    if n - pos < 10 or data[pos:pos + 3] != b'\\x1f\\x8b\\x08':\n" ++
   "        return None\n" ++
   "    flg = data[pos + 3]\n" ++
   "    if (flg & 0xE0) != 0:\n" ++
@@ -184,7 +186,7 @@ private def pyDecodeScript : String :=
   "        if struct.unpack_from('<H', data, cur)[0] != (zlib.crc32(data[pos:cur]) & 0xFFFF):\n" ++
   "            return None\n" ++
   "        cur += 2\n" ++
-  "    return cur if cur + 10 <= n else None\n" ++
+  "    return cur\n" ++
   "def dec_gzip(data, cap):\n" ++
   "    n = len(data)\n" ++
   "    if n == 0:\n" ++
@@ -192,10 +194,6 @@ private def pyDecodeScript : String :=
   "    pos = 0\n" ++
   "    out = bytearray()\n" ++
   "    while pos < n:\n" ++
-  "        if pos > 0 and data[pos] == 0:\n" ++
-  "            if all(b == 0 for b in data[pos:]):\n" ++
-  "                break\n" ++
-  "            return fail_kind(len(out), cap)\n" ++
   "        cur = parse_gzip_header(data, pos)\n" ++
   "        if cur is None:\n" ++
   "            return fail_kind(len(out), cap)\n" ++
@@ -206,8 +204,6 @@ private def pyDecodeScript : String :=
   "        try:\n" ++
   "            while True:\n" ++
   "                if len(out) >= MAX_ORACLE + 1:\n" ++
-  "                    if cap is not None and len(out) > cap:\n" ++
-  "                        return (3, b'')\n" ++
   "                    raise RuntimeError('gzip oracle size limit exceeded')\n" ++
   "                piece = d.decompress(chunk_in, step_limit(len(out), cap))\n" ++
   "                if piece:\n" ++
@@ -256,8 +252,6 @@ private def pyDecodeScript : String :=
   "        try:\n" ++
   "            while True:\n" ++
   "                if len(out) >= MAX_ORACLE + 1:\n" ++
-  "                    if cap is not None and len(out) > cap:\n" ++
-  "                        return (3, b'')\n" ++
   "                    raise RuntimeError('xz oracle size limit exceeded')\n" ++
   "                out.extend(d.decompress(chunk_in, max_length=step_limit(len(out), cap)))\n" ++
   "                if d.eof or d.needs_input:\n" ++
@@ -271,6 +265,28 @@ private def pyDecodeScript : String :=
   "    if cap is not None and len(out) > cap:\n" ++
   "        return (1, b'')\n" ++
   "    return (0, bytes(out))\n" ++
+  "def check_zstd_data_header(data, pos):\n" ++
+  "    n = len(data)\n" ++
+  "    if pos + 5 > n:\n" ++
+  "        return False\n" ++
+  "    fhd = data[pos + 4]\n" ++
+  "    if (fhd & 0x08) != 0:\n" ++
+  "        return False\n" ++
+  "    fcs_flag = fhd >> 6\n" ++
+  "    single_seg = (fhd & 0x20) != 0\n" ++
+  "    dict_bytes = (0, 1, 2, 4)[fhd & 0x03]\n" ++
+  "    wnd_bytes = 0 if single_seg else 1\n" ++
+  "    fcs_bytes = (1 if single_seg else 0, 2, 4, 8)[fcs_flag]\n" ++
+  "    fcs_pos = pos + 5 + wnd_bytes + dict_bytes\n" ++
+  "    if fcs_pos + fcs_bytes > n:\n" ++
+  "        return False\n" ++
+  "    if single_seg:\n" ++
+  "        if fcs_flag == 2:\n" ++
+  "            return struct.unpack_from('<I', data, fcs_pos)[0] <= ZSTD_MAX_WINDOW_BYTES\n" ++
+  "        if fcs_flag == 3:\n" ++
+  "            return struct.unpack_from('<Q', data, fcs_pos)[0] <= ZSTD_MAX_WINDOW_BYTES\n" ++
+  "        return True\n" ++
+  "    return data[pos + 5] <= ZSTD_MAX_WINDOW_DESC\n" ++
   "def dec_zstd(data, cap):\n" ++
   "    n = len(data)\n" ++
   "    if n == 0:\n" ++
@@ -288,11 +304,27 @@ private def pyDecodeScript : String :=
   "        dst_buf = ctypes.create_string_buffer(dst_cap)\n" ++
   "        dst_addr = ctypes.addressof(dst_buf)\n" ++
   "        out = bytearray()\n" ++
+  "        at_frame_start = True\n" ++
   "        while True:\n" ++
+  "            if at_frame_start:\n" ++
+  "                pos = in_buf.pos\n" ++
+  "                if pos == n:\n" ++
+  "                    break\n" ++
+  "                if pos + 8 > n:\n" ++
+  "                    return fail_kind(len(out), cap)\n" ++
+  "                b0 = data[pos]\n" ++
+  "                if 0x50 <= b0 <= 0x5F and data[pos + 1:pos + 4] == b'\\x2a\\x4d\\x18':\n" ++
+  "                    skip_sz = struct.unpack_from('<I', data, pos + 4)[0]\n" ++
+  "                    nxt = pos + 8 + skip_sz\n" ++
+  "                    if nxt > n:\n" ++
+  "                        return fail_kind(len(out), cap)\n" ++
+  "                    in_buf.pos = nxt\n" ++
+  "                    continue\n" ++
+  "                if data[pos:pos + 4] != b'\\x28\\xb5\\x2f\\xfd' or not check_zstd_data_header(data, pos):\n" ++
+  "                    return fail_kind(len(out), cap)\n" ++
+  "                at_frame_start = False\n" ++
   "            want = step_limit(len(out), cap)\n" ++
   "            if want <= 0:\n" ++
-  "                if cap is not None and len(out) > cap:\n" ++
-  "                    return (3, b'')\n" ++
   "                raise RuntimeError('zstd oracle size limit exceeded')\n" ++
   "            out_buf = ZstdOutBuffer(dst_addr, min(dst_cap, want), 0)\n" ++
   "            prev_in = in_buf.pos\n" ++
@@ -301,9 +333,11 @@ private def pyDecodeScript : String :=
   "                out.extend(dst_buf.raw[:out_buf.pos])\n" ++
   "            if ZSTD.ZSTD_isError(rc):\n" ++
   "                return fail_kind(len(out), cap)\n" ++
-  "            if in_buf.pos == n and rc == 0:\n" ++
-  "                break\n" ++
-  "            if in_buf.pos == prev_in and out_buf.pos == 0:\n" ++
+  "            if rc == 0:\n" ++
+  "                at_frame_start = True\n" ++
+  "                if in_buf.pos == n:\n" ++
+  "                    break\n" ++
+  "            elif in_buf.pos == prev_in and out_buf.pos == 0:\n" ++
   "                return fail_kind(len(out), cap)\n" ++
   "        if cap is not None and len(out) > cap:\n" ++
   "            return (1, b'')\n" ++
@@ -396,6 +430,11 @@ private def pyFixturesScript : String :=
   "xz_idx2 = xz_idx_body + struct.pack('<I', zlib.crc32(xz_idx_body) & 0xFFFFFFFF)\n" ++
   "xz_ftr_body = struct.pack('<I', 1) + xz_flags2\n" ++
   "xz_check2 = xz_hdr2 + xz_idx2 + struct.pack('<I', zlib.crc32(xz_ftr_body) & 0xFFFFFFFF) + xz_ftr_body + b'YZ'\n" ++
+  "xz_check2_big = bytearray(lzma.compress(b'A' * 8192, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32))\n" ++
+  "xz_check2_big[7] = 0x02\n" ++
+  "xz_check2_big[8:12] = struct.pack('<I', zlib.crc32(xz_check2_big[6:8]) & 0xFFFFFFFF)\n" ++
+  "xz_check2_big[-3] = 0x02\n" ++
+  "xz_check2_big[-12:-8] = struct.pack('<I', zlib.crc32(xz_check2_big[-8:-2]) & 0xFFFFFFFF)\n" ++
   "raw = sys.stdin.buffer.read()\n" ++
   "n = struct.unpack_from('>I', raw, 0)[0]\n" ++
   "off = 4\n" ++
@@ -405,7 +444,7 @@ private def pyFixturesScript : String :=
   "    off += 4\n" ++
   "    payloads.append(raw[off:off + sz])\n" ++
   "    off += sz\n" ++
-  "items = [full_hdr, bytes(bad_hcrc), stored, dyn_src, dyn, raw_zlib, pkzip, bytes(res_flg), legacy_lzma, bytes(gz_cap65_crc), bytes(gz_cap65_isize), xz_check2]\n" ++
+  "items = [full_hdr, bytes(bad_hcrc), stored, dyn_src, dyn, raw_zlib, pkzip, bytes(res_flg), legacy_lzma, bytes(gz_cap65_crc), bytes(gz_cap65_isize), xz_check2, bytes(xz_check2_big)]\n" ++
   "for p in payloads:\n" ++
   "    items.append(mk_gzip(p, 0))\n" ++
   "for p in payloads:\n" ++
@@ -583,7 +622,17 @@ private def verifyTraces (seed : UInt64) (wBefore wAfter : LeanSweProofs.World)
       if !seen.contains key then
         seen := seen.insert key ()
         unique := unique.push key
-  let table ← batchDecode unique
+  let mut table ← batchDecode unique
+  let mut unbounded : Array DecodeKey := #[]
+  for (tag, cap, data) in unique do
+    if cap != unboundedCapTag && table.get? (tag, cap, data) == some .corruptAfterLimit then
+      let uk := (tag, unboundedCapTag, data)
+      if !seen.contains uk then
+        seen := seen.insert uk ()
+        unbounded := unbounded.push uk
+  if !unbounded.isEmpty then
+    for (k, v) in (← batchDecode unbounded).toList do
+      table := table.insert k v
   let env : Env := {
     available := fun _ => true
     decode := fun c cap bs => table.getD (codecTag c, capKey cap, bs) .corrupt
@@ -783,7 +832,7 @@ private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
   let rawFixtures ← runPython pyFixturesScript (encodeByteArrayVec interopPayloads)
   let fixtures ← decodeByteArrayVec rawFixtures
   let pCount := interopPayloads.size
-  assertTrue "unexpected fixture count" (fixtures.size == 12 + 3 * pCount)
+  assertTrue "unexpected fixture count" (fixtures.size == 13 + 3 * pCount)
   let gzipFullHdr := fixtures.getD 0 ByteArray.empty
   let gzipBadHcrc := fixtures.getD 1 ByteArray.empty
   let gzipStored := fixtures.getD 2 ByteArray.empty
@@ -796,6 +845,7 @@ private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
   let gzipCap65BadCrc := fixtures.getD 9 ByteArray.empty
   let gzipCap65BadIsize := fixtures.getD 10 ByteArray.empty
   let xzUnsupportedCheck2 := fixtures.getD 11 ByteArray.empty
+  let xzUnsupportedCheck2Big := fixtures.getD 12 ByteArray.empty
   let cap65Table ← batchDecode #[
     (codecTag .gzip, capKey (some 64), gzipCap65BadCrc),
     (codecTag .gzip, capKey (some 65), gzipCap65BadCrc),
@@ -821,14 +871,32 @@ private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
   discard <| recordOp traces "gzip.capPlus1BadIsize"
     (.decompressWith .gzip { maxOutputBytes := some 64 } gzipCap65BadIsize)
   expectErr traces "xz.unsupportedCheck2" (.decompress .xz xzUnsupportedCheck2) .corruptData
+  expectErr traces "xz.unsupportedCheck2Big"
+    (.decompressWith .xz { maxOutputBytes := some 64 } xzUnsupportedCheck2Big) .corruptData
+  expectErr traces "xz.hiPlusUnsupportedCheck2Big"
+    (.decompressWith .xz { maxOutputBytes := some 64 } (xHi ++ xzUnsupportedCheck2Big)) .corruptData
+  expectErr traces "xz.hiPad4PlusUnsupportedCheck2Big"
+    (.decompressWith .xz { maxOutputBytes := some 64 } (xHi ++ repByte 4 0 ++ xzUnsupportedCheck2Big))
+    .corruptData
+  expectErr traces "xz.hiPlusUnsupportedCheck2BigTrunc"
+    (.decompressWith .xz { maxOutputBytes := some 64 }
+      (xHi ++ xzUnsupportedCheck2Big.extract 0 (xzUnsupportedCheck2Big.size - 1)))
+    .corruptData
+  let x64 ← expectOk traces "ref.xz.64" (.compress .xz (repByte 64 0x42))
+  let x8192 ← expectOk traces "ref.xz.8192" (.compress .xz (repByte 8192 0x42))
+  expectErr traces "xz.64PlusUnsupportedCheck2Big"
+    (.decompressWith .xz { maxOutputBytes := some 64 } (x64 ++ xzUnsupportedCheck2Big)) .corruptData
+  expectErr traces "xz.8192PlusUnsupportedCheck2Big"
+    (.decompressWith .xz { maxOutputBytes := some 64 } (x8192 ++ xzUnsupportedCheck2Big))
+    .outputTooLarge
   expectOkEq traces "gzip.fullHdr" (.decompress .gzip gzipFullHdr) "hello header".toUTF8
   expectErr traces "gzip.badHcrc" (.decompress .gzip gzipBadHcrc) .corruptData
   expectOkEq traces "gzip.stored" (.decompress .gzip gzipStored) "stored block payload".toUTF8
   expectOkEq traces "gzip.dyn" (.decompress .gzip gzipDyn) gzipDynSrc
   expectErr traces "gzip.reservedFlg" (.decompress .gzip gzipReservedFlg) .corruptData
   expectOkEq traces "gzip.concat" (.decompress .gzip (gHi ++ gHi)) "hellohello".toUTF8
-  expectOkEq traces "gzip.trailingZero1" (.decompress .gzip (gHi ++ repByte 1 0)) hi
-  expectOkEq traces "gzip.trailingZero5" (.decompress .gzip (gHi ++ repByte 5 0)) hi
+  expectErr traces "gzip.trailingZero1" (.decompress .gzip (gHi ++ repByte 1 0)) .corruptData
+  expectErr traces "gzip.trailingZero5" (.decompress .gzip (gHi ++ repByte 5 0)) .corruptData
   expectErr traces "gzip.zeroThenMember" (.decompress .gzip (gHi ++ repByte 1 0 ++ gHi)) .corruptData
   expectErr traces "gzip.zeroThenGarbage"
     (.decompress .gzip (gHi ++ ByteArray.mk #[0, 1])) .corruptData
@@ -892,27 +960,94 @@ private def runDirectedChecks (seed : UInt64) (rng0 : Rng) :
   let gBomb ← expectOk traces "bomb.gzip.mixedRef" (.compress .gzip (repByte (1024 * 1024) 0))
   expectErr traces "zstd.hiPlusGzipBomb"
     (.decompressWith .zstd { maxOutputBytes := some 64 } (zHi ++ gBomb)) .corruptData
+  let zLong28Res ← runProgram "/usr/bin/zstd" "/bin/zstd"
+    #["-c", "-q", "--no-progress", "--long=28"] hi
+  assertTrue "zstd --long=28 failed" (zLong28Res.status == .exited 0)
+  let zOver128 := ByteArray.mk #[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x89, 0x01, 0x00, 0x00]
+  let zOver128Fcs5 := ByteArray.mk #[
+    0x28, 0xB5, 0x2F, 0xFD, 0x80, 0x89,
+    0x05, 0x00, 0x00, 0x00,
+    0x29, 0x00, 0x00,
+    0x68, 0x65, 0x6C, 0x6C, 0x6F
+  ]
+  let zSingleSegOver128_4 := ByteArray.mk #[
+    0x28, 0xB5, 0x2F, 0xFD, 0xA0,
+    0x01, 0x00, 0x00, 0x08,
+    0x01, 0x00, 0x00
+  ]
+  let zSingleSegOver128_8 := ByteArray.mk #[
+    0x28, 0xB5, 0x2F, 0xFD, 0xE0,
+    0x01, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00
+  ]
+  let zSingleSegHighBits8 := ByteArray.mk #[
+    0x28, 0xB5, 0x2F, 0xFD, 0xE0,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00
+  ]
+  let zWindow2GiBTwoBlock := ByteArray.mk #[
+    0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xA8,
+    0x08, 0x00, 0x00, 0x41,
+    0x09, 0x00, 0x00, 0x42
+  ]
+  let z8192 ← expectOk traces "ref.zstd.8192" (.compress .zstd (repByte 8192 0x42))
+  expectOkEq traces "zstd.window128MiB"
+    (.decompress .zstd (ByteArray.mk #[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x01, 0x00, 0x00]))
+    ByteArray.empty
+  expectErr traces "zstd.windowOver128MiB" (.decompress .zstd zOver128) .corruptData
+  expectErr traces "zstd.windowOver128MiBFcs5" (.decompress .zstd zOver128Fcs5) .corruptData
+  expectErr traces "zstd.singleSegOver128_4" (.decompress .zstd zSingleSegOver128_4) .corruptData
+  expectErr traces "zstd.singleSegOver128_8" (.decompress .zstd zSingleSegOver128_8) .corruptData
+  expectErr traces "zstd.singleSegHighBits8" (.decompress .zstd zSingleSegHighBits8) .corruptData
+  expectErr traces "zstd.long28" (.decompress .zstd zLong28Res.stdout) .corruptData
+  expectErr traces "zstd.window2GiBTwoBlock" (.decompress .zstd zWindow2GiBTwoBlock) .corruptData
+  expectErr traces "zstd.8192PlusWindowOver128MiB"
+    (.decompressWith .zstd { maxOutputBytes := some 64 } (z8192 ++ zOver128)) .corruptData
+  let xHiT1Res ← runProgram "/usr/bin/xz" "/bin/xz" #["-c", "-q", "-T1"] hi
+  assertTrue "xz -c -q -T1 failed" (xHiT1Res.status == .exited 0 && 29 ≤ xHiT1Res.stdout.size)
+  let xzTrunc29 := xHiT1Res.stdout.extract 0 29
+  let gzTrunc13 := ByteArray.mk #[
+    0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x73, 0x74, 0x1C
+  ]
+  let shortTruncTable ← batchDecode #[
+    (codecTag .xz, capKey (some 1), xzTrunc29),
+    (codecTag .xz, capKey none, xzTrunc29),
+    (codecTag .gzip, capKey (some 1), gzTrunc13),
+    (codecTag .gzip, capKey none, gzTrunc13)
+  ]
+  assertTrue "oracle must classify 29-byte truncated xz at cap=1 as corruptAfterLimit"
+    (shortTruncTable.get? (codecTag .xz, capKey (some 1), xzTrunc29) == some .corruptAfterLimit)
+  assertTrue "oracle must classify 29-byte truncated xz without cap as corrupt"
+    (shortTruncTable.get? (codecTag .xz, capKey none, xzTrunc29) == some .corrupt)
+  assertTrue "oracle must classify 13-byte truncated gzip at cap=1 as corruptAfterLimit"
+    (shortTruncTable.get? (codecTag .gzip, capKey (some 1), gzTrunc13) == some .corruptAfterLimit)
+  assertTrue "oracle must classify 13-byte truncated gzip without cap as corrupt"
+    (shortTruncTable.get? (codecTag .gzip, capKey none, gzTrunc13) == some .corrupt)
+  expectErr traces "xz.trunc29Cap1"
+    (.decompressWith .xz { maxOutputBytes := some 1 } xzTrunc29) .corruptData
+  expectErr traces "gzip.trunc13Cap1"
+    (.decompressWith .gzip { maxOutputBytes := some 1 } gzTrunc13) .corruptData
   for i in [:pCount] do
     let plain := interopPayloads.getD i ByteArray.empty
-    let pyGz := fixtures.getD (12 + i) ByteArray.empty
-    let pyXz := fixtures.getD (12 + pCount + i) ByteArray.empty
-    let pyZstd := fixtures.getD (12 + 2 * pCount + i) ByteArray.empty
+    let pyGz := fixtures.getD (13 + i) ByteArray.empty
+    let pyXz := fixtures.getD (13 + pCount + i) ByteArray.empty
+    let pyZstd := fixtures.getD (13 + 2 * pCount + i) ByteArray.empty
     discard <| expectOk traces s!"interop.gzip.leanToPy.{i}" (.compress .gzip plain)
     discard <| expectOk traces s!"interop.xz.leanToPy.{i}" (.compress .xz plain)
     discard <| expectOk traces s!"interop.zstd.leanToPy.{i}" (.compress .zstd plain)
     expectOkEq traces s!"interop.gzip.pyToLean.{i}" (.decompress .gzip pyGz) plain
     expectOkEq traces s!"interop.xz.pyToLean.{i}" (.decompress .xz pyXz) plain
     expectOkEq traces s!"interop.zstd.pyToLean.{i}" (.decompress .zstd pyZstd) plain
-  let pyGzConcat := fixtures.getD (12 + 2) ByteArray.empty ++ fixtures.getD (12 + 5) ByteArray.empty
+  let pyGzConcat := fixtures.getD (13 + 2) ByteArray.empty ++ fixtures.getD (13 + 5) ByteArray.empty
   expectOkEq traces "interop.gzip.multiMember" (.decompress .gzip pyGzConcat) ("A".toUTF8 ++ rand37)
   let pyXzConcat :=
-    fixtures.getD (12 + pCount + 2) ByteArray.empty ++
+    fixtures.getD (13 + pCount + 2) ByteArray.empty ++
     repByte 4 0 ++
-    fixtures.getD (12 + pCount + 5) ByteArray.empty
+    fixtures.getD (13 + pCount + 5) ByteArray.empty
   expectOkEq traces "interop.xz.multiStream" (.decompress .xz pyXzConcat) ("A".toUTF8 ++ rand37)
   let pyZstdConcat :=
-    fixtures.getD (12 + 2 * pCount + 2) ByteArray.empty ++
-    fixtures.getD (12 + 2 * pCount + 5) ByteArray.empty
+    fixtures.getD (13 + 2 * pCount + 2) ByteArray.empty ++
+    fixtures.getD (13 + 2 * pCount + 5) ByteArray.empty
   expectOkEq traces "interop.zstd.multiFrame" (.decompress .zstd pyZstdConcat) ("A".toUTF8 ++ rand37)
   let mut corpus : Array (Array (ByteArray × ByteArray)) := #[#[], #[], #[]]
   let seedInputs : Array ByteArray := #[
@@ -1266,7 +1401,7 @@ def probeMain (args : List String) : IO UInt32 := do
     checkProbeStep "ns.timeout.gzip.decompInvalid" timeoutEnv
       (.decompressWith .gzip { timeoutMs := some 25 } bad) .timedOut
     pure 0
-  | ["cmdfail", exit127Script, exit126Script, oomScript, memLimitScript, validGzipPath, validXzPath, validZstdPath] =>
+  | ["cmdfail", exit127Script, exit126Script, oomScript, memLimitScript, threadPoolScript, validGzipPath, validXzPath, validZstdPath] =>
     let validGzip ← IO.FS.readBinFile validGzipPath
     let validXz ← IO.FS.readBinFile validXzPath
     let validZstd ← IO.FS.readBinFile validZstdPath
@@ -1282,6 +1417,8 @@ def probeMain (args : List String) : IO UInt32 := do
     checkProbeStep "ns.cmdfail.gzip.exit127" envFail (.decompress .gzip validGzip) .commandFailed (some envStrict)
     checkProbeStep "ns.cmdfail.xz.exit126" envFail (.decompress .xz validXz) .commandFailed (some envStrict)
     checkProbeStep "ns.cmdfail.zstd.memLimit" envFail (.decompress .zstd validZstd) .commandFailed (some envStrict)
+    bindCodecOverlay .zstd threadPoolScript
+    checkProbeStep "ns.cmdfail.zstd.threadPool" envFail (.decompress .zstd validZstd) .commandFailed (some envStrict)
     bindCodecOverlay .gzip oomScript
     checkProbeStep "ns.cmdfail.gzip.oom" envFail (.decompress .gzip validGzip) .commandFailed (some envStrict)
     pure 0
@@ -1357,6 +1494,7 @@ private def runNsMaskProbe : IO Unit := do
       let exit126Script := tmpDir / "exit126.sh"
       let oomScript := tmpDir / "oom.sh"
       let memLimitScript := tmpDir / "memlimit.sh"
+      let threadPoolScript := tmpDir / "threadpool.sh"
       let gzPath := tmpDir / "valid.gz"
       let xzPath := tmpDir / "valid.xz"
       let zstPath := tmpDir / "valid.zst"
@@ -1367,8 +1505,9 @@ private def runNsMaskProbe : IO Unit := do
         writeExecScript sleepScript "#!/bin/sh\nexec /bin/sleep 2\n"
         writeExecScript exit127Script "#!/bin/sh\nexit 127\n"
         writeExecScript exit126Script "#!/bin/sh\nexit 126\n"
-        writeExecScript oomScript "#!/bin/sh\necho \"gzip: Cannot allocate memory\" >&2\nexit 1\n"
-        writeExecScript memLimitScript "#!/bin/sh\necho \"zstd: Memory usage limit reached\" >&2\nexit 1\n"
+        writeExecScript oomScript "#!/bin/sh\necho \"/usr/bin/gzip: memory_exhausted\" >&2\nexit 1\n"
+        writeExecScript memLimitScript "#!/bin/sh\nprintf '%s\\n' '/*stdin*\\ : Decoding error (36) : Allocation error : not enough memory ' >&2\nexit 1\n"
+        writeExecScript threadPoolScript "#!/bin/sh\nprintf '%s\\n' 'zstd: error 104 : Failed creating I/O thread pool ' >&2\nexit 104\n"
         IO.FS.writeBinFile gzPath validGzip
         IO.FS.writeBinFile xzPath validXz
         IO.FS.writeBinFile zstPath validZstd
@@ -1381,6 +1520,7 @@ private def runNsMaskProbe : IO Unit := do
           exit126Script.toString,
           oomScript.toString,
           memLimitScript.toString,
+          threadPoolScript.toString,
           gzPath.toString,
           xzPath.toString,
           zstPath.toString

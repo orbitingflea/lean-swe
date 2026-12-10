@@ -3,7 +3,7 @@ import LeanSwe.Io.Process.Types
 
 /-!
 Pure option validation, subprocess specification builders, RFC 1952 member and RFC 1951 DEFLATE
-block framing checks (with GNU-style trailing all-zero padding), RFC 8878 frame and block-header
+block framing checks, XZ stream and LZMA2 chunk framing checks, RFC 8878 frame and block-header
 framing checks, and outcome classification helpers for `LeanSwe.Io.Compress`.
 -/
 
@@ -104,6 +104,111 @@ def mkDecompressSpec (codec : Codec) (opts : DecompressOptions)
 private def readU16LE (bs : ByteArray) (pos : Nat) : Option Nat :=
   if h : pos + 2 ≤ bs.size then
     some (bs[pos].toNat ||| (bs[pos + 1].toNat <<< 8))
+  else
+    none
+
+private def readU16BE (bs : ByteArray) (pos : Nat) : Option Nat :=
+  if h : pos + 2 ≤ bs.size then
+    some ((bs[pos].toNat <<< 8) ||| bs[pos + 1].toNat)
+  else
+    none
+
+private def readU32LE (bs : ByteArray) (pos : Nat) : Option Nat :=
+  if h : pos + 4 ≤ bs.size then
+    some (
+      bs[pos].toNat |||
+        (bs[pos + 1].toNat <<< 8) |||
+        (bs[pos + 2].toNat <<< 16) |||
+        (bs[pos + 3].toNat <<< 24)
+    )
+  else
+    none
+
+private def allZeros (bs : ByteArray) (start len : Nat) : Bool :=
+  let rec go : Nat → Bool
+    | 0 => true
+    | rem + 1 =>
+      let idx := start + rem
+      if h : idx < bs.size then bs[idx] == 0 && go rem else false
+  go len
+
+private def crc32Slice (bs : ByteArray) (start len : Nat) : UInt32 :=
+  let rec byteStep : Nat → UInt32 → UInt32
+    | 0, c => c
+    | rem + 1, c =>
+      let next := if (c &&& 1) != 0 then (c >>> 1) ^^^ 0xEDB88320 else c >>> 1
+      byteStep rem next
+  let rec go : Nat → Nat → UInt32 → UInt32
+    | 0, _, c => c ^^^ 0xFFFFFFFF
+    | rem + 1, idx, c =>
+      if h : idx < bs.size then
+        go rem (idx + 1) (byteStep 8 (c ^^^ bs[idx].toUInt32))
+      else
+        c ^^^ 0xFFFFFFFF
+  go len start 0xFFFFFFFF
+
+private def xzCheckSize? : UInt8 → Option Nat
+  | 0x00 => some 0
+  | 0x01 => some 4
+  | 0x04 => some 8
+  | 0x0A => some 32
+  | _ => none
+
+private def readXzVarint (bs : ByteArray) (pos : Nat) : Option (Nat × Nat) :=
+  let rec go : Nat → Nat → Nat → Nat → Option (Nat × Nat)
+    | 0, _, _, _ => none
+    | rem + 1, cur, shift, acc =>
+      if h : cur < bs.size then
+        let b := bs[cur].toNat
+        if rem == 0 && (b &&& 0x80) != 0 then
+          none
+        else if shift > 0 && b == 0 then
+          none
+        else
+          let acc' := acc ||| ((b &&& 0x7F) <<< shift)
+          if (b &&& 0x80) == 0 then
+            some (acc', cur + 1)
+          else
+            go rem (cur + 1) (shift + 7) acc'
+      else
+        none
+  go 9 pos 0 0
+
+private def parseXzBlockHeader (bs : ByteArray) (pos : Nat) :
+    Option (Nat × Option Nat × Option Nat) :=
+  if h : pos + 8 ≤ bs.size then
+    let hdrSize := (bs[pos].toNat + 1) * 4
+    let flags := bs[pos + 1]
+    if bs[pos] == 0 || (flags &&& 0x3C) != 0 || pos + hdrSize > bs.size then
+      none
+    else
+      let hdrEnd := pos + hdrSize - 4
+      if readU32LE bs hdrEnd != some (crc32Slice bs pos (hdrSize - 4)).toNat then
+        none
+      else do
+        let (expComp?, c1) ←
+          if (flags &&& 0x40) != 0 then
+            (readXzVarint bs (pos + 2)).map fun (v, n) => (some v, n)
+          else
+            some (none, pos + 2)
+        let (expUncomp?, c2) ←
+          if (flags &&& 0x80) != 0 then
+            (readXzVarint bs c1).map fun (v, n) => (some v, n)
+          else
+            some (none, c1)
+        let numFilters := (flags &&& 0x03).toNat + 1
+        let rec readFilters : Nat → Nat → Nat → Option (Nat × Nat)
+          | 0, c, lastId => some (c, lastId)
+          | rem + 1, c, _ => do
+            let (fid, f1) ← readXzVarint bs c
+            let (psz, f2) ← readXzVarint bs f1
+            if f2 + psz > hdrEnd then none
+            readFilters rem (f2 + psz) fid
+        let (afterFilters, lastId) ← readFilters numFilters c2 0
+        if lastId != 0x21 || afterFilters > hdrEnd ||
+            !allZeros bs afterFilters (hdrEnd - afterFilters) then
+          none
+        some (pos + hdrSize, expComp?, expUncomp?)
   else
     none
 
@@ -262,13 +367,19 @@ inductive ScanStep (σ : Type) where
   | done (ok : Bool)
   | more (state : σ)
 
-/-- Incremental state for strict `gzip` member and `zstd` frame boundary scanning. -/
+/-- Incremental state for strict `gzip`, `xz`, and `zstd` container boundary scanning. -/
 inductive FramingState where
   | gzMember (bs : ByteArray) (pos : Nat)
-  | gzZeros (bs : ByteArray) (pos : Nat)
   | gzHeaderStr (bs : ByteArray) (pos : Nat) (nextComment : Bool) (hasCrc : Bool)
   | gzDeflateBlock (bs : ByteArray) (reader : BitReader)
   | gzHuff (bs : ByteArray) (isFinal : Bool) (reader : BitReader) (litTable distTable : HuffTable)
+  | xzStream (bs : ByteArray) (pos emitted : Nat) (cap? : Option Nat)
+  | xzBlockOrIndex (bs : ByteArray) (pos emitted checkSize : Nat) (flagByte : UInt8)
+      (cap? : Option Nat)
+  | xzLzma2 (bs : ByteArray) (pos emitted checkSize compLen blockUncomp : Nat)
+      (expComp? expUncomp? : Option Nat) (flagByte : UInt8) (cap? : Option Nat)
+  | xzIndexRec (bs : ByteArray) (pos emitted remRecs idxStart : Nat) (flagByte : UInt8)
+      (cap? : Option Nat)
   | zstdFrame (bs : ByteArray) (pos : Nat)
   | zstdBlock (bs : ByteArray) (pos : Nat) (hasChecksum : Bool)
 
@@ -279,13 +390,22 @@ def framingChunkSize : Nat := 4096
 def framingFuel : Codec → ByteArray → Nat
   | .gzip, bs => bs.size * 8 + 2
   | .zstd, bs => bs.size + 1
-  | .xz, _ => 0
+  | .xz, bs => bs.size + 1
 
 private def isZstdSkippableMagic (b0 b1 b2 b3 : UInt8) : Bool :=
   0x50 ≤ b0 && b0 ≤ 0x5F && b1 == 0x2A && b2 == 0x4D && b3 == 0x18
 
 private def isZstdDataMagic (b0 b1 b2 b3 : UInt8) : Bool :=
   b0 == 0x28 && b1 == 0xB5 && b2 == 0x2F && b3 == 0xFD
+
+private def zstdMaxWindowDesc : UInt8 := 0x88
+
+private def zstdMaxWindowBytes : Nat := 134217728
+
+private def readU64LE (bs : ByteArray) (pos : Nat) : Option Nat := do
+  let lo ← readU32LE bs pos
+  let hi ← readU32LE bs (pos + 4)
+  some (lo ||| (hi <<< 32))
 
 private def parseZstdDataHeader (bs : ByteArray) (pos : Nat) : Option (Nat × Bool) :=
   if h : pos + 5 ≤ bs.size then
@@ -308,9 +428,21 @@ private def parseZstdDataHeader (bs : ByteArray) (pos : Nat) : Option (Nat × Bo
         | 1 => 2
         | 2 => 4
         | _ => 8
-      let afterHdr := pos + 5 + wndBytes + dictBytes + fcsBytes
+      let fcsPos := pos + 5 + wndBytes + dictBytes
+      let afterHdr := fcsPos + fcsBytes
       if afterHdr ≤ bs.size then
-        some (afterHdr, hasChecksum)
+        let windowOk :=
+          if singleSeg then
+            match fcsFlag with
+            | 2 => (readU32LE bs fcsPos).any (· ≤ zstdMaxWindowBytes)
+            | 3 => (readU64LE bs fcsPos).any (· ≤ zstdMaxWindowBytes)
+            | _ => true
+          else
+            (bs[pos + 5]?).any (· ≤ zstdMaxWindowDesc)
+        if windowOk then
+          some (afterHdr, hasChecksum)
+        else
+          none
       else
         none
   else
@@ -331,10 +463,8 @@ private def finishDeflateBlock (bs : ByteArray) (isFinal : Bool) (r : BitReader)
 
 private def stepFramingOne : FramingState → ScanStep FramingState
   | .gzMember bs pos =>
-    if h : pos < bs.size then
-      if pos > 0 && bs[pos] == 0 then
-        .more (.gzZeros bs pos)
-      else if h2 : pos + 20 ≤ bs.size then
+    if pos < bs.size then
+      if h2 : pos + 20 ≤ bs.size then
         let flg := bs[pos + 3]
         if bs[pos] != 0x1F || bs[pos + 1] != 0x8B || bs[pos + 2] != 0x08 || (flg &&& 0xE0) != 0 then
           .done false
@@ -362,11 +492,6 @@ private def stepFramingOne : FramingState → ScanStep FramingState
               startGzipDeflate bs p hasCrc
       else
         .done false
-    else
-      .done true
-  | .gzZeros bs pos =>
-    if h : pos < bs.size then
-      if bs[pos] == 0 then .more (.gzZeros bs (pos + 1)) else .done false
     else
       .done true
   | .gzHeaderStr bs pos nextComment hasCrc =>
@@ -429,6 +554,118 @@ private def stepFramingOne : FramingState → ScanStep FramingState
               | some next4 => .more (.gzHuff bs isFinal next4 litTable distTable)
       else
         .done false
+  | .xzStream bs pos emitted cap? =>
+    if pos == bs.size then
+      .done true
+    else if h : pos < bs.size then
+      if pos > 0 && bs[pos] == 0 then
+        if allZeros bs pos 4 then .more (.xzStream bs (pos + 4) emitted cap?) else .done false
+      else if h2 : pos + 12 ≤ bs.size then
+        let flagByte := bs[pos + 7]
+        if bs[pos] != 0xFD || bs[pos + 1] != 0x37 || bs[pos + 2] != 0x7A ||
+            bs[pos + 3] != 0x58 || bs[pos + 4] != 0x5A || bs[pos + 5] != 0x00 ||
+            bs[pos + 6] != 0x00 then
+          .done false
+        else
+          match xzCheckSize? flagByte with
+          | none => .done false
+          | some checkSize =>
+            if readU32LE bs (pos + 8) == some (crc32Slice bs (pos + 6) 2).toNat then
+              .more (.xzBlockOrIndex bs (pos + 12) emitted checkSize flagByte cap?)
+            else
+              .done false
+      else
+        .done false
+    else
+      .done false
+  | .xzBlockOrIndex bs pos emitted checkSize flagByte cap? =>
+    if h : pos < bs.size then
+      if bs[pos] == 0 then
+        match readXzVarint bs (pos + 1) with
+        | none => .done false
+        | some (numRecs, next) => .more (.xzIndexRec bs next emitted numRecs pos flagByte cap?)
+      else
+        match parseXzBlockHeader bs pos with
+        | none => .done false
+        | some (dataPos, expComp?, expUncomp?) =>
+          .more (.xzLzma2 bs dataPos emitted checkSize 0 0 expComp? expUncomp? flagByte cap?)
+    else
+      .done false
+  | .xzLzma2 bs pos emitted checkSize compLen blockUncomp expComp? expUncomp? flagByte cap? =>
+    if h : pos < bs.size then
+      let ctrl := bs[pos].toNat
+      if ctrl == 0 then
+        let compLen' := compLen + 1
+        let pad := (4 - compLen' % 4) % 4
+        let next := pos + 1 + pad + checkSize
+        if expComp?.all (· == compLen') && expUncomp?.all (· == blockUncomp) &&
+            next ≤ bs.size && allZeros bs (pos + 1) pad then
+          .more (.xzBlockOrIndex bs next emitted checkSize flagByte cap?)
+        else
+          .done false
+      else if ctrl == 1 || ctrl == 2 then
+        match readU16BE bs (pos + 1) with
+        | none => .done false
+        | some uMinus1 =>
+          let u := uMinus1 + 1
+          let stepBytes := 3 + u
+          let next := pos + stepBytes
+          let emitted' := emitted + u
+          if next > bs.size then
+            .done false
+          else if cap?.any (emitted' > ·) then
+            .done true
+          else
+            .more (.xzLzma2 bs next emitted' checkSize (compLen + stepBytes)
+              (blockUncomp + u) expComp? expUncomp? flagByte cap?)
+      else if ctrl ≥ 0x80 then
+        let hdrBytes := if ctrl ≥ 0xC0 then 6 else 5
+        match readU16BE bs (pos + 1), readU16BE bs (pos + 3) with
+        | some uLo, some cMinus1 =>
+          let u := (((ctrl &&& 0x1F) <<< 16) ||| uLo) + 1
+          let stepBytes := hdrBytes + cMinus1 + 1
+          let next := pos + stepBytes
+          let emitted' := emitted + u
+          if next > bs.size then
+            .done false
+          else if cap?.any (emitted' > ·) then
+            .done true
+          else
+            .more (.xzLzma2 bs next emitted' checkSize (compLen + stepBytes)
+              (blockUncomp + u) expComp? expUncomp? flagByte cap?)
+        | _, _ => .done false
+      else
+        .done false
+    else
+      .done false
+  | .xzIndexRec bs pos emitted remRecs idxStart flagByte cap? =>
+    match remRecs with
+    | 0 =>
+      let bodyLen := pos - idxStart
+      let pad := (4 - bodyLen % 4) % 4
+      let indexSize := bodyLen + pad + 4
+      let ftrPos := pos + pad + 4
+      if h : ftrPos + 12 ≤ bs.size then
+        if allZeros bs pos pad &&
+            readU32LE bs (ftrPos + 4) == some (indexSize / 4 - 1) &&
+            bs[ftrPos + 8] == 0x00 && bs[ftrPos + 9] == flagByte &&
+            bs[ftrPos + 10] == 0x59 && bs[ftrPos + 11] == 0x5A &&
+            readU32LE bs ftrPos == some (crc32Slice bs (ftrPos + 4) 6).toNat then
+          .more (.xzStream bs (ftrPos + 12) emitted cap?)
+        else
+          .done false
+      else
+        .done false
+    | rem + 1 =>
+      match readXzVarint bs pos with
+      | none => .done false
+      | some (unpadded, p1) =>
+        if unpadded == 0 then
+          .done false
+        else
+          match readXzVarint bs p1 with
+          | none => .done false
+          | some (_, p2) => .more (.xzIndexRec bs p2 emitted rem idxStart flagByte cap?)
   | .zstdFrame bs pos =>
     if pos == bs.size then
       .done true
@@ -478,10 +715,10 @@ private def stepFramingOne : FramingState → ScanStep FramingState
       .done false
 
 /-- Create the initial incremental container framing state for `codec` over `input`. -/
-def initFraming : Codec → ByteArray → ScanStep FramingState
+def initFraming (maxOutputBytes : Option Nat) : Codec → ByteArray → ScanStep FramingState
   | .gzip, input => if input.isEmpty then .done false else .more (.gzMember input 0)
   | .zstd, input => if input.isEmpty then .done false else .more (.zstdFrame input 0)
-  | .xz, _ => .done true
+  | .xz, input => if input.isEmpty then .done false else .more (.xzStream input 0 0 maxOutputBytes)
 
 /-- Advance incremental container framing validation by at most `budget` transitions. -/
 def stepFraming : Nat → FramingState → ScanStep FramingState
@@ -523,7 +760,10 @@ private def oomMarkers : Array ByteArray :=
   #[
     "cannot allocate memory".toUTF8,
     "memory usage limit".toUTF8,
-    "out of memory".toUTF8
+    "out of memory".toUTF8,
+    "not enough memory".toUTF8,
+    "memory_exhausted".toUTF8,
+    "failed creating i/o thread pool".toUTF8
   ]
 
 private def isOperationalDecompressExit (code : UInt8) (stderr : ByteArray) : Bool :=
@@ -557,7 +797,7 @@ def classifyCompressResult (maxOutputBytes : Option Nat) :
     | .exited _ | .signaled _ => .error .commandFailed
 
 /-- Classify a raw subprocess result from decompression prior to deadline-bounded framing checks. -/
-def classifyDecompressResult (maxOutputBytes : Option Nat) :
+def classifyDecompressResult (codec : Codec) (maxOutputBytes : Option Nat) :
     Except ProcessError RunResult → DecompressDecision
   | .error e =>
     if isToolMissingError e then .done (.error .toolNotFound)
@@ -568,10 +808,12 @@ def classifyDecompressResult (maxOutputBytes : Option Nat) :
   | .ok res =>
     match res.status with
     | .exited 0 =>
-      if maxOutputBytes.all (res.stdout.size ≤ ·) then
-        .checkFraming (.ok res.stdout)
-      else
-        .checkFraming (.error .outputTooLarge)
+      let out :=
+        if maxOutputBytes.all (res.stdout.size ≤ ·) then
+          .ok res.stdout
+        else
+          .error .outputTooLarge
+      if codec == .xz then .done out else .checkFraming out
     | .exited code =>
       .done (.error (if isOperationalDecompressExit code res.stderr then .commandFailed else .corruptData))
     | .signaled _ => .done (.error .commandFailed)
