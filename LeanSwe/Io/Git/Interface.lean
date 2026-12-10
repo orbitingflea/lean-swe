@@ -22,11 +22,18 @@ containing at least one printable ASCII non-whitespace byte outside `'"'`, `'\''
 `';'`, `'<'`, `'>'`, and `'\\'`; `committerName?` and `committerEmail?` fall back independently to
 `authorName` and `authorEmail`. `WorktreeAddOptions` requires a canonical path, forbids combining
 `detach` with `newBranch?`, and requires at least one of `target?`, `newBranch?`, or `detach`.
-`GitOptions` rejects `maxOutputBytes = some 0`; `maxOutputBytes` bounds exit-0 `stdout` with a
-`4096`-byte subprocess combined-pipe slack (saturated to `UInt64.size - 1`), and
-`timeoutMs = some 0` expires immediately to `.error .timedOut` after validation passes.
+`GitOptions` rejects `maxOutputBytes = some 0`; `maxOutputBytes` bounds exit-0 `stdout` of the
+primary command with a `4096`-byte subprocess combined-pipe slack (saturated to `UInt64.size - 1`),
+while internal helper calls (`rev-parse`, `--show-toplevel`, and `cat-file -t` inside
+`diffNameStatus`, `showFile?`, `add`, `commit`, and `reset`) and the `Unit`-returning `reset`
+command run without `maxOutputBytes` so they do not fail with `.outputTooLarge` on `Unit`-returning
+operations or after mutating state. Direct calls to `repoRoot`, `commonDir`, `headState`, and
+`revParseCommit` apply the caller's `opts.maxOutputBytes`. `timeoutMs = some 0` expires immediately
+to `.error .timedOut` after validation passes.
 
-Each subprocess requires Git >= 2.31 (for `GIT_CONFIG_COUNT`), runs with `cwd = "/"` (passing
+Each subprocess requires Git >= 2.42 (`GIT_CONFIG_COUNT` from 2.31, `GIT_CONFIG_GLOBAL` from 2.32,
+`worktree list --porcelain -z` from 2.36, and `worktree add -b` inferring `--orphan` on unborn
+repositories from 2.42), runs with `cwd = "/"` (passing
 `-C <repoPath>` on repository-scoped commands so missing or non-directory targets are distinguished
 from a missing `/usr/bin/git` executable), and uses a sanitized environment built from
 `LeanSwe.Io.EnvVars.listEnv`. All inherited `GIT_*`, `LC_*`, and `LANG` entries are stripped, and
@@ -44,6 +51,9 @@ namespace LeanSwe.Io.Git
 
 open LeanSwe.Io.Git.Impl
 open LeanSwe.Io.Process
+
+private def uncappedOpts (opts : GitOptions) : GitOptions :=
+  { opts with maxOutputBytes := none }
 
 private def startDeadline : Option Nat → BaseIO (Option Nat)
   | none => pure none
@@ -273,25 +283,26 @@ def diffNameStatus (repoPath : ByteArray) (revA : String) (revB? : Option String
       !paths.all validRelPath || !validGitOptions opts then
     return .error .invalidInput
   let deadlineNs? ← startDeadline opts.timeoutMs
+  let helperOpts := uncappedOpts opts
   let (targetDir, cidA, cidBHex?) ← match revB? with
     | none =>
-      let root ← match ← repoRootWithDeadline repoPath opts deadlineNs? with
+      let root ← match ← repoRootWithDeadline repoPath helperOpts deadlineNs? with
         | .error e => return .error e
         | .ok r => pure r
-      let cA ← match ← revParseCommitWithDeadline root revA opts deadlineNs? with
+      let cA ← match ← revParseCommitWithDeadline root revA helperOpts deadlineNs? with
         | .error e => return .error e
         | .ok c => pure c
       pure (root, cA, none)
     | some revB =>
-      let cA ← match ← revParseCommitWithDeadline repoPath revA opts deadlineNs? with
+      let cA ← match ← revParseCommitWithDeadline repoPath revA helperOpts deadlineNs? with
         | .error e => return .error e
         | .ok c => pure c
-      let cB ← match ← revParseCommitWithDeadline repoPath revB opts deadlineNs? with
+      let cB ← match ← revParseCommitWithDeadline repoPath revB helperOpts deadlineNs? with
         | .error e => return .error e
         | .ok c => pure c
       let dir ← if paths.isEmpty then
           pure repoPath
-        else match ← repoRootWithDeadline repoPath opts deadlineNs? with
+        else match ← repoRootWithDeadline repoPath helperOpts deadlineNs? with
           | .ok r => pure r
           | .error .notARepo => pure repoPath
           | .error e => return .error e
@@ -312,12 +323,13 @@ def showFile? (repoPath : ByteArray) (rev : String) (relPath : ByteArray)
   if !validAbsPath repoPath || !validRev rev || !validRelPath relPath || !validGitOptions opts then
     return .error .invalidInput
   let deadlineNs? ← startDeadline opts.timeoutMs
-  let cid ← match ← revParseCommitWithDeadline repoPath rev opts deadlineNs? with
+  let helperOpts := uncappedOpts opts
+  let cid ← match ← revParseCommitWithDeadline repoPath rev helperOpts deadlineNs? with
     | .error e => return .error e
     | .ok c => pure c
   let objSpec := cid.hex.toUTF8 ++ ":".toUTF8 ++ relPath
   let typeArgs := #["cat-file".toUTF8, "-t".toUTF8, objSpec]
-  match ← runRepo repoPath typeArgs #[] ByteArray.empty opts deadlineNs? with
+  match ← runRepo repoPath typeArgs #[] ByteArray.empty helperOpts deadlineNs? with
   | .error e => return .error e
   | .ok res =>
     match res.status with
@@ -346,7 +358,7 @@ def add (repoPath : ByteArray) (paths : Array ByteArray := #[]) (all : Bool := f
   let deadlineNs? ← startDeadline opts.timeoutMs
   let targetDir ← if paths.isEmpty then
       pure repoPath
-    else match ← repoRootWithDeadline repoPath opts deadlineNs? with
+    else match ← repoRootWithDeadline repoPath (uncappedOpts opts) deadlineNs? with
       | .ok r => pure r
       | .error e => return .error e
   match ← runRepo targetDir (addArgs paths all) #[] ByteArray.empty opts deadlineNs? with
@@ -365,7 +377,7 @@ def commit (repoPath : ByteArray) (commitOpts : CommitOptions) (opts : GitOption
   | .error e => return .error e
   | .ok res =>
     match res.status with
-    | .exited 0 => revParseCommitWithDeadline repoPath "HEAD" opts deadlineNs?
+    | .exited 0 => revParseCommitWithDeadline repoPath "HEAD" (uncappedOpts opts) deadlineNs?
     | _ => return .error (classifyGitFailure res)
 
 /-- Create local branch `branch` at `startPoint?` (or `HEAD`), overwriting an unchecked-out branch when `force = true`. -/
@@ -408,10 +420,11 @@ def reset (repoPath : ByteArray) (mode : ResetMode) (rev : String) (opts : GitOp
   if !validAbsPath repoPath || !validRev rev || !validGitOptions opts then
     return .error .invalidInput
   let deadlineNs? ← startDeadline opts.timeoutMs
-  let cid ← match ← revParseCommitWithDeadline repoPath rev opts deadlineNs? with
+  let helperOpts := uncappedOpts opts
+  let cid ← match ← revParseCommitWithDeadline repoPath rev helperOpts deadlineNs? with
     | .error e => return .error e
     | .ok c => pure c
-  match ← runRepo repoPath (resetArgs mode cid) #[] ByteArray.empty opts deadlineNs? with
+  match ← runRepo repoPath (resetArgs mode cid) #[] ByteArray.empty helperOpts deadlineNs? with
   | .error e => return .error e
   | .ok res => return expectUnit res
 

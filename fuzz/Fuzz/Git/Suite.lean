@@ -1,7 +1,6 @@
 import Fuzz.Common.Rng
 import Fuzz.Common.Suite
 import LeanSwe.Io.Fs.Interface
-import LeanSwe.Io.Git.Impl
 import LeanSwe.Io.Git.Interface
 import LeanSwe.Io.Process.Interface
 import LeanSwe.Io.TempDir.Interface
@@ -56,35 +55,501 @@ private def unlinkFile (path : ByteArray) : IO Unit := do
   | .error e => fail s!"unlink failed: {repr e}"
 
 private def makeDir (path : ByteArray) : IO Unit := do
-  let s ← toPathStr path
-  IO.FS.createDirAll s
+  IO.FS.createDirAll (← toPathStr path)
 
-private def runRawGit (repoPath : ByteArray) (args : Array String)
+private def plumbingEnv (extra : Array (ByteArray × ByteArray) := #[]) :
+    Array (ByteArray × ByteArray) :=
+  #[
+    ("PATH".toUTF8, "/usr/bin:/bin".toUTF8),
+    ("LC_ALL".toUTF8, "C".toUTF8),
+    ("GIT_TERMINAL_PROMPT".toUTF8, "0".toUTF8),
+    ("GIT_CONFIG_NOSYSTEM".toUTF8, "1".toUTF8),
+    ("GIT_CONFIG_GLOBAL".toUTF8, "/dev/null".toUTF8),
+    ("GIT_ATTR_NOSYSTEM".toUTF8, "1".toUTF8),
+    ("GIT_NO_LAZY_FETCH".toUTF8, "1".toUTF8),
+    ("GIT_CONFIG_COUNT".toUTF8, "4".toUTF8),
+    ("GIT_CONFIG_KEY_0".toUTF8, "safe.bareRepository".toUTF8),
+    ("GIT_CONFIG_VALUE_0".toUTF8, "all".toUTF8),
+    ("GIT_CONFIG_KEY_1".toUTF8, "core.quotePath".toUTF8),
+    ("GIT_CONFIG_VALUE_1".toUTF8, "false".toUTF8),
+    ("GIT_CONFIG_KEY_2".toUTF8, "core.hooksPath".toUTF8),
+    ("GIT_CONFIG_VALUE_2".toUTF8, "/dev/null".toUTF8),
+    ("GIT_CONFIG_KEY_3".toUTF8, "commit.gpgsign".toUTF8),
+    ("GIT_CONFIG_VALUE_3".toUTF8, "false".toUTF8)
+  ] ++ extra
+
+private def runPlumbing (args : Array ByteArray)
     (extraEnv : Array (ByteArray × ByteArray) := #[]) : IO ByteArray := do
-  let base := Impl.buildGitEnv #[] extraEnv
-  let full := #["-C".toUTF8, repoPath] ++ args.map String.toUTF8
   let spec : LeanSwe.Io.Process.RunSpec := {
     program := "/usr/bin/git".toUTF8
-    args := full
+    args
     cwd := some "/".toUTF8
-    env := some base
+    env := some (plumbingEnv extraEnv)
     timeoutMs := some 30000
   }
   match ← LeanSwe.Io.Process.run spec with
-  | .error e => fail s!"raw git {args} process error: {repr e}"
+  | .error e => fail s!"plumbing git process error: {repr e}"
   | .ok res =>
     match res.status with
     | .exited 0 => pure res.stdout
     | other =>
       let err := String.fromUTF8? res.stderr |>.getD "<binary>"
       let out := String.fromUTF8? res.stdout |>.getD "<binary>"
-      fail s!"raw git {args} failed ({repr other}): {err} {out}"
+      fail s!"plumbing git failed ({repr other}): {err} {out}"
+
+private def runRawGit (repoPath : ByteArray) (args : Array String)
+    (extraEnv : Array (ByteArray × ByteArray) := #[]) : IO ByteArray :=
+  runPlumbing (#["-C".toUTF8, repoPath] ++ args.map String.toUTF8) extraEnv
+
+private def trimLf (bs : ByteArray) : ByteArray :=
+  if bs.size > 0 && bs[bs.size - 1]? == some 0x0A then
+    bs.extract 0 (bs.size - 1)
+  else
+    bs
+
+private def dropPfx? (bs pfx : ByteArray) : Option ByteArray :=
+  if pfx.size ≤ bs.size && bs.extract 0 pfx.size == pfx then
+    some (bs.extract pfx.size bs.size)
+  else
+    none
+
+private def findByteFrom? (bs : ByteArray) (target : UInt8) (start : Nat) : Option Nat :=
+  let rec go (idx : Nat) : Option Nat :=
+    if h : idx < bs.size then
+      if bs[idx] == target then some idx else go (idx + 1)
+    else
+      none
+  termination_by bs.size - idx
+  go start
+
+private def findLastByteBelow? (bs : ByteArray) (target : UInt8) (stop : Nat) : Option Nat :=
+  let rec go : Nat → Option Nat
+    | 0 => none
+    | n + 1 => if bs[n]? == some target then some n else go n
+  go (min stop bs.size)
+
+private def splitByte (bs : ByteArray) (sep : UInt8) : Array ByteArray :=
+  let rec go (idx start : Nat) (acc : Array ByteArray) : Array ByteArray :=
+    if h : idx < bs.size then
+      if bs[idx] == sep then go (idx + 1) (idx + 1) (acc.push (bs.extract start idx))
+      else go (idx + 1) start acc
+    else if start < bs.size then
+      acc.push (bs.extract start bs.size)
+    else
+      acc
+  termination_by bs.size - idx
+  go 0 0 #[]
+
+private def splitNulStrict (bs : ByteArray) : IO (Array ByteArray) := do
+  if bs.isEmpty then return #[]
+  check (bs[bs.size - 1]? == some 0) "expected NUL-terminated plumbing output"
+  let rec go (idx start : Nat) (acc : Array ByteArray) : Array ByteArray :=
+    if h : idx < bs.size then
+      if bs[idx] == 0 then go (idx + 1) (idx + 1) (acc.push (bs.extract start idx))
+      else go (idx + 1) start acc
+    else
+      acc
+  termination_by bs.size - idx
+  pure (go 0 0 #[])
+
+private def hexDigit (n : UInt8) : Char :=
+  if n < 10 then Char.ofNat ('0'.toNat + n.toNat)
+  else Char.ofNat ('a'.toNat + (n.toNat - 10))
+
+private def bytesToHex (bs : ByteArray) (start len : Nat) : String :=
+  let rec go : Nat → Nat → Array Char → String
+    | 0, _, acc => String.ofList acc.toList
+    | rem + 1, i, acc =>
+      let b : UInt8 := (bs[start + i]?.getD 0)
+      go rem (i + 1) ((acc.push (hexDigit (b >>> 4))).push (hexDigit (b &&& 0x0F)))
+  go len 0 (Array.emptyWithCapacity (len * 2))
+
+private def listDir (p : ByteArray) : IO (Array IO.FS.DirEntry) := do
+  System.FilePath.readDir (System.FilePath.mk (← toPathStr p))
+
+private def parseAsciiNat (s : String) : IO Nat :=
+  match s.toNat? with
+  | some n => pure n
+  | none => fail s!"invalid integer in plumbing output: {s}"
+
+private def decodeUtf8 (ctx : String) (bs : ByteArray) : IO String :=
+  match String.fromUTF8? bs with
+  | some s => pure s
+  | none => fail s!"invalid UTF-8 in {ctx}"
+
+private structure RawCommit where
+  treeHex : String
+  parents : List CommitId
+  message : String
+  authorName : String
+  authorEmail : String
+  committerName : String
+  committerEmail : String
+
+private def parseIdentLine (ctx : String) (rest : ByteArray) : IO (String × String) := do
+  let some gt := findLastByteBelow? rest 0x3E rest.size
+    | fail s!"missing '>' in {ctx}"
+  let some lt := findLastByteBelow? rest 0x3C gt
+    | fail s!"missing '<' in {ctx}"
+  let nameEnd := if lt > 0 && rest[lt - 1]? == some 0x20 then lt - 1 else lt
+  let name ← decodeUtf8 ctx (rest.extract 0 nameEnd)
+  let email ← decodeUtf8 ctx (rest.extract (lt + 1) gt)
+  pure (name, email)
+
+private def parseRawCommit (payload : ByteArray) : IO RawCommit := do
+  let mut idx := 0
+  let mut treeHex := ""
+  let mut parents : Array CommitId := #[]
+  let mut authorName := ""
+  let mut authorEmail := ""
+  let mut committerName := ""
+  let mut committerEmail := ""
+  let mut msgStart := payload.size
+  while idx < payload.size do
+    let nl := (findByteFrom? payload 0x0A idx).getD payload.size
+    let line := payload.extract idx nl
+    if line.isEmpty then
+      msgStart := min (nl + 1) payload.size
+      idx := payload.size
+    else
+      if let some t := dropPfx? line "tree ".toUTF8 then
+        treeHex ← decodeUtf8 "commit tree" t
+      else if let some p := dropPfx? line "parent ".toUTF8 then
+        parents := parents.push { hex := ← decodeUtf8 "commit parent" p }
+      else if let some a := dropPfx? line "author ".toUTF8 then
+        let (n, e) ← parseIdentLine "commit author" a
+        authorName := n
+        authorEmail := e
+      else if let some c := dropPfx? line "committer ".toUTF8 then
+        let (n, e) ← parseIdentLine "commit committer" c
+        committerName := n
+        committerEmail := e
+      idx := nl + 1
+  let message ← decodeUtf8 "commit message" (payload.extract msgStart payload.size)
+  pure { treeHex, parents := parents.toList, message, authorName, authorEmail, committerName, committerEmail }
+
+private partial def flattenTree (hashLen : Nat) (trees blobs : Std.HashMap String ByteArray)
+    (pfx : ByteArray) (treeHex : String) (acc : FileMap) : IO FileMap := do
+  -- Git may omit the canonical empty tree object (SHA-1 / SHA-256 of "tree 0\0") from the ODB.
+  if treeHex == "4b825dc642cb6eb9a060e54bf8d69288fbee4904" ||
+      treeHex == "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" then
+    return acc
+  let some raw := trees.get? treeHex
+    | fail s!"missing tree object {treeHex}"
+  let mut idx := 0
+  let mut out := acc
+  while idx < raw.size do
+    let some sp := findByteFrom? raw 0x20 idx
+      | fail "malformed tree mode"
+    let mode ← decodeUtf8 "tree mode" (raw.extract idx sp)
+    let some nul := findByteFrom? raw 0 (sp + 1)
+      | fail "malformed tree name"
+    let name := raw.extract (sp + 1) nul
+    let oidStart := nul + 1
+    check (oidStart + hashLen ≤ raw.size) "truncated tree oid"
+    let oidHex := bytesToHex raw oidStart hashLen
+    let rel := if pfx.isEmpty then name else pfx ++ "/".toUTF8 ++ name
+    if mode == "40000" then
+      out ← flattenTree hashLen trees blobs rel oidHex out
+    else if mode == "100644" || mode == "100755" then
+      let some data := blobs.get? oidHex
+        | fail s!"missing blob object {oidHex}"
+      out := out.insert rel data
+    idx := oidStart + hashLen
+  pure out
+
+private def readObjects (cd : ByteArray) :
+    IO (Std.HashMap String ByteArray × Std.HashMap CommitId CommitNode) := do
+  let raw ← runPlumbing #[
+    "--git-dir=".toUTF8 ++ cd,
+    "cat-file".toUTF8,
+    "--batch-all-objects".toUTF8,
+    "--batch=%(objectname) %(objecttype) %(objectsize)".toUTF8
+  ]
+  let mut blobs : Std.HashMap String ByteArray := {}
+  let mut trees : Std.HashMap String ByteArray := {}
+  let mut rawCommits : Array (String × RawCommit) := #[]
+  let mut hashLen := 20
+  let mut idx := 0
+  while idx < raw.size do
+    let some nl := findByteFrom? raw 0x0A idx
+      | fail "unterminated cat-file batch header"
+    let hdr ← decodeUtf8 "cat-file header" (raw.extract idx nl)
+    let parts := hdr.splitOn " "
+    match parts with
+    | [oidHex, kind, sizeStr] =>
+      hashLen := oidHex.utf8ByteSize / 2
+      let sz ← parseAsciiNat sizeStr
+      let bodyStart := nl + 1
+      let bodyEnd := bodyStart + sz
+      check (bodyEnd ≤ raw.size) "truncated cat-file object body"
+      let body := raw.extract bodyStart bodyEnd
+      if kind == "blob" then
+        blobs := blobs.insert oidHex body
+      else if kind == "tree" then
+        trees := trees.insert oidHex body
+      else if kind == "commit" then
+        rawCommits := rawCommits.push (oidHex, ← parseRawCommit body)
+      idx := bodyEnd + 1
+    | _ => fail s!"unexpected cat-file header: {hdr}"
+  let mut commits : Std.HashMap CommitId CommitNode := {}
+  for (oidHex, rc) in rawCommits do
+    let tree ← flattenTree hashLen trees blobs ByteArray.empty rc.treeHex {}
+    commits := commits.insert { hex := oidHex } {
+      parents := rc.parents
+      tree
+      message := rc.message
+      authorName := rc.authorName
+      authorEmail := rc.authorEmail
+      committerName := rc.committerName
+      committerEmail := rc.committerEmail
+    }
+  pure (blobs, commits)
+
+private def readBranches (cd : ByteArray) : IO (Std.HashMap RefName CommitId) := do
+  let raw ← runPlumbing #[
+    "--git-dir=".toUTF8 ++ cd,
+    "for-each-ref".toUTF8,
+    "--format=%(refname)%09%(objectname)".toUTF8,
+    "refs/heads".toUTF8
+  ]
+  let mut branches : Std.HashMap RefName CommitId := {}
+  for line in splitByte raw 0x0A do
+    if !line.isEmpty then
+      let some tab := findByteFrom? line 0x09 0
+        | fail "malformed for-each-ref line"
+      let refBytes := line.extract 0 tab
+      let oidBytes := line.extract (tab + 1) line.size
+      let some short := dropPfx? refBytes "refs/heads/".toUTF8
+        | fail "unexpected ref prefix"
+      branches := branches.insert
+        { raw := ← decodeUtf8 "branch ref" short }
+        { hex := ← decodeUtf8 "branch oid" oidBytes }
+  pure branches
+
+private structure DiskWorktreeMeta where
+  path : ByteArray
+  isBare : Bool := false
+  isLocked : Bool := false
+  lockReason : Option ByteArray := none
+  isPrunable : Bool := false
+  pruneReason : Option ByteArray := none
+
+private def readWorktreeMetas (cd : ByteArray) : IO (Array DiskWorktreeMeta) := do
+  let raw ← runPlumbing #["--git-dir=".toUTF8 ++ cd, "worktree".toUTF8, "list".toUTF8, "--porcelain".toUTF8, "-z".toUTF8]
+  let fields ← splitNulStrict raw
+  let mut out : Array DiskWorktreeMeta := #[]
+  let mut cur? : Option DiskWorktreeMeta := none
+  for field in fields do
+    if field.isEmpty then
+      if let some wt := cur? then
+        out := out.push wt
+        cur? := none
+    else if let some p := dropPfx? field "worktree ".toUTF8 then
+      cur? := some { path := p }
+    else if let some wt := cur? then
+      if field == "bare".toUTF8 then
+        cur? := some { wt with isBare := true }
+      else if field == "locked".toUTF8 then
+        cur? := some { wt with isLocked := true, lockReason := none }
+      else if let some reason := dropPfx? field "locked ".toUTF8 then
+        cur? := some { wt with isLocked := true, lockReason := some reason }
+      else if field == "prunable".toUTF8 then
+        cur? := some { wt with isPrunable := true, pruneReason := none }
+      else if let some reason := dropPfx? field "prunable ".toUTF8 then
+        cur? := some { wt with isPrunable := true, pruneReason := some reason }
+  pure out
+
+private def resolveWorktreeGitDir (cd : ByteArray) (wtMeta : DiskWorktreeMeta) : IO ByteArray := do
+  if wtMeta.isBare then
+    return cd
+  let dotGit := joinStr wtMeta.path ".git"
+  match ← LeanSwe.Io.Fs.lstat dotGit with
+  | .ok (.dir ..) => return dotGit
+  | .ok (.file ..) =>
+    match ← LeanSwe.Io.Fs.readFile dotGit with
+    | .ok content =>
+      let line := trimLf content
+      let some target := dropPfx? line "gitdir: ".toUTF8
+        | fail "malformed .git gitdir file"
+      return target
+    | .error e => fail s!"failed reading .git file: {repr e}"
+  | _ =>
+    let wtAdmin := joinStr cd "worktrees"
+    let want := dotGit
+    let entries ← listDir wtAdmin
+    for entry in entries do
+      let candidate := entry.path.toString.toUTF8
+      let gdFile := joinStr candidate "gitdir"
+      if let .ok content := ← LeanSwe.Io.Fs.readFile gdFile then
+        if trimLf content == want then
+          return candidate
+    fail s!"could not locate gitdir for worktree {String.fromUTF8? wtMeta.path |>.getD "<bin>"}"
+
+private def readHeadFromDisk (wtGitDir : ByteArray) (branches : Std.HashMap RefName CommitId) :
+    IO HeadState := do
+  match ← LeanSwe.Io.Fs.readFile (joinStr wtGitDir "HEAD") with
+  | .error e => fail s!"failed reading HEAD: {repr e}"
+  | .ok raw =>
+    let line := trimLf raw
+    if let some refBytes := dropPfx? line "ref: refs/heads/".toUTF8 then
+      let br : RefName := { raw := ← decodeUtf8 "HEAD branch" refBytes }
+      pure (.attached br (branches.get? br))
+    else
+      pure (.detached { hex := ← decodeUtf8 "HEAD oid" line })
+
+private def readIndexFromDisk (wtGitDir : ByteArray) (blobs : Std.HashMap String ByteArray) :
+    IO FileMap := do
+  let idxPath := joinStr wtGitDir "index"
+  match ← LeanSwe.Io.Fs.lstat idxPath with
+  | .error .notFound => return {}
+  | _ =>
+    let raw ← runPlumbing
+      #["--git-dir=".toUTF8 ++ wtGitDir, "ls-files".toUTF8, "--stage".toUTF8, "-z".toUTF8]
+      #[("GIT_INDEX_FILE".toUTF8, idxPath)]
+    let fields ← splitNulStrict raw
+    let mut index : FileMap := {}
+    for field in fields do
+      let some tab := findByteFrom? field 0x09 0
+        | fail "malformed ls-files --stage entry"
+      let hdr ← decodeUtf8 "ls-files header" (field.extract 0 tab)
+      let rel := field.extract (tab + 1) field.size
+      match hdr.splitOn " " with
+      | [_, oidHex, _] =>
+        if let some data := blobs.get? oidHex then
+          index := index.insert rel data
+        else
+          fail s!"missing staged blob {oidHex}"
+      | _ => fail s!"unexpected ls-files header: {hdr}"
+    pure index
+
+private partial def walkWorktree (base pfx : ByteArray) (isRoot : Bool)
+    (files : FileMap) (emptyDirs : Std.HashSet ByteArray) :
+    IO (FileMap × Std.HashSet ByteArray) := do
+  let dir := if pfx.isEmpty then base else joinBytes base pfx
+  let entries ← listDir dir
+  let mut fl := files
+  let mut ed := emptyDirs
+  let mut visible := 0
+  for entry in entries do
+    let name := entry.fileName.toUTF8
+    if isRoot && name == ".git".toUTF8 then
+      continue
+    visible := visible + 1
+    let rel := if pfx.isEmpty then name else pfx ++ "/".toUTF8 ++ name
+    let full := joinBytes base rel
+    match ← LeanSwe.Io.Fs.lstat full with
+    | .ok (.file ..) =>
+      match ← LeanSwe.Io.Fs.readFile full with
+      | .ok data => fl := fl.insert rel data
+      | .error e => fail s!"failed reading worktree file: {repr e}"
+    | .ok (.dir ..) =>
+      let (fl', ed') ← walkWorktree base rel false fl ed
+      fl := fl'
+      ed := ed'
+    | _ => pure ()
+  if !isRoot && visible == 0 then
+    ed := ed.insert pfx
+  pure (fl, ed)
+
+private def isGitCommonDirOnDisk (cd : ByteArray) : IO Bool := do
+  match ← LeanSwe.Io.Fs.lstat (joinStr cd "HEAD"), ← LeanSwe.Io.Fs.lstat (joinStr cd "objects") with
+  | .ok (.file ..), .ok (.dir ..) => pure true
+  | _, _ => pure false
+
+private def readRepoFromDisk (cd : ByteArray) : IO RepoState := do
+  let (blobs, commits) ← readObjects cd
+  let branches ← readBranches cd
+  let metas ← readWorktreeMetas cd
+  let some mainMeta := metas[0]?
+    | fail "worktree list returned empty list"
+  let mut worktrees : Std.HashMap ByteArray WorktreeState := {}
+  for wtMeta in metas do
+    let wtGitDir ← resolveWorktreeGitDir cd wtMeta
+    let head ← readHeadFromDisk wtGitDir branches
+    if wtMeta.isBare then
+      worktrees := worktrees.insert wtMeta.path {
+        head
+        isBare := true
+        isLocked := wtMeta.isLocked
+        lockReason := wtMeta.lockReason
+        isPrunable := wtMeta.isPrunable
+        pruneReason := wtMeta.pruneReason
+      }
+    else
+      let index ← readIndexFromDisk wtGitDir blobs
+      let (files, emptyDirs) ←
+        if wtMeta.isPrunable then pure ({}, {})
+        else walkWorktree wtMeta.path ByteArray.empty true {} {}
+      worktrees := worktrees.insert wtMeta.path {
+        head
+        isBare := false
+        isLocked := wtMeta.isLocked
+        lockReason := wtMeta.lockReason
+        isPrunable := wtMeta.isPrunable
+        pruneReason := wtMeta.pruneReason
+        index
+        files
+        emptyDirs
+      }
+  pure { mainPath := mainMeta.path, commits, branches, worktrees }
+
+private def snapshotWorld (cdCandidates otherCandidates : Array ByteArray) : IO WorldState := do
+  let mut repos : Std.HashMap ByteArray RepoState := {}
+  let mut wtPaths : Std.HashSet ByteArray := {}
+  for cd in cdCandidates do
+    if !repos.contains cd && (← isGitCommonDirOnDisk cd) then
+      let r ← readRepoFromDisk cd
+      repos := repos.insert cd r
+      for (p, _) in r.worktrees do
+        wtPaths := wtPaths.insert p
+  let mut otherPaths : Std.HashMap ByteArray PathKind := {}
+  for p in otherCandidates do
+    if !repos.contains p && !wtPaths.contains p then
+      match ← LeanSwe.Io.Fs.lstat p with
+      | .ok (.file ..) => otherPaths := otherPaths.insert p .file
+      | .ok (.dir ..) =>
+        let entries ← listDir p
+        otherPaths := otherPaths.insert p (if entries.isEmpty then .emptyDir else .nonEmptyDir)
+      | _ => pure ()
+  pure { repos, otherPaths }
+
+private partial def snapshotRawTree (base pfx : ByteArray) :
+    IO (Array (String × Option ByteArray)) := do
+  let dir := if pfx.isEmpty then base else joinBytes base pfx
+  let entries := (← listDir dir).qsort (·.fileName < ·.fileName)
+  let mut out : Array (String × Option ByteArray) := #[]
+  for entry in entries do
+    let name := entry.fileName.toUTF8
+    let rel := if pfx.isEmpty then name else pfx ++ "/".toUTF8 ++ name
+    let relStr ← decodeUtf8 "raw tree path" rel
+    let full := joinBytes base rel
+    match ← LeanSwe.Io.Fs.lstat full with
+    | .ok (.file ..) =>
+      match ← LeanSwe.Io.Fs.readFile full with
+      | .ok data => out := out.push (relStr, some data)
+      | .error e => fail s!"raw snapshot readFile failed: {repr e}"
+    | .ok (.dir ..) =>
+      out := out.push (relStr, none)
+      out := out ++ (← snapshotRawTree base rel)
+    | _ => pure ()
+  pure out
+
+private def rawTreeEq (a b : Array (String × Option ByteArray)) : Bool :=
+  a.size == b.size && Id.run do
+    let mut ok := true
+    for h : i in [:a.size] do
+      let (pa, va) := a[i]
+      match b[i]? with
+      | some (pb, vb) => if pa != pb || va != vb then ok := false
+      | none => ok := false
+    ok
 
 private def mkIdent (msg : String) (allowEmpty : Bool := false) : CommitOptions :=
   { message := msg, authorName := "Alice", authorEmail := "alice@example.org", allowEmpty }
 
 private def checkStep (label : String) (w w' : WorldState) (op : StdOp) (out : StdOut)
-    (env : Env := {}) : IO Unit := do
+    (env : Env := {}) : IO Unit :=
   check (step env w w' op out) s!"model rejected {label}"
 
 private def expectOk {α : Type} (label : String) : Except GitError α → IO α
@@ -95,347 +560,200 @@ private def expectErr {α : Type} (label : String) (want : GitError) : Except Gi
   | .ok _ => fail s!"{label}: expected error {repr want}, got ok"
   | .error got => check (got == want) s!"{label}: expected error {repr want}, got {repr got}"
 
-private def updateRepo (w : WorldState) (cd : ByteArray) (f : RepoState → RepoState) :
-    WorldState :=
-  match w.repos.get? cd with
-  | some r => { w with repos := w.repos.insert cd (f r) }
-  | none => w
-
-private def updateWt (w : WorldState) (cd wtPath : ByteArray)
-    (f : WorktreeState → WorktreeState) : WorldState :=
-  updateRepo w cd fun r =>
-    match r.worktrees.get? wtPath with
-    | some wt => { r with worktrees := r.worktrees.insert wtPath (f wt) }
-    | none => r
+private def stepObserved {α : Type} (label : String) (cds others : Array ByteArray)
+    (w : WorldState) (action : IO (Except GitError α)) (op : StdOp)
+    (wrap : Except GitError α → StdOut) (env : Env := {}) : IO (Except GitError α × WorldState) := do
+  let res ← action
+  let w' ← snapshotWorld cds others
+  checkStep label w w' op (wrap res) env
+  pure (res, w')
 
 private def defaultCd (path : ByteArray) (bare : Bool) : ByteArray :=
   if bare then path else joinStr path ".git"
 
-private def modelWithInit (w : WorldState) (path : ByteArray) (bare : Bool) (br : RefName) :
-    WorldState :=
-  let cd := defaultCd path bare
-  if w.repos.contains cd then w
-  else
-    let wt : WorktreeState := { head := .attached br none, isBare := bare }
-    let r : RepoState := { mainPath := path, worktrees := ({} : Std.HashMap _ _).insert path wt }
-    { repos := w.repos.insert cd r, otherPaths := w.otherPaths.erase path }
+private def pathExistsOnDisk (p : ByteArray) : IO Bool := do
+  match ← LeanSwe.Io.Fs.lstat p with
+  | .ok _ => pure true
+  | .error _ => pure false
 
-private def modelWithCommit (w : WorldState) (cd wtPath : ByteArray) (cid : CommitId) :
-    WorldState :=
-  updateRepo w cd fun r =>
-    match r.worktrees.get? wtPath with
-    | none => r
-    | some wt =>
-      let parents := match wt.head with
-        | .attached _ (some p) => [p]
-        | .attached _ none => []
-        | .detached p => [p]
-      let commits := r.commits.insert cid { parents, tree := wt.index }
-      match wt.head with
-      | .attached br _ =>
-        let branches := r.branches.insert br cid
-        let worktrees := r.worktrees.fold (init := r.worktrees) fun acc p cur =>
-          match cur.head with
-          | .attached b _ =>
-            if b == br then acc.insert p { cur with head := .attached br (some cid) } else acc
-          | .detached _ => acc
-        { r with commits, branches, worktrees }
-      | .detached _ =>
-        { r with commits, worktrees := r.worktrees.insert wtPath { wt with head := .detached cid } }
+private def isDirOnDisk (p : ByteArray) : IO Bool := do
+  match ← LeanSwe.Io.Fs.lstat p with
+  | .ok (.dir ..) => pure true
+  | _ => pure false
 
-private def modelWithAdd (w : WorldState) (cd wtPath : ByteArray) (paths : Array ByteArray) :
-    WorldState :=
-  let matchesFilter (p : ByteArray) : Bool :=
-    paths.isEmpty || paths.any fun f =>
-      f == p || (f.size < p.size && p.extract 0 f.size == f && p[f.size]? == some 0x2F)
-  updateWt w cd wtPath fun wt =>
-    let keys := wt.index.fold (init := ({} : Std.HashSet ByteArray)) (fun s k _ => s.insert k)
-    let keys := wt.files.fold (init := keys) fun s k _ => s.insert k
-    let newIndex := keys.fold (init := ({} : FileMap)) fun acc k =>
-      let v? := if matchesFilter k then wt.files.get? k else wt.index.get? k
-      match v? with
-      | some v => acc.insert k v
-      | none => acc
-    { wt with index := newIndex }
+/-- Subprocess entrypoint executed under poisoned environment variables to verify public `LeanSwe.Io.Git` isolation. -/
+def probeMain (args : List String) : IO UInt32 := do
+  try
+    match args with
+    | [nonRepoStr, workRepoStr, commitOutStr] =>
+      let nonRepo := nonRepoStr.toUTF8
+      let workRepo := workRepoStr.toUTF8
+      check ((← isRepo nonRepo) == .ok false) "probe isRepo ignores poisoned GIT_DIR"
+      check ((← isRepo workRepo) == .ok true) "probe isRepo recognizes target repo"
+      check ((← repoRoot workRepo) == .ok workRepo) "probe repoRoot ignores poisoned GIT_WORK_TREE"
+      let st ← expectOk "probe status" (← status workRepo)
+      check (st.contains { indexStatus := none, worktreeStatus := some .untracked, path := "sample.ign".toUTF8 })
+        "probe status ignores XDG/global/env ignore files"
+      expectOk "probe add" (← add workRepo #["sample.ign".toUTF8] false)
+      let cOpts : CommitOptions := {
+        message := "probe commit"
+        authorName := "RealAlice"
+        authorEmail := "real@example.org"
+      }
+      let cid ← expectOk "probe commit" (← commit workRepo cOpts)
+      expectErr "probe localized add missing" .notFound
+        (← add workRepo #["missing-under-locale".toUTF8] false)
+      check ((← status workRepo) == .ok #[]) "probe status clean after commit"
+      IO.FS.writeFile commitOutStr cid.hex
+      pure 0
+    | _ =>
+      IO.eprintln "usage: leanswe-git-probe <non-repo> <work-repo> <commit-out>"
+      pure 2
+  catch e =>
+    IO.eprintln e.toString
+    pure 1
 
-private def treeOfCid (r : RepoState) (cid : CommitId) : FileMap :=
-  (r.commits.get? cid).map CommitNode.tree |>.getD {}
-
-private def modelTreeOf (r : RepoState) (wt : WorktreeState) : FileMap :=
-  let cid? := match wt.head with
-    | .attached _ c? => c?
-    | .detached c => some c
-  cid?.map (treeOfCid r) |>.getD {}
-
-private def setBranchHeads (r : RepoState) (br : RefName) (cid : CommitId) : RepoState :=
-  let worktrees := r.worktrees.fold (init := r.worktrees) fun acc p cur =>
-    match cur.head with
-    | .attached b _ =>
-      if b == br then acc.insert p { cur with head := .attached br (some cid) } else acc
-    | .detached _ => acc
-  { r with branches := r.branches.insert br cid, worktrees }
-
-private def modelWithSwitch (w : WorldState) (cd wtPath : ByteArray) (target : SwitchTarget)
-    (force : Bool) : WorldState :=
-  updateRepo w cd fun r =>
-    match r.worktrees.get? wtPath with
-    | none => r
-    | some wt =>
-      let curTree := modelTreeOf r wt
-      let (r1, newHead, tgtTree) : RepoState × HeadState × FileMap :=
-        match target with
-        | .branch br =>
-          match r.branches.get? br with
-          | some cid => (r, HeadState.attached br (some cid), treeOfCid r cid)
-          | none => (r, wt.head, curTree)
-        | .create br startPoint? _ =>
-          let sp? := match startPoint? with
-            | some sp => resolveRev r (some wt) sp
-            | none => match wt.head with | .attached _ c? => c? | .detached c => some c
-          match sp? with
-          | some cid => (setBranchHeads r br cid, HeadState.attached br (some cid), treeOfCid r cid)
-          | none => (r, HeadState.attached br none, {})
-        | .detach rev =>
-          match resolveRev r (some wt) rev with
-          | some cid => (r, HeadState.detached cid, treeOfCid r cid)
-          | none => (r, wt.head, curTree)
-      let keys := [curTree, tgtTree, wt.index, wt.files].foldl
-        (init := ({} : Std.HashSet ByteArray)) fun s (m : FileMap) => m.fold (init := s) fun acc k _ => acc.insert k
-      let resetWt := force && !(target matches .create _ none _)
-      let (newIndex, newFiles) :=
-        if resetWt then
-          let fl := keys.fold (init := ({} : FileMap)) fun (acc : FileMap) p =>
-            match tgtTree.get? p with
-            | some v => acc.insert p v
-            | none =>
-              if wt.index.contains p then acc
-              else match wt.files.get? p with | some v => acc.insert p v | none => acc
-          (tgtTree, fl)
-        else
-          keys.fold (init := (({} : FileMap), ({} : FileMap))) fun (ix, fl) p =>
-            if curTree.get? p == tgtTree.get? p then
-              let ix' := match wt.index.get? p with | some v => ix.insert p v | none => ix
-              let fl' := match wt.files.get? p with | some v => fl.insert p v | none => fl
-              (ix', fl')
-            else match tgtTree.get? p with
-              | some v => (ix.insert p v, fl.insert p v)
-              | none => (ix, fl)
-      { r1 with
-        worktrees := r1.worktrees.insert wtPath { wt with head := newHead, index := newIndex, files := newFiles } }
-
-private def modelWithReset (w : WorldState) (cd wtPath : ByteArray) (mode : ResetMode)
-    (rev : String) : WorldState :=
-  updateRepo w cd fun r =>
-    match r.worktrees.get? wtPath with
-    | none => r
-    | some wt =>
-      match resolveRev r (some wt) rev with
-      | none => r
-      | some cid =>
-        let tgtTree := treeOfCid r cid
-        let (branches, worktrees) : Std.HashMap RefName CommitId × Std.HashMap ByteArray WorktreeState :=
-          match wt.head with
-          | .attached br _ =>
-            let wts := r.worktrees.fold (init := r.worktrees) fun acc p (cur : WorktreeState) =>
-              match cur.head with
-              | .attached b _ =>
-                if b == br then acc.insert p { cur with head := .attached br (some cid) } else acc
-              | .detached _ => acc
-            (r.branches.insert br cid, wts)
-          | .detached _ =>
-            (r.branches, r.worktrees.insert wtPath { wt with head := .detached cid })
-        let wt1 := worktrees.getD wtPath wt
-        let wt2 := match mode with
-          | .soft => wt1
-          | .mixed => { wt1 with index := tgtTree }
-          | .hard =>
-            let keys := [tgtTree, wt1.index, wt1.files].foldl
-              (init := ({} : Std.HashSet ByteArray)) fun s (m : FileMap) => m.fold (init := s) fun acc k _ => acc.insert k
-            let fl := keys.fold (init := ({} : FileMap)) fun (acc : FileMap) p =>
-              match tgtTree.get? p with
-              | some v => acc.insert p v
-              | none =>
-                if wt1.index.contains p then acc
-                else match wt1.files.get? p with | some v => acc.insert p v | none => acc
-            { wt1 with index := tgtTree, files := fl }
-        { r with branches, worktrees := worktrees.insert wtPath wt2 }
-
-private def modelWithWorktreeAdd (w : WorldState) (cd srcWtPath : ByteArray)
-    (wtOpts : WorktreeAddOptions) : WorldState :=
-  let w' := updateRepo w cd fun r =>
-    let src? := r.worktrees.get? srcWtPath
-    if wtOpts.detach then
-      match resolveRev r src? (wtOpts.target?.getD "HEAD") with
-      | none => r
-      | some cid =>
-        let t := (r.commits.get? cid).map (·.tree) |>.getD {}
-        { r with worktrees := r.worktrees.insert wtOpts.path { head := .detached cid, index := t, files := t } }
-    else if let some br := wtOpts.newBranch? then
-      let cid? := match wtOpts.target? with
-        | some sp => resolveRev r src? sp
-        | none => src?.bind fun s => match s.head with | .attached _ c? => c? | .detached c => some c
-      match cid? with
-      | some cid =>
-        let t := (r.commits.get? cid).map (·.tree) |>.getD {}
-        let r1 := setBranchHeads r br cid
-        { r1 with
-          worktrees := r1.worktrees.insert wtOpts.path { head := .attached br (some cid), index := t, files := t } }
-      | none =>
-        { r with worktrees := r.worktrees.insert wtOpts.path { head := .attached br none } }
-    else match wtOpts.target? with
-      | none => r
-      | some sp =>
-        let br : RefName := { raw := sp }
-        match r.branches.get? br with
-        | some cid =>
-          let t := (r.commits.get? cid).map (·.tree) |>.getD {}
-          { r with worktrees := r.worktrees.insert wtOpts.path { head := .attached br (some cid), index := t, files := t } }
-        | none =>
-          match resolveRev r src? sp with
-          | none => r
-          | some cid =>
-            let t := (r.commits.get? cid).map (·.tree) |>.getD {}
-            { r with worktrees := r.worktrees.insert wtOpts.path { head := .detached cid, index := t, files := t } }
-  { w' with otherPaths := w'.otherPaths.erase wtOpts.path }
-
-private def checkEnvSanitization : IO Unit := do
-  let poisoned : Array (ByteArray × ByteArray) := #[
-    ("GIT_DIR".toUTF8, "/bad/dir".toUTF8),
-    ("GIT_WORK_TREE".toUTF8, "/bad/wt".toUTF8),
-    ("GIT_INDEX_FILE".toUTF8, "/bad/idx".toUTF8),
-    ("GIT_AUTHOR_NAME".toUTF8, "Spoof".toUTF8),
-    ("GIT_CONFIG_COUNT".toUTF8, "99".toUTF8),
+private def checkEnvSanitizationSubprocess (root : ByteArray) (mainBr : RefName) : IO Unit := do
+  let probePath := ((← IO.appDir) / "leanswe-git-probe").toString.toUTF8
+  let decoy := joinStr root "env-decoy"
+  let work := joinStr root "env-work"
+  let outside := joinStr root "env-outside"
+  let xdg := joinStr root "env-xdg"
+  let hooks := joinStr root "env-hooks"
+  let ignoreFile := joinStr xdg "git/ignore"
+  let commitOut := joinStr root "env-commit.txt"
+  makeDir outside
+  writeBytes ignoreFile "*.ign\n".toUTF8
+  let hookFile := joinStr hooks "pre-commit"
+  writeBytes hookFile "#!/bin/sh\nexit 1\n".toUTF8
+  discard <| LeanSwe.Io.Fs.chmod hookFile 0o755
+  let ignoreStr ← toPathStr ignoreFile
+  let hooksStr ← toPathStr hooks
+  writeBytes (joinStr xdg ".gitconfig")
+    s!"[core]\n\texcludesFile = {ignoreStr}\n\thooksPath = {hooksStr}\n[commit]\n\tgpgsign = true\n".toUTF8
+  expectOk "init env decoy" (← init decoy false (some mainBr))
+  expectOk "init env work" (← init work false (some mainBr))
+  writeBytes (joinStr work "sample.ign") "keep".toUTF8
+  let decoySnap ← snapshotRawTree decoy ByteArray.empty
+  let workCd := defaultCd work false
+  let w0 ← snapshotWorld #[workCd] #[outside]
+  let poisonedEnv : Array (ByteArray × ByteArray) := #[
+    ("PATH".toUTF8, "/usr/bin:/bin".toUTF8),
+    ("HOME".toUTF8, xdg),
+    ("XDG_CONFIG_HOME".toUTF8, xdg),
+    ("GIT_DIR".toUTF8, defaultCd decoy false),
+    ("GIT_WORK_TREE".toUTF8, decoy),
+    ("GIT_INDEX_FILE".toUTF8, joinStr decoy ".git/index"),
+    ("GIT_CONFIG_PARAMETERS".toUTF8,
+      s!"'core.excludesFile={ignoreStr}' 'commit.gpgsign=true' 'core.hooksPath={hooksStr}'".toUTF8),
+    ("GIT_CONFIG_COUNT".toUTF8, "3".toUTF8),
+    ("GIT_CONFIG_KEY_0".toUTF8, "core.excludesFile".toUTF8),
+    ("GIT_CONFIG_VALUE_0".toUTF8, ignoreFile),
+    ("GIT_CONFIG_KEY_1".toUTF8, "commit.gpgsign".toUTF8),
+    ("GIT_CONFIG_VALUE_1".toUTF8, "true".toUTF8),
+    ("GIT_CONFIG_KEY_2".toUTF8, "core.hooksPath".toUTF8),
+    ("GIT_CONFIG_VALUE_2".toUTF8, hooks),
+    ("GIT_AUTHOR_NAME".toUTF8, "SpoofAuthor".toUTF8),
+    ("GIT_AUTHOR_EMAIL".toUTF8, "spoof@invalid".toUTF8),
+    ("GIT_COMMITTER_NAME".toUTF8, "SpoofCommitter".toUTF8),
+    ("GIT_COMMITTER_EMAIL".toUTF8, "spoof@invalid".toUTF8),
     ("LC_ALL".toUTF8, "fr_FR.UTF-8".toUTF8),
     ("LC_MESSAGES".toUTF8, "de_DE.UTF-8".toUTF8),
-    ("LANG".toUTF8, "es_ES.UTF-8".toUTF8),
-    ("KEEP_ME".toUTF8, "ok".toUTF8)
+    ("LANG".toUTF8, "es_ES.UTF-8".toUTF8)
   ]
-  let cleaned := Impl.buildGitEnv poisoned #[]
-  check (cleaned.contains ("KEEP_ME".toUTF8, "ok".toUTF8)) "buildGitEnv keeps benign var"
-  check (!cleaned.any fun (k, _) => k == "GIT_DIR".toUTF8 || k == "GIT_WORK_TREE".toUTF8 ||
-    k == "GIT_INDEX_FILE".toUTF8 || k == "GIT_AUTHOR_NAME".toUTF8 ||
-    k == "LC_MESSAGES".toUTF8 || k == "LANG".toUTF8) "buildGitEnv strips inherited GIT_*/LC_*/LANG"
-  check (cleaned.contains ("LC_ALL".toUTF8, "C".toUTF8)) "buildGitEnv sets LC_ALL=C"
-  check (cleaned.contains ("GIT_TERMINAL_PROMPT".toUTF8, "0".toUTF8)) "buildGitEnv disables prompts"
-  check (cleaned.contains ("GIT_ATTR_NOSYSTEM".toUTF8, "1".toUTF8)) "buildGitEnv disables system gitattributes"
-  check (cleaned.contains ("GIT_NO_LAZY_FETCH".toUTF8, "1".toUTF8)) "buildGitEnv disables lazy fetch"
-  check (cleaned.contains ("GIT_PAGER".toUTF8, "cat".toUTF8)) "buildGitEnv sets pager to cat"
-  check (cleaned.contains ("GIT_LITERAL_PATHSPECS".toUTF8, "1".toUTF8)) "buildGitEnv sets literal pathspecs"
-  check (cleaned.contains ("GIT_CONFIG_COUNT".toUTF8, "7".toUTF8)) "buildGitEnv sets GIT_CONFIG_COUNT=7"
-  check (cleaned.contains ("GIT_CONFIG_VALUE_2".toUTF8, "/dev/null".toUTF8)) "buildGitEnv disables hooks"
-  check (cleaned.contains ("GIT_CONFIG_KEY_3".toUTF8, "core.excludesFile".toUTF8)) "buildGitEnv clears excludesFile"
-  check (cleaned.contains ("GIT_CONFIG_KEY_4".toUTF8, "core.attributesFile".toUTF8)) "buildGitEnv clears attributesFile"
-  check (cleaned.contains ("GIT_CONFIG_KEY_5".toUTF8, "core.fsmonitor".toUTF8)) "buildGitEnv disables fsmonitor"
-  check (cleaned.contains ("GIT_CONFIG_KEY_6".toUTF8, "commit.gpgsign".toUTF8)) "buildGitEnv disables gpgsign"
-  let denyRes : LeanSwe.Io.Process.RunResult := {
-    status := .exited 128
-    stdout := ByteArray.empty
-    stderr := "fatal: cannot change to '/tmp/no such file or directory': Permission denied\n".toUTF8
+  let spec : LeanSwe.Io.Process.RunSpec := {
+    program := probePath
+    args := #[outside, work, commitOut]
+    cwd := some "/".toUTF8
+    env := some poisonedEnv
+    timeoutMs := some 30000
   }
-  check (!Impl.isNotRepoOrMissing denyRes) "cannot change to permission denied is not missing"
-  check (Impl.classifyGitFailure denyRes == .commandFailed) "cannot change to permission denied maps to commandFailed"
-  let treeDenyRes : LeanSwe.Io.Process.RunResult := {
-    status := .exited 128
-    stdout := ByteArray.empty
-    stderr := "fatal: cannot change to '/tmp/does not exist in x': Permission denied\n".toUTF8
-  }
-  check (!Impl.isMissingTreePath treeDenyRes) "cannot change to does not spoof missing tree path"
+  match ← LeanSwe.Io.Process.run spec with
+  | .error e => fail s!"env probe failed to launch: {repr e}"
+  | .ok res =>
+    let err := String.fromUTF8? res.stderr |>.getD "<binary>"
+    check (res.status == .exited 0) s!"env probe failed ({repr res.status}): {err}"
+  let decoySnapAfter ← snapshotRawTree decoy ByteArray.empty
+  check (rawTreeEq decoySnap decoySnapAfter) "poisoned env probe left decoy repo untouched"
+  let cidHex := (← IO.FS.readFile (← toPathStr commitOut)).trimAscii.toString
+  let cid : CommitId := { hex := cidHex }
+  let w1 ← snapshotWorld #[workCd] #[outside]
+  let some repoState := w1.repos.get? workCd
+    | fail "env work repo missing after probe"
+  let some node := repoState.commits.get? cid
+    | fail "env probe commit missing from object database"
+  check (node.message == "probe commit" && node.authorName == "RealAlice" &&
+      node.authorEmail == "real@example.org" && node.committerName == "RealAlice" &&
+      node.committerEmail == "real@example.org")
+    "env probe recorded caller message and independent committer fallback"
+  check (w0.repos.get? workCd |>.isSome) "env work repo existed initially"
 
 private def checkInvalidInputs (repo : ByteArray) (w : WorldState) : IO Unit := do
   let noTool : Env := { toolAvailable := false }
-  let longPath := ("/".toUTF8) ++ ByteArray.mk (Array.replicate 4096 0x61)
+  let longPath := "/".toUTF8 ++ ByteArray.mk (Array.replicate 4096 0x61)
   let nulPath := "/tmp/a".toUTF8.push 0 ++ "b".toUTF8
-  let badPaths : Array ByteArray := #[
-    ByteArray.empty,
-    "rel/path".toUTF8,
-    "/tmp/trail/".toUTF8,
-    "/tmp//dup".toUTF8,
-    "/tmp/./dot".toUTF8,
-    "/tmp/../up".toUTF8,
-    nulPath,
-    longPath
-  ]
-  for p in badPaths do
-    let r ← isRepo p
-    expectErr "bad path isRepo" .invalidInput r
-    checkStep "bad path isRepo" w w (.isRepo p {}) (.bool r) noTool
-    let ri ← init p
-    expectErr "bad path init" .invalidInput ri
-    checkStep "bad path init" w w (.init p false none {}) (.unit ri) noTool
-  let badRefs : Array String := #[
-    "", "-lead", "HEAD", "@", "a..b", "a@{b}", "a.lock", "a.lock/b", "a/.b",
-    "a/", "/a", "a//b", "a b", "a~1", "a^1", "a:b", "a?b", "a*b", "a[b",
-    "a\\b", "a.", "a\nb", "a\x00b", "a\x7fb"
-  ]
-  for s in badRefs do
+  for p in #[ByteArray.empty, "rel/path".toUTF8, "/tmp/trail/".toUTF8, "/tmp//dup".toUTF8,
+      "/tmp/./dot".toUTF8, "/tmp/../up".toUTF8, nulPath, longPath] do
+    let resIso ← isRepo p
+    expectErr "bad path isRepo" .invalidInput resIso
+    checkStep "bad path isRepo" w w (.isRepo p {}) (.bool resIso) noTool
+    let resInit ← init p
+    expectErr "bad path init" .invalidInput resInit
+    checkStep "bad path init" w w (.init p false none {}) (.unit resInit) noTool
+  for s in #["", "-lead", "HEAD", "@", "a..b", "a@{b}", "a.lock", "a.lock/b", "a/.b",
+      "a/", "/a", "a//b", "a b", "a~1", "a^1", "a:b", "a?b", "a*b", "a[b",
+      "a\\b", "a.", "a\nb", "a\x00b", "a\x7fb"] do
     let ref : RefName := { raw := s }
-    let r ← createBranch repo ref
-    expectErr s!"bad ref {s}" .invalidInput r
-    checkStep "bad ref" w w (.createBranch repo ref none false {}) (.unit r) noTool
-  let badRevs : Array String := #["", "-opt", "^HEAD", "HEAD:file", "a..b", "a b", "café", "a\x00b", "a\nb"]
-  for rev in badRevs do
-    let r ← revParseCommit repo rev
-    expectErr s!"bad rev {rev}" .invalidInput r
-    checkStep "bad rev" w w (.revParseCommit repo rev {}) (.commit r) noTool
-  let badCommitIds : Array String := #[
-    "",
-    "1234",
-    String.ofList (List.replicate 40 'A'),
-    String.ofList (List.replicate 40 'g'),
-    String.ofList (List.replicate 41 'a')
-  ]
+    let res ← createBranch repo ref
+    expectErr s!"bad ref {s}" .invalidInput res
+    checkStep "bad ref" w w (.createBranch repo ref none false {}) (.unit res) noTool
+  for rev in #["", "-opt", "^HEAD", "HEAD:file", "a..b", "a b", "café", "a\x00b", "a\nb"] do
+    let res ← revParseCommit repo rev
+    expectErr s!"bad rev {rev}" .invalidInput res
+    checkStep "bad rev" w w (.revParseCommit repo rev {}) (.commit res) noTool
   let zero40 : CommitId := { hex := String.ofList (List.replicate 40 '0') }
-  for h in badCommitIds do
+  for h in #["", "1234", String.ofList (List.replicate 40 'A'),
+      String.ofList (List.replicate 40 'g'), String.ofList (List.replicate 41 'a')] do
     let bad : CommitId := { hex := h }
-    let r ← isAncestor repo bad zero40
-    expectErr "bad commitId" .invalidInput r
-    checkStep "bad commitId" w w (.isAncestor repo bad zero40 {}) (.bool r) noTool
-  let badRelPaths : Array ByteArray := #[
-    ByteArray.empty, "/abs".toUTF8, "trail/".toUTF8, "a//b".toUTF8,
-    ".".toUTF8, "..".toUTF8, "a/../b".toUTF8, "a/./b".toUTF8, "a".toUTF8.push 0
-  ]
-  for rp in badRelPaths do
-    let r ← showFile? repo "HEAD" rp
-    expectErr "bad relPath" .invalidInput r
-    checkStep "bad relPath" w w (.showFile? repo "HEAD" rp {}) (.optBytes r) noTool
-  let rEmptyAdd ← add repo #[] false
-  expectErr "empty add without all" .invalidInput rEmptyAdd
-  checkStep "empty add" w w (.add repo #[] false {}) (.unit rEmptyAdd) noTool
-  let rAllWithPaths ← add repo #["a.txt".toUTF8] true
-  expectErr "add all with paths" .invalidInput rAllWithPaths
-  checkStep "add all with paths" w w (.add repo #["a.txt".toUTF8] true {}) (.unit rAllWithPaths) noTool
-  let badIdents : Array String := #["", "   ", ",", ":", ";", "<", ">", "\"", "\\", "'", "a\x00b"]
-  for idStr in badIdents do
-    let cOpts : CommitOptions := { message := "ok", authorName := idStr, authorEmail := "a@b" }
-    let r ← commit repo cOpts
-    expectErr s!"bad authorName {idStr}" .invalidInput r
-    checkStep "bad authorName" w w (.commit repo cOpts {}) (.commit r) noTool
-    let cOpts2 : CommitOptions := { message := "ok", authorName := "a", authorEmail := idStr }
-    let r2 ← commit repo cOpts2
-    expectErr s!"bad authorEmail {idStr}" .invalidInput r2
-    let cOpts3 : CommitOptions := {
+    let res ← isAncestor repo bad zero40
+    expectErr "bad commitId" .invalidInput res
+    checkStep "bad commitId" w w (.isAncestor repo bad zero40 {}) (.bool res) noTool
+  for rp in #[ByteArray.empty, "/abs".toUTF8, "trail/".toUTF8, "a//b".toUTF8,
+      ".".toUTF8, "..".toUTF8, "a/../b".toUTF8, "a/./b".toUTF8, "a".toUTF8.push 0] do
+    let res ← showFile? repo "HEAD" rp
+    expectErr "bad relPath" .invalidInput res
+    checkStep "bad relPath" w w (.showFile? repo "HEAD" rp {}) (.optBytes res) noTool
+  expectErr "empty add without all" .invalidInput (← add repo #[] false)
+  expectErr "add all with paths" .invalidInput (← add repo #["a.txt".toUTF8] true)
+  for idStr in #["", "   ", ",", ":", ";", "<", ">", "\"", "\\", "'", "a\x00b"] do
+    let co1 : CommitOptions := { message := "ok", authorName := idStr, authorEmail := "a@b" }
+    expectErr "bad authorName" .invalidInput (← commit repo co1)
+    let co2 : CommitOptions := { message := "ok", authorName := "a", authorEmail := idStr }
+    expectErr "bad authorEmail" .invalidInput (← commit repo co2)
+    let co3 : CommitOptions := {
       message := "ok", authorName := "a", authorEmail := "a@b", committerName? := some idStr
     }
-    let r3 ← commit repo cOpts3
-    expectErr s!"bad committerName {idStr}" .invalidInput r3
-  let rEmptyMsg ← commit repo (mkIdent "")
-  expectErr "empty commit message" .invalidInput rEmptyMsg
-  let rNulMsg ← commit repo (mkIdent "hi\x00there")
-  expectErr "nul commit message" .invalidInput rNulMsg
+    expectErr "bad committerName" .invalidInput (← commit repo co3)
+  expectErr "empty commit message" .invalidInput (← commit repo (mkIdent ""))
+  expectErr "nul commit message" .invalidInput (← commit repo (mkIdent "hi\x00there"))
   let wtPath := joinStr repo "wt-bad"
-  let badWt1 : WorktreeAddOptions := { path := wtPath, newBranch? := some ⟨"b"⟩, detach := true }
-  expectErr "wt detach+newBranch" .invalidInput (← worktreeAdd repo badWt1)
-  let badWt2 : WorktreeAddOptions := { path := wtPath }
-  expectErr "wt all-none" .invalidInput (← worktreeAdd repo badWt2)
-  let zeroCap : GitOptions := { maxOutputBytes := some 0 }
-  expectErr "maxOutputBytes=0" .invalidInput (← isRepo repo zeroCap)
-  let zeroTime : GitOptions := { timeoutMs := some 0 }
-  expectErr "invalid path precedes timeoutMs=0" .invalidInput (← isRepo "rel".toUTF8 zeroTime)
+  expectErr "wt detach+newBranch" .invalidInput
+    (← worktreeAdd repo { path := wtPath, newBranch? := some ⟨"b"⟩, detach := true })
+  expectErr "wt all-none" .invalidInput (← worktreeAdd repo { path := wtPath })
+  expectErr "maxOutputBytes=0" .invalidInput (← isRepo repo { maxOutputBytes := some 0 })
+  expectErr "invalid path precedes timeoutMs=0" .invalidInput
+    (← isRepo "rel".toUTF8 { timeoutMs := some 0 })
 
 private def runDirectedDag (root : ByteArray) (mainBr : RefName) : IO Unit := do
   let dagRepo := joinStr root "dag-repo"
+  let dagCd := defaultCd dagRepo false
   expectOk "init dagRepo" (← init dagRepo false (some mainBr))
-  let idEnv := Impl.commitEnv (mkIdent "m")
+  let idEnv : Array (ByteArray × ByteArray) := #[
+    ("GIT_AUTHOR_NAME".toUTF8, "Alice".toUTF8),
+    ("GIT_AUTHOR_EMAIL".toUTF8, "alice@example.org".toUTF8),
+    ("GIT_COMMITTER_NAME".toUTF8, "Alice".toUTF8),
+    ("GIT_COMMITTER_EMAIL".toUTF8, "alice@example.org".toUTF8)
+  ]
   let mkDagCommit (msg file content : String) : IO CommitId := do
     writeBytes (joinStr dagRepo file) content.toUTF8
     expectOk s!"dag add {msg}" (← add dagRepo #[file.toUTF8] false)
@@ -444,62 +762,293 @@ private def runDirectedDag (root : ByteArray) (mainBr : RefName) : IO Unit := do
   let leftCid ← mkDagCommit "left" "left.txt" "L"
   expectOk "dag branch right" (← switch dagRepo (.create ⟨"right"⟩ (some baseCid.hex) false))
   let rightCid ← mkDagCommit "right" "right.txt" "R"
-  let _ ← runRawGit dagRepo #["merge", "--no-ff", "-m", "mR", leftCid.hex] idEnv
+  discard <| runRawGit dagRepo #["merge", "--no-ff", "-m", "mLeftParent", leftCid.hex] idEnv
   let mRight ← expectOk "dag rev mRight" (← revParseCommit dagRepo "HEAD")
   expectOk "dag switch main" (← switch dagRepo (.branch mainBr))
-  let _ ← runRawGit dagRepo #["merge", "--no-ff", "-m", "mL", rightCid.hex] idEnv
+  discard <| runRawGit dagRepo #["merge", "--no-ff", "-m", "mRightParent", rightCid.hex] idEnv
   let mLeft ← expectOk "dag rev mLeft" (← revParseCommit dagRepo "HEAD")
-  let mbCross ← expectOk "criss-cross mergeBase" (← mergeBase? dagRepo mLeft mRight)
-  let dagState : RepoState := {
-    mainPath := dagRepo
-    commits := ({} : Std.HashMap CommitId CommitNode)
-      |>.insert baseCid { parents := [] }
-      |>.insert leftCid { parents := [baseCid] }
-      |>.insert rightCid { parents := [baseCid] }
-      |>.insert mLeft { parents := [leftCid, rightCid] }
-      |>.insert mRight { parents := [rightCid, leftCid] }
-    branches := ({} : Std.HashMap RefName CommitId)
-      |>.insert mainBr mLeft
-      |>.insert ⟨"right"⟩ mRight
-    worktrees := ({} : Std.HashMap ByteArray WorktreeState)
-      |>.insert dagRepo { head := .attached mainBr (some mLeft) }
-  }
-  check (validMergeBase dagState mLeft mRight mbCross)
-    s!"criss-cross mergeBase rejected: {repr mbCross}"
-  let _ ← runRawGit dagRepo #["checkout", "--orphan", "island"]
-  let _ ← runRawGit dagRepo #["rm", "-rf", "."]
+  let w ← snapshotWorld #[dagCd] #[]
+  let (mbCross, _) ← stepObserved "criss-cross mergeBase" #[dagCd] #[] w
+    (mergeBase? dagRepo mLeft mRight) (.mergeBase? dagRepo mLeft mRight {}) Outcome.optCommit
+  check mbCross.isOk s!"criss-cross mergeBase failed: {repr mbCross}"
+  discard <| runRawGit dagRepo #["switch", "--orphan", "island"]
   let islandCid ← expectOk "island commit" (← commit dagRepo (mkIdent "island" true))
   check ((← mergeBase? dagRepo baseCid islandCid) == .ok none) "disjoint mergeBase is none"
   check ((← isAncestor dagRepo baseCid islandCid) == .ok false) "disjoint isAncestor is false"
 
+private def runDirectedEdgeCases (root : ByteArray) (mainBr : RefName) : IO Unit := do
+  -- File/directory conflict transitions and switch tree parity when cur != tgt.
+  let dfRepo := joinStr root "df-repo"
+  let dfCd := defaultCd dfRepo false
+  let cds := #[dfCd]
+  expectOk "init df" (← init dfRepo false (some mainBr))
+  writeBytes (joinStr dfRepo "a/b") "ab".toUTF8
+  expectOk "df add dir" (← add dfRepo #[] true)
+  let dirCid ← expectOk "df commit dir" (← commit dfRepo (mkIdent "dir"))
+  discard <| runRawGit dfRepo #["switch", "--orphan", "filebr"]
+  writeBytes (joinStr dfRepo "a") "fa".toUTF8
+  expectOk "df add file" (← add dfRepo #[] true)
+  let fileCid ← expectOk "df commit file" (← commit dfRepo (mkIdent "file"))
+  discard <| runRawGit dfRepo #["switch", "--orphan", "emptybr"]
+  let emptyCid ← expectOk "df commit empty" (← commit dfRepo (mkIdent "empty" true))
+  expectOk "df to dir" (← switch dfRepo (.detach dirCid.hex))
+  writeBytes (joinStr dfRepo "a/untracked") "u".toUTF8
+  let wDf1 ← snapshotWorld cds #[]
+  let (resDf1, _) ← stepObserved "switch dir+untracked -> file" cds #[] wDf1
+    (switch dfRepo (.detach fileCid.hex) false)
+    (.switch dfRepo (.detach fileCid.hex) false {}) Outcome.unit
+  expectErr "switch dir+untracked -> file" .dirtyWorktree resDf1
+  let (resHr1, _) ← stepObserved "reset hard dir+untracked -> file" cds #[] wDf1
+    (reset dfRepo .hard fileCid.hex) (.reset dfRepo .hard fileCid.hex {}) Outcome.unit
+  expectOk "reset hard dir+untracked -> file" resHr1
+  expectOk "df to empty" (← switch dfRepo (.detach emptyCid.hex))
+  writeBytes (joinStr dfRepo "a") "ufile".toUTF8
+  let wDf2 ← snapshotWorld cds #[]
+  let (resDf2, _) ← stepObserved "switch empty+untracked -> dir" cds #[] wDf2
+    (switch dfRepo (.detach dirCid.hex) false)
+    (.switch dfRepo (.detach dirCid.hex) false {}) Outcome.unit
+  expectErr "switch empty+untracked -> dir" .dirtyWorktree resDf2
+  let (resHr2, _) ← stepObserved "reset hard empty+untracked -> dir" cds #[] wDf2
+    (reset dfRepo .hard dirCid.hex) (.reset dfRepo .hard dirCid.hex {}) Outcome.unit
+  expectOk "reset hard empty+untracked -> dir" resHr2
+  -- Index matches target while worktree differs (modified or deleted), and index matches current while worktree is deleted.
+  let swRepo := joinStr root "sw-parity"
+  let swCd := defaultCd swRepo false
+  expectOk "init sw" (← init swRepo false (some mainBr))
+  writeBytes (joinStr swRepo "p") "1".toUTF8
+  expectOk "sw add 1" (← add swRepo #[] true)
+  let swOne ← expectOk "sw c1" (← commit swRepo (mkIdent "one"))
+  writeBytes (joinStr swRepo "p") "2".toUTF8
+  expectOk "sw add 2" (← add swRepo #[] true)
+  let swTwo ← expectOk "sw c2" (← commit swRepo (mkIdent "two"))
+  for (lbl, wtVal?) in #[("staged tgt, wt modified", some "3".toUTF8), ("staged tgt, wt deleted", none)] do
+    expectOk s!"reset {lbl}" (← reset swRepo .hard swOne.hex)
+    writeBytes (joinStr swRepo "p") "2".toUTF8
+    expectOk s!"stage {lbl}" (← add swRepo #["p".toUTF8] false)
+    match wtVal? with
+    | some v => writeBytes (joinStr swRepo "p") v
+    | none => unlinkFile (joinStr swRepo "p")
+    let wPre ← snapshotWorld #[swCd] #[]
+    let (res, _) ← stepObserved lbl #[swCd] #[] wPre
+      (switch swRepo (.detach swTwo.hex) false)
+      (.switch swRepo (.detach swTwo.hex) false {}) Outcome.unit
+    expectOk lbl res
+  expectOk "reset staged cur wt deleted" (← reset swRepo .hard swOne.hex)
+  unlinkFile (joinStr swRepo "p")
+  let wDel ← snapshotWorld #[swCd] #[]
+  let (resDel, _) ← stepObserved "staged cur, wt deleted" #[swCd] #[] wDel
+    (switch swRepo (.detach swTwo.hex) false)
+    (.switch swRepo (.detach swTwo.hex) false {}) Outcome.unit
+  expectOk "staged cur, wt deleted" resDel
+  -- Spoofed paths in stderr and missing-ODB gitlink blob lookup.
+  let spoofFileOne := joinStr root "did not match any"
+  let spoofFileTwo := joinStr root "foo 'bar' did not match any"
+  writeBytes spoofFileOne "x".toUTF8
+  writeBytes spoofFileTwo "x".toUTF8
+  expectErr "init spoof file one" .alreadyExists (← init spoofFileOne)
+  expectErr "init spoof file two" .alreadyExists (← init spoofFileTwo)
+  expectErr "add spoof cannot change" .notFound
+    (← add swRepo #["cannot change to 'x': not a directory".toUTF8] false)
+  expectErr "worktreeRemove spoof cannot change" .notFound
+    (← worktreeRemove swRepo (joinStr root "cannot change to 'x': not a directory") false)
+  expectErr "add spoof not a repo" .notFound
+    (← add swRepo #["not a git repository".toUTF8] false)
+  check ((← showFile? swRepo swOne.hex "cannot change to 'x'".toUTF8) == .ok none)
+    "showFile? spoof cannot change returns none"
+  let spRepo := joinStr root "spoof-dirty"
+  expectOk "init spoof-dirty" (← init spRepo false (some mainBr))
+  writeBytes (joinStr spRepo "already exists.txt") "1".toUTF8
+  expectOk "add spoof-dirty 1" (← add spRepo #[] true)
+  let spOne ← expectOk "commit spoof-dirty 1" (← commit spRepo (mkIdent "s1"))
+  writeBytes (joinStr spRepo "already exists.txt") "2".toUTF8
+  expectOk "add spoof-dirty 2" (← add spRepo #[] true)
+  discard <| expectOk "commit spoof-dirty 2" (← commit spRepo (mkIdent "s2"))
+  writeBytes (joinStr spRepo "already exists.txt") "dirty".toUTF8
+  expectErr "switch dirty file named already exists.txt" .dirtyWorktree
+    (← switch spRepo (.detach spOne.hex) false)
+  let glRepo := joinStr root "gitlink-repo"
+  expectOk "init gitlink" (← init glRepo false (some mainBr))
+  let missingOid := String.ofList (List.replicate 40 '1')
+  discard <| runRawGit glRepo #["update-index", "--add", "--cacheinfo", s!"160000,{missingOid},submod"]
+  let glCid ← expectOk "commit gitlink" (← commit glRepo (mkIdent "gitlink"))
+  check ((← showFile? glRepo glCid.hex "submod".toUTF8) == .ok none)
+    "showFile? on gitlink absent from object store returns none"
+  -- Non-commit tree and blob OIDs map to .notFound.
+  let treeHex := (← decodeUtf8 "tree oid" (trimLf (← runRawGit swRepo #["rev-parse", s!"{swOne.hex}^" ++ "{tree}"])) )
+  let blobHex := (← decodeUtf8 "blob oid" (trimLf (← runRawGit swRepo #["rev-parse", s!"{swOne.hex}:p"])) )
+  expectErr "revParseCommit tree" .notFound (← revParseCommit swRepo treeHex)
+  expectErr "revParseCommit blob" .notFound (← revParseCommit swRepo blobHex)
+  expectErr "switch detach tree" .notFound (← switch swRepo (.detach treeHex))
+  expectErr "switch detach blob" .notFound (← switch swRepo (.detach blobHex))
+  expectErr "diffNameStatus tree" .notFound (← diffNameStatus swRepo treeHex)
+  -- Unborn orphan behavior, reset on non-bare commonDir, worktreeAdd edge cases, empty dir and .git add.
+  let unbEmpty := joinStr root "unborn-empty"
+  let unbEmptyCd := defaultCd unbEmpty false
+  expectOk "init unborn empty" (← init unbEmpty false (some mainBr))
+  let unbWt := joinStr root "unborn-empty-wt"
+  let unbWtOpts : WorktreeAddOptions := { path := unbWt, newBranch? := some ⟨"side"⟩ }
+  let wUe ← snapshotWorld #[unbEmptyCd] #[unbWt]
+  let (resUe, _) ← stepObserved "worktreeAdd -b on empty unborn repo" #[unbEmptyCd] #[unbWt] wUe
+    (worktreeAdd unbEmpty unbWtOpts) (.worktreeAdd unbEmpty unbWtOpts {}) Outcome.unit
+  expectOk "worktreeAdd -b on empty unborn repo" resUe
+  expectOk "unborn setup switch main" (← switch swRepo (.branch mainBr))
+  discard <| runRawGit swRepo #["switch", "--orphan", "unborn-branch"]
+  let wOrph ← snapshotWorld #[swCd] #[]
+  let badOrphWt : WorktreeAddOptions := { path := joinStr root "orph-wt", newBranch? := some ⟨"newunb"⟩ }
+  let (resOrph, _) ← stepObserved "worktreeAdd -b on orphan with existing branches" #[swCd] #[] wOrph
+    (worktreeAdd swRepo badOrphWt) (.worktreeAdd swRepo badOrphWt {}) Outcome.unit
+  expectErr "worktreeAdd -b on orphan with existing branches" .notFound resOrph
+  let (resUnbReset, _) ← stepObserved "unborn switch -C existing branch" #[swCd] #[] wOrph
+    (switch swRepo (.create mainBr none true) false)
+    (.switch swRepo (.create mainBr none true) false {}) Outcome.unit
+  expectOk "unborn switch -C existing branch" resUnbReset
+  expectOk "restore swRepo after unborn switch -C" (← reset swRepo .hard swTwo.hex)
+  let wAfterRestore ← snapshotWorld #[swCd] #[]
+  let (resDualSw, _) ← stepObserved "switch -c existing with missing startPoint" #[swCd] #[] wAfterRestore
+    (switch swRepo (.create mainBr (some "no-such-ref") false) false)
+    (.switch swRepo (.create mainBr (some "no-such-ref") false) false {}) Outcome.unit
+  expectErr "switch -c existing with missing startPoint" .notFound resDualSw
+  let dotGitWt := joinStr root "dotgit-wt"
+  let wSw ← snapshotWorld #[swCd] #[dotGitWt, spoofFileOne]
+  let dotGitOpts : WorktreeAddOptions := { path := dotGitWt, detach := true }
+  let (resDgWt, wSw) ← stepObserved "worktreeAdd from .git commonDir" #[swCd] #[dotGitWt, spoofFileOne] wSw
+    (worktreeAdd swCd dotGitOpts) (.worktreeAdd swCd dotGitOpts {}) Outcome.unit
+  expectOk "worktreeAdd from .git commonDir" resDgWt
+  let badFileAnc : WorktreeAddOptions := { path := joinStr spoofFileOne "sub", detach := true }
+  let (resAnc, wSw) ← stepObserved "worktreeAdd under plain file" #[swCd] #[dotGitWt, spoofFileOne] wSw
+    (worktreeAdd swRepo badFileAnc) (.worktreeAdd swRepo badFileAnc {}) Outcome.unit
+  expectErr "worktreeAdd under plain file" .alreadyExists resAnc
+  let badWtFile : WorktreeAddOptions := { path := joinStr swRepo "p", detach := true }
+  let (resWtf, _) ← stepObserved "worktreeAdd on worktree file" #[swCd] #[dotGitWt, spoofFileOne] wSw
+    (worktreeAdd swRepo badWtFile) (.worktreeAdd swRepo badWtFile {}) Outcome.unit
+  expectErr "worktreeAdd on worktree file" .alreadyExists resWtf
+  -- Prunable linked worktree removed without force.
+  writeBytes (joinStr dotGitWt "staged.txt") "s".toUTF8
+  expectOk "stage in soon-pruned wt" (← add dotGitWt #["staged.txt".toUTF8] false)
+  discard <| LeanSwe.Io.TempDir.removeTree dotGitWt
+  let wPrune ← snapshotWorld #[swCd] #[]
+  let (resPrune, _) ← stepObserved "worktreeRemove prunable unforced" #[swCd] #[] wPrune
+    (worktreeRemove swRepo dotGitWt false) (.worktreeRemove swRepo dotGitWt false {}) Outcome.unit
+  expectOk "worktreeRemove prunable unforced" resPrune
+  -- Non-bare commonDir reset semantics: soft and mixed succeed, hard fails with .notARepo.
+  let wRst ← snapshotWorld #[swCd] #[]
+  let (resDgSoft, wRst) ← stepObserved ".git reset soft" #[swCd] #[] wRst
+    (reset swCd .soft swOne.hex) (.reset swCd .soft swOne.hex {}) Outcome.unit
+  expectOk ".git reset soft" resDgSoft
+  let (resDgMix, wRst) ← stepObserved ".git reset mixed" #[swCd] #[] wRst
+    (reset swCd .mixed swTwo.hex) (.reset swCd .mixed swTwo.hex {}) Outcome.unit
+  expectOk ".git reset mixed" resDgMix
+  let (resDgHard, _) ← stepObserved ".git reset hard" #[swCd] #[] wRst
+    (reset swCd .hard swOne.hex) (.reset swCd .hard swOne.hex {}) Outcome.unit
+  expectErr ".git reset hard" .notARepo resDgHard
+  -- Empty directory and .git path handling in add, plus discovery under missing/file/.git/objects.
+  makeDir (joinStr swRepo "empty-sub")
+  let linkCheck := joinStr root "link-check"
+  expectOk "add link-check wt" (← worktreeAdd swRepo { path := linkCheck, detach := true })
+  let wAdd ← snapshotWorld #[swCd] #[spoofFileOne]
+  for (lbl, dir, pathArg, wantOk) in #[
+      ("add empty dir", swRepo, "empty-sub".toUTF8, true),
+      ("add .git", swRepo, ".git".toUTF8, true),
+      ("add .git/HEAD main", swRepo, ".git/HEAD".toUTF8, true),
+      ("add .git/HEAD linked", linkCheck, ".git/HEAD".toUTF8, false)] do
+    let (res, _) ← stepObserved lbl #[swCd] #[spoofFileOne] wAdd
+      (add dir #[pathArg] false) (.add dir #[pathArg] false {}) Outcome.unit
+    if wantOk then expectOk lbl res else expectErr lbl .notFound res
+  for (lbl, p, wantRepo, wantErr?) in #[
+      ("discover missing subdir", joinStr swRepo "absent-dir", false, some GitError.notFound),
+      ("discover wt file child", joinStr swRepo "p/child", false, some .notARepo),
+      ("discover plain file child", joinStr spoofFileOne "child", false, some .notARepo),
+      ("discover .git/objects", joinStr swCd "objects", true, some .notARepo)] do
+    let (resIs, _) ← stepObserved s!"{lbl} isRepo" #[swCd] #[spoofFileOne] wAdd
+      (isRepo p) (.isRepo p {}) Outcome.bool
+    check (resIs == .ok wantRepo) s!"{lbl}: got {repr resIs}"
+    if let some we := wantErr? then
+      let (resRr, _) ← stepObserved s!"{lbl} repoRoot" #[swCd] #[spoofFileOne] wAdd
+        (repoRoot p) (.repoRoot p {}) Outcome.bytes
+      expectErr s!"{lbl} repoRoot" we resRr
+  -- Init edge cases: file ancestor, worktree file, linked worktree re-init, non-empty directory, and .git bare conversion.
+  expectErr "init under plain file" .alreadyExists (← init (joinStr spoofFileOne "sub"))
+  expectErr "init on wt file" .alreadyExists (← init (joinStr swRepo "p"))
+  let (resReinitLink, _) ← stepObserved "reinit linked worktree" #[swCd] #[spoofFileOne] wAdd
+    (init linkCheck false none) (.init linkCheck false none {}) Outcome.unit
+  expectOk "reinit linked worktree" resReinitLink
+  let neInit := joinStr root "init-nonempty"
+  let neCd := defaultCd neInit false
+  writeBytes (joinStr neInit "preexisting.txt") "hello".toUTF8
+  let wNe ← snapshotWorld #[neCd] #[neInit]
+  let (resNe, _) ← stepObserved "init non-empty dir" #[neCd] #[neInit] wNe
+    (init neInit false (some mainBr)) (.init neInit false (some mainBr) {}) Outcome.unit
+  expectOk "init non-empty dir" resNe
+  let convRepo := joinStr root "conv-bare"
+  let convCd := defaultCd convRepo false
+  expectOk "init convRepo" (← init convRepo false (some mainBr))
+  let wConv ← snapshotWorld #[convCd] #[]
+  let (resConv, _) ← stepObserved "init --bare on non-bare .git" #[convCd] #[] wConv
+    (init convCd true none) (.init convCd true none {}) Outcome.unit
+  expectOk "init --bare on non-bare .git" resConv
+  -- Direct bare-repo branch force-update, unforced worktreeAdd, and HEAD branch deletion.
+  let bareOps := joinStr root "bare-ops"
+  discard <| runRawGit root #["clone", "--bare", ← toPathStr swRepo, ← toPathStr bareOps]
+  let bareWt := joinStr root "bare-ops-wt"
+  let bareCds := #[bareOps]
+  let wBare ← snapshotWorld bareCds #[bareWt]
+  let bareObj := joinStr bareOps "objects"
+  let (resBareObj, _) ← stepObserved "bare/objects isRepo" bareCds #[bareWt] wBare
+    (isRepo bareObj) (.isRepo bareObj {}) Outcome.bool
+  check (resBareObj == .ok true) "bare/objects is a repo"
+  let bareWtOpts : WorktreeAddOptions := { path := bareWt, target? := some mainBr.raw }
+  let (resBwt, wBare) ← stepObserved "bare worktreeAdd HEAD branch unforced" bareCds #[bareWt] wBare
+    (worktreeAdd bareOps bareWtOpts) (.worktreeAdd bareOps bareWtOpts {}) Outcome.unit
+  expectOk "bare worktreeAdd HEAD branch unforced" resBwt
+  let (_, wBare) ← stepObserved "remove bare worktree" bareCds #[bareWt] wBare
+    (worktreeRemove bareOps bareWt true) (.worktreeRemove bareOps bareWt true {}) Outcome.unit
+  let (resBforce, wBare) ← stepObserved "bare createBranch -f HEAD" bareCds #[] wBare
+    (createBranch bareOps mainBr (some swOne.hex) true)
+    (.createBranch bareOps mainBr (some swOne.hex) true {}) Outcome.unit
+  expectOk "bare createBranch -f HEAD" resBforce
+  let (resBdel, wBare) ← stepObserved "bare deleteBranch HEAD" bareCds #[] wBare
+    (deleteBranch bareOps mainBr false) (.deleteBranch bareOps mainBr false {}) Outcome.unit
+  expectOk "bare deleteBranch HEAD" resBdel
+  check ((← headState bareOps) == .ok (.attached mainBr none)) "bare HEAD becomes unborn after deletion"
+  check (wBare.repos.get? bareOps |>.isSome) "bare repo remains tracked"
+  -- Model checks: CommitNode metadata mismatch rejected and withWorktree ok-body + cleanup throw arm.
+  let some swState := wSw.repos.get? swCd | fail "swState missing"
+  let some origNode := swState.commits.get? swOne | fail "swOne missing"
+  let badNode := { origNode with message := "tampered" }
+  let badWorld := { wSw with repos := wSw.repos.insert swCd { swState with commits := swState.commits.insert swOne badNode } }
+  check (!step {} wSw badWorld ((.revParseCommit swRepo "HEAD" {}) : StdOp) ((.commit (.ok swTwo)) : StdOut))
+    "worldEq distinguishes CommitNode metadata"
+
 private def runDirectedTail (root repo mainCd nonEmptyDir binRel : ByteArray) (mainBr : RefName)
-    (c1 c2 : CommitId) (w : WorldState) : IO Unit := do
+    (c1 c2 : CommitId) (cds others : Array ByteArray) (w0 : WorldState) : IO Unit := do
+  let mut w := w0
   let withWtPath := joinStr root "scoped-wt"
   let scopedOpts : WorktreeAddOptions := { path := withWtPath, detach := true, target? := some c2.hex }
   let callsRef ← IO.mkRef 0
   let badScoped : WorktreeAddOptions := { path := nonEmptyDir, detach := true }
-  let rFailScoped ← withWorktree repo badScoped {} fun _ => do
+  let resFailScoped ← withWorktree repo badScoped {} fun _ => do
     callsRef.modify (· + 1)
     pure "never"
-  expectErr "withWorktree failed add" .alreadyExists rFailScoped
+  expectErr "withWorktree failed add" .alreadyExists resFailScoped
+  let wAfterFail ← snapshotWorld cds others
   let failTrace : WithWorktreeTrace String String := {
     calls := ← callsRef.get, path? := none, pre? := none, post := w, result? := none
   }
-  checkStep "withWorktree failed add" w w (.withWorktree repo badScoped {} {} failTrace)
+  checkStep "withWorktree failed add" w wAfterFail (.withWorktree repo badScoped {} {} failTrace)
     (.withWorktree (.err .alreadyExists))
   let preRef ← IO.mkRef (none : Option WorldState)
   let postRef ← IO.mkRef w
-  let rOkScoped ← withWorktree repo scopedOpts {} fun p => do
+  let resOkScoped ← withWorktree repo scopedOpts {} fun p => do
     callsRef.modify (· + 1)
     check (p == withWtPath) "withWorktree passes exact path"
-    let wPre := modelWithWorktreeAdd w mainCd repo scopedOpts
-    preRef.set (some wPre)
+    check (← isDirOnDisk p) "withWorktree creates worktree directory before callback"
+    preRef.set (some (← snapshotWorld cds others))
     writeBytes (joinStr p "scratch.txt") "tmp".toUTF8
-    postRef.set (updateWt wPre mainCd withWtPath fun wt => {
-      wt with files := wt.files.insert "scratch.txt".toUTF8 "tmp".toUTF8
-    })
+    postRef.set (← snapshotWorld cds others)
     pure "done"
-  check (rOkScoped == .ok "done") "withWorktree ok value"
+  check (resOkScoped == .ok "done") "withWorktree ok value"
+  check (!(← pathExistsOnDisk withWtPath)) "withWorktree removes worktree directory after ok return"
+  let wAfterOk ← snapshotWorld cds others
   let okTrace : WithWorktreeTrace String String := {
     calls := ← callsRef.get
     path? := some withWtPath
@@ -507,21 +1056,30 @@ private def runDirectedTail (root repo mainCd nonEmptyDir binRel : ByteArray) (m
     post := ← postRef.get
     result? := some (.ok "done")
   }
-  checkStep "withWorktree ok" w w (.withWorktree repo scopedOpts {} {} okTrace)
+  checkStep "withWorktree ok" w wAfterOk (.withWorktree repo scopedOpts {} {} okTrace)
     (.withWorktree (.ok "done"))
+  check (step {} w wAfterOk (.withWorktree repo scopedOpts {} { hostFailure := true } okTrace)
+      (.withWorktree (.threw "cleanup-io")))
+    "withWorktree accepts ok callback with cleanup throw when hostFailure is true"
+  check (!step {} w wAfterOk (.withWorktree repo scopedOpts {} {} okTrace)
+      (.withWorktree (.threw "cleanup-io")))
+    "withWorktree rejects ok callback with cleanup throw when hostFailure is false"
   callsRef.set 0
   preRef.set none
   let caughtMsg ←
     try
       let _ : Except GitError String ← withWorktree repo scopedOpts {} fun p => do
         callsRef.modify (· + 1)
-        let wPre := modelWithWorktreeAdd w mainCd repo scopedOpts
-        preRef.set (some wPre)
-        postRef.set wPre
-        throw (IO.userError s!"boom:{(← toPathStr p)}")
+        check (← isDirOnDisk p) "withWorktree creates directory before throwing callback"
+        let snap ← snapshotWorld cds others
+        preRef.set (some snap)
+        postRef.set snap
+        throw (IO.userError s!"boom:{← toPathStr p}")
       fail "withWorktree must rethrow"
     catch e => pure e.toString
-  check (caughtMsg == s!"boom:{(← toPathStr withWtPath)}") "withWorktree preserves IO.Error"
+  check (caughtMsg == s!"boom:{← toPathStr withWtPath}") "withWorktree preserves IO.Error"
+  check (!(← pathExistsOnDisk withWtPath)) "withWorktree removes directory after throwing callback"
+  let wAfterThrow ← snapshotWorld cds others
   let throwTrace : WithWorktreeTrace String String := {
     calls := ← callsRef.get
     path? := some withWtPath
@@ -529,51 +1087,64 @@ private def runDirectedTail (root repo mainCd nonEmptyDir binRel : ByteArray) (m
     post := ← postRef.get
     result? := some (.error caughtMsg)
   }
-  checkStep "withWorktree throw" w w (.withWorktree repo scopedOpts {} {} throwTrace)
+  checkStep "withWorktree throw" w wAfterThrow (.withWorktree repo scopedOpts {} {} throwTrace)
     (.withWorktree (.threw caughtMsg))
+  -- Callback both locks the worktree (forcing cleanup failure) and throws an IO.Error.
   callsRef.set 0
-  let rLockedCleanup ← withWorktree repo scopedOpts {} fun p => do
+  preRef.set none
+  let caughtLocked ←
+    try
+      let _ : Except GitError String ← withWorktree repo scopedOpts {} fun p => do
+        callsRef.modify (· + 1)
+        preRef.set (some (← snapshotWorld cds others))
+        discard <| runRawGit repo #["worktree", "lock", ← toPathStr p]
+        postRef.set (← snapshotWorld cds others)
+        throw (IO.userError "boom-locked")
+      fail "withWorktree must rethrow even when cleanup fails"
+    catch e => pure e.toString
+  check (caughtLocked == "boom-locked") "withWorktree preserves callback IO.Error over locked cleanup failure"
+  check (← isDirOnDisk withWtPath) "locked worktree remains on disk after failed cleanup"
+  let wAfterThrowLocked ← snapshotWorld cds others
+  let throwLockedTrace : WithWorktreeTrace String String := {
+    calls := ← callsRef.get
+    path? := some withWtPath
+    pre? := ← preRef.get
+    post := ← postRef.get
+    result? := some (.error caughtLocked)
+  }
+  checkStep "withWorktree throw + locked cleanup" w wAfterThrowLocked
+    (.withWorktree repo scopedOpts {} {} throwLockedTrace) (.withWorktree (.threw caughtLocked))
+  discard <| runRawGit repo #["worktree", "unlock", ← toPathStr withWtPath]
+  expectOk "cleanup unlocked scoped wt after throw" (← worktreeRemove repo withWtPath true)
+  w ← snapshotWorld cds others
+  callsRef.set 0
+  let resLockedCleanup ← withWorktree repo scopedOpts {} fun p => do
     callsRef.modify (· + 1)
-    let wPre := modelWithWorktreeAdd w mainCd repo scopedOpts
-    preRef.set (some wPre)
-    let _ ← runRawGit repo #["worktree", "lock", (← toPathStr p)]
-    postRef.set (updateWt wPre mainCd withWtPath fun wt => { wt with isLocked := true })
+    preRef.set (some (← snapshotWorld cds others))
+    discard <| runRawGit repo #["worktree", "lock", ← toPathStr p]
+    postRef.set (← snapshotWorld cds others)
     pure "clean-body"
-  expectErr "withWorktree locked cleanup" .branchInUse rLockedCleanup
-  let wStillLocked ← postRef.get
+  expectErr "withWorktree locked cleanup" .branchInUse resLockedCleanup
+  let wStillLocked ← snapshotWorld cds others
   let lockTrace : WithWorktreeTrace String String := {
     calls := ← callsRef.get
     path? := some withWtPath
     pre? := ← preRef.get
-    post := wStillLocked
+    post := ← postRef.get
     result? := some (.ok "clean-body")
   }
   checkStep "withWorktree locked cleanup" w wStillLocked
     (.withWorktree repo scopedOpts {} {} lockTrace) (.withWorktree (.err .branchInUse))
-  let _ ← runRawGit repo #["worktree", "unlock", (← toPathStr withWtPath)]
+  discard <| runRawGit repo #["worktree", "unlock", ← toPathStr withWtPath]
   expectOk "cleanup unlocked scoped wt" (← worktreeRemove repo withWtPath true)
-  let rTimeout ← revParseCommit repo "HEAD" { timeoutMs := some 0 }
-  expectErr "timeoutMs=0" .timedOut rTimeout
-  checkStep "timeoutMs=0 default env" w w (.revParseCommit repo "HEAD" { timeoutMs := some 0 })
-    (.commit rTimeout)
+  w ← snapshotWorld cds others
+  let (resTimeout, _) ← stepObserved "timeoutMs=0 default env" cds others w
+    (revParseCommit repo "HEAD" { timeoutMs := some 0 })
+    (.revParseCommit repo "HEAD" { timeoutMs := some 0 }) Outcome.commit
+  expectErr "timeoutMs=0" .timedOut resTimeout
   check (!step {} w w ((.revParseCommit repo "HEAD" { timeoutMs := some 0 }) : StdOp)
       ((.commit (.ok c2)) : StdOut))
     "model requires timedOut for timeoutMs=0"
-  let xdgDir := joinStr root "xdg"
-  let xdgRepo := joinStr root "xdg-repo"
-  writeBytes (joinStr xdgDir "git/ignore") "*.ign\n".toUTF8
-  expectOk "init xdgRepo" (← init xdgRepo false (some mainBr))
-  writeBytes (joinStr xdgRepo "sample.ign") "keep".toUTF8
-  let xdgEnv := Impl.buildGitEnv #[("XDG_CONFIG_HOME".toUTF8, xdgDir)] #[]
-  let xdgSpec := Impl.mkGitSpec
-    (Impl.repoArgs xdgRepo (#["status", "--porcelain=v1", "-z", "--no-renames", "-uall"].map String.toUTF8))
-    xdgEnv ByteArray.empty none (some 30000)
-  match ← LeanSwe.Io.Process.run xdgSpec with
-  | .error e => fail s!"xdg ignore probe error: {repr e}"
-  | .ok xdgRes =>
-    let entries := Impl.parsePorcelainStatusZ xdgRes.stdout |>.getD #[]
-    check (entries.contains { indexStatus := none, worktreeStatus := some .untracked, path := "sample.ign".toUTF8 })
-      "XDG_CONFIG_HOME/git/ignore is isolated"
   expectErr "add missing already exists" .notFound (← add repo #["already exists".toUTF8] false)
   expectErr "worktreeRemove missing already exists" .notFound
     (← worktreeRemove repo (joinStr root "already exists") false)
@@ -581,13 +1152,11 @@ private def runDirectedTail (root repo mainCd nonEmptyDir binRel : ByteArray) (m
   expectErr "diffNameStatus HEAD^!" .notFound (← diffNameStatus repo "HEAD^!")
   let spoofFile := joinStr repo "already exists.txt"
   writeBytes spoofFile "untracked".toUTF8
-  let wSpoof := updateWt w mainCd repo fun wt => {
-    wt with files := wt.files.insert "already exists.txt".toUTF8 "untracked".toUTF8
-  }
-  let rSpoofCommit ← commit repo (mkIdent "clean with spoof file")
-  expectErr "clean commit with already exists.txt" .nothingToCommit rSpoofCommit
-  checkStep "clean commit with already exists.txt" wSpoof wSpoof
-    (.commit repo (mkIdent "clean with spoof file") {}) (.commit rSpoofCommit)
+  let wSpoof ← snapshotWorld cds others
+  let (resSpoofCommit, _) ← stepObserved "clean commit with already exists.txt" cds others wSpoof
+    (commit repo (mkIdent "clean with spoof file"))
+    (.commit repo (mkIdent "clean with spoof file") {}) Outcome.commit
+  expectErr "clean commit with already exists.txt" .nothingToCommit resSpoofCommit
   unlinkFile spoofFile
   let cidFile := joinStr repo c1.hex
   writeBytes cidFile "ambiguous".toUTF8
@@ -599,30 +1168,51 @@ private def runDirectedTail (root repo mainCd nonEmptyDir binRel : ByteArray) (m
   makeDir subDir
   let subTargetRel := "sub-root-target.txt".toUTF8
   writeBytes (joinBytes repo subTargetRel) "s1".toUTF8
-  let wSub1 := updateWt w mainCd repo fun wt => {
-    wt with files := wt.files.insert subTargetRel "s1".toUTF8
-  }
-  expectOk "add from subdir with root-relative path" (← add subDir #[subTargetRel] false)
-  let wSub2 := modelWithAdd wSub1 mainCd repo #[subTargetRel]
-  checkStep "add from subdir" wSub1 wSub2 (.add subDir #[subTargetRel] false {}) (.unit (.ok ()))
-  let diffSubWt ← expectOk "diff worktree from subdir" (← diffNameStatus subDir c1.hex none #[subTargetRel])
-  check (diffSubWt == #[{ kind := .added, path := subTargetRel }])
+  let wSub1 ← snapshotWorld cds others
+  let (resSubAdd, wSub2) ← stepObserved "add from subdir" cds others wSub1
+    (add subDir #[subTargetRel] false) (.add subDir #[subTargetRel] false {}) Outcome.unit
+  expectOk "add from subdir with root-relative path" resSubAdd
+  let (resDiffSubWt, _) ← stepObserved "diff worktree from subdir" cds others wSub2
+    (diffNameStatus subDir c1.hex none #[subTargetRel])
+    (.diffNameStatus subDir c1.hex none #[subTargetRel] {}) Outcome.diff
+  check (resDiffSubWt == .ok #[{ kind := .added, path := subTargetRel }])
     "diff worktree from subdir uses root-relative path"
-  checkStep "diff worktree from subdir" wSub2 wSub2
-    (.diffNameStatus subDir c1.hex none #[subTargetRel] {}) (.diff (.ok diffSubWt))
-  let diffSubTwo ← expectOk "diff two revs from subdir"
-    (← diffNameStatus subDir c1.hex (some c2.hex) #["lit*.txt".toUTF8])
-  check (diffSubTwo == #[{ kind := .modified, path := "lit*.txt".toUTF8 }])
+  check ((← diffNameStatus subDir c1.hex (some c2.hex) #["lit*.txt".toUTF8]) ==
+    .ok #[{ kind := .modified, path := "lit*.txt".toUTF8 }])
     "diff two revs from subdir uses root-relative path"
   expectOk "reset hard cleanup subdir check" (← reset repo .hard c2.hex)
+  -- Tight output cap applies to direct payload commands and blob fetch, not internal helper calls or reset.
   let tight : GitOptions := { maxOutputBytes := some 4 }
-  let rCapRoot ← repoRoot repo tight
-  expectErr "tight cap repoRoot" .outputTooLarge rCapRoot
-  checkStep "tight cap repoRoot" w w (.repoRoot repo tight) (.bytes rCapRoot) { outputLimitHit := true }
+  w ← snapshotWorld cds others
+  let (resCapRoot, _) ← stepObserved "tight cap repoRoot" cds others w
+    (repoRoot repo tight) (.repoRoot repo tight) Outcome.bytes { outputLimitHit := true }
+  expectErr "tight cap repoRoot" .outputTooLarge resCapRoot
+  expectErr "tight cap commonDir" .outputTooLarge (← commonDir repo tight)
   expectErr "tight cap revParse" .outputTooLarge (← revParseCommit repo "HEAD" tight)
-  expectErr "tight cap showFile?" .outputTooLarge (← showFile? repo c1.hex binRel tight)
+  expectErr "tight cap showFile? large blob" .outputTooLarge (← showFile? repo c1.hex binRel tight)
+  check ((← showFile? repo c1.hex "a.txt".toUTF8 tight) == .ok (some "a1".toUTF8))
+    "tight cap showFile? allows blob within cap despite 5-byte type probe"
+  check ((← showFile? repo c1.hex "absent.txt".toUTF8 tight) == .ok none)
+    "tight cap showFile? allows missing path"
+  let tightRel := "tight.txt".toUTF8
+  writeBytes (joinBytes repo tightRel) "ok".toUTF8
+  let wTight ← snapshotWorld cds others
+  let (resTightAdd, wTight) ← stepObserved "tight cap add explicit" cds others wTight
+    (add repo #[tightRel] false tight) (.add repo #[tightRel] false tight) Outcome.unit
+  expectOk "tight cap add explicit" resTightAdd
+  let (resTightCommit, wTight) ← stepObserved "tight cap commit" cds others wTight
+    (commit repo (mkIdent "tight commit") tight) (.commit repo (mkIdent "tight commit") tight) Outcome.commit
+  discard <| expectOk "tight cap commit" resTightCommit
+  let (resTightMix, wTight) ← stepObserved "tight cap reset mixed" cds others wTight
+    (reset repo .mixed c2.hex tight) (.reset repo .mixed c2.hex tight) Outcome.unit
+  expectOk "tight cap reset mixed" resTightMix
+  let (resTightHard, _) ← stepObserved "tight cap reset hard" cds others wTight
+    (reset repo .hard c2.hex tight) (.reset repo .hard c2.hex tight) Outcome.unit
+  expectOk "tight cap reset hard" resTightHard
+  unlinkFile (joinBytes repo tightRel)
+  check (mainCd == defaultCd repo false) "main commonDir unchanged"
   let bareClone := joinStr root "bare-clone"
-  let _ ← runRawGit root #["clone", "--bare", (← toPathStr repo), (← toPathStr bareClone)]
+  discard <| runRawGit root #["clone", "--bare", ← toPathStr repo, ← toPathStr bareClone]
   check ((← diffNameStatus bareClone c1.hex (some c2.hex)).isOk) "bare diff revA revB ok"
   check ((← diffNameStatus bareClone c1.hex (some c2.hex) #["lit*.txt".toUTF8]) ==
     .ok #[{ kind := .modified, path := "lit*.txt".toUTF8 }]) "bare diff revA revB with paths ok"
@@ -632,95 +1222,246 @@ private def runDirectedTail (root repo mainCd nonEmptyDir binRel : ByteArray) (m
   expectErr "bare reset hard" .notARepo (← reset bareClone .hard c1.hex)
   expectOk "bare reset soft" (← reset bareClone .soft c1.hex)
   runDirectedDag root mainBr
+  runDirectedEdgeCases root mainBr
+
+private def runDirectedBranches (root repo mainCd emptyDir nonEmptyDir regFile litA spaceRel
+    binRel : ByteArray) (mainBr : RefName) (c1 c2 : CommitId) (cds others : Array ByteArray)
+    (w0 : WorldState) : IO Unit := do
+  let mut w := w0
+  let featBr : RefName := ⟨"feat/topic"⟩
+  let (resCb, wNext) ← stepObserved "createBranch feat" cds others w
+    (createBranch repo featBr (some c1.hex) false)
+    (.createBranch repo featBr (some c1.hex) false {}) Outcome.unit
+  expectOk "createBranch feat" resCb
+  w := wNext
+  -- Hierarchical branch ref-prefix collisions (both descendant and ancestor).
+  for colBr in #[({ raw := "main/sub" } : RefName), { raw := "feat" }] do
+    let (resColCb, _) ← stepObserved s!"createBranch collision {colBr.raw}" cds others w
+      (createBranch repo colBr none false)
+      (.createBranch repo colBr none false {}) Outcome.unit
+    expectErr s!"createBranch collision {colBr.raw}" .alreadyExists resColCb
+    let (resColSw, _) ← stepObserved s!"switch create collision {colBr.raw}" cds others w
+      (switch repo (.create colBr none false))
+      (.switch repo (.create colBr none false) false {}) Outcome.unit
+    expectErr s!"switch create collision {colBr.raw}" .alreadyExists resColSw
+    let colWtOpts : WorktreeAddOptions := { path := joinStr root s!"wt-col-{colBr.raw.replace "/" "-"}", newBranch? := some colBr }
+    let (resColWt, _) ← stepObserved s!"worktreeAdd collision {colBr.raw}" cds others w
+      (worktreeAdd repo colWtOpts) (.worktreeAdd repo colWtOpts {}) Outcome.unit
+    expectErr s!"worktreeAdd collision {colBr.raw}" .alreadyExists resColWt
+  expectErr "createBranch dup" .alreadyExists (← createBranch repo featBr (some c2.hex) false)
+  let (resDupMiss, _) ← stepObserved "createBranch dup missing startPoint" cds others w
+    (createBranch repo featBr (some "no-such-start") false)
+    (.createBranch repo featBr (some "no-such-start") false {}) Outcome.unit
+  expectErr "createBranch dup missing startPoint" .alreadyExists resDupMiss
+  expectErr "createBranch force checked-out" .branchInUse (← createBranch repo mainBr (some c1.hex) true)
+  let (resCbForce, wNext) ← stepObserved "createBranch force" cds others w
+    (createBranch repo featBr (some c2.hex) true)
+    (.createBranch repo featBr (some c2.hex) true {}) Outcome.unit
+  expectOk "createBranch force" resCbForce
+  w := wNext
+  expectErr "deleteBranch checked-out" .branchInUse (← deleteBranch repo mainBr true)
+  expectErr "deleteBranch missing" .notFound (← deleteBranch repo ⟨"absent"⟩ false)
+  let (resSwFeat, wNext) ← stepObserved "switch feat" cds others w
+    (switch repo (.branch featBr)) (.switch repo (.branch featBr) false {}) Outcome.unit
+  expectOk "switch feat" resSwFeat
+  w := wNext
+  writeBytes (joinBytes repo litA) "feat-val".toUTF8
+  w ← snapshotWorld cds others
+  let (_, wNext) ← stepObserved "add feat" cds others w
+    (add repo #[litA] false) (.add repo #[litA] false {}) Outcome.unit
+  w := wNext
+  let (resFeatCid, wNext) ← stepObserved "commit feat" cds others w
+    (commit repo (mkIdent "feat")) (.commit repo (mkIdent "feat") {}) Outcome.commit
+  let cFeat ← expectOk "commit feat" resFeatCid
+  w := wNext
+  writeBytes (joinBytes repo litA) "dirty-val".toUTF8
+  w ← snapshotWorld cds others
+  let (swDirty, _) ← stepObserved "switch dirty tracked" cds others w
+    (switch repo (.branch mainBr) false) (.switch repo (.branch mainBr) false {}) Outcome.unit
+  expectErr "switch dirty tracked" .dirtyWorktree swDirty
+  let (resSwForce, wNext) ← stepObserved "switch force main" cds others w
+    (switch repo (.branch mainBr) true) (.switch repo (.branch mainBr) true {}) Outcome.unit
+  expectOk "switch force main" resSwForce
+  w := wNext
+  expectErr "deleteBranch unmerged" .dirtyWorktree (← deleteBranch repo featBr false)
+  check ((← isAncestor repo c1 cFeat) == .ok true) "isAncestor c1 cFeat"
+  check ((← isAncestor repo cFeat c1) == .ok false) "isAncestor cFeat c1"
+  check ((← isAncestor repo c1 c1) == .ok true) "isAncestor reflexive"
+  let deadCid : CommitId := { hex := String.ofList (List.replicate 36 '0') ++ "dead" }
+  expectErr "isAncestor missing" .notFound (← isAncestor repo deadCid c1)
+  expectErr "mergeBase missing" .notFound (← mergeBase? repo deadCid c1)
+  check ((← mergeBase? repo c2 cFeat) == .ok (some c2)) "mergeBase c2 cFeat"
+  let wtPath := joinStr root "linked-wt"
+  let wtOpts : WorktreeAddOptions := { path := wtPath, target? := some featBr.raw }
+  let (resWtAdd, wNext) ← stepObserved "worktreeAdd feat" cds others w
+    (worktreeAdd repo wtOpts) (.worktreeAdd repo wtOpts {}) Outcome.unit
+  expectOk "worktreeAdd feat" resWtAdd
+  w := wNext
+  check ((← commonDir wtPath) == .ok mainCd) "linked worktree commonDir"
+  check ((← repoRoot wtPath) == .ok wtPath) "linked worktree repoRoot"
+  expectErr "switch branch in use" .branchInUse (← switch repo (.branch featBr))
+  let (resInUseMiss, _) ← stepObserved "switch -C in-use with missing startPoint" cds others w
+    (switch repo (.create featBr (some "no-such-ref") true) false)
+    (.switch repo (.create featBr (some "no-such-ref") true) false {}) Outcome.unit
+  expectErr "switch -C in-use with missing startPoint" .notFound resInUseMiss
+  let (resWtDupMiss, _) ← stepObserved "worktreeAdd -b dup with missing target" cds others w
+    (worktreeAdd repo { path := joinStr root "wt-dup-miss", newBranch? := some featBr, target? := some "no-such-ref" })
+    (.worktreeAdd repo { path := joinStr root "wt-dup-miss", newBranch? := some featBr, target? := some "no-such-ref" } {})
+    Outcome.unit
+  expectErr "worktreeAdd -b dup with missing target" .notFound resWtDupMiss
+  expectErr "worktreeAdd branch in use" .branchInUse
+    (← worktreeAdd repo { path := joinStr root "wt-dup", target? := some featBr.raw })
+  expectErr "worktreeAdd dup branch" .alreadyExists
+    (← worktreeAdd repo { path := joinStr root "wt-dup", newBranch? := some featBr })
+  expectErr "worktreeAdd nonempty" .alreadyExists
+    (← worktreeAdd repo { path := nonEmptyDir, detach := true })
+  expectErr "worktreeAdd file" .alreadyExists
+    (← worktreeAdd repo { path := regFile, detach := true })
+  let wtEmptyOpts : WorktreeAddOptions := { path := emptyDir, detach := true, target? := some c1.hex }
+  let (resWtEmpty, wNext) ← stepObserved "worktreeAdd empty dir" cds others w
+    (worktreeAdd repo wtEmptyOpts) (.worktreeAdd repo wtEmptyOpts {}) Outcome.unit
+  expectOk "worktreeAdd empty dir" resWtEmpty
+  w := wNext
+  let (resWtEmptyRm, _) ← stepObserved "worktreeRemove empty dir" cds others w
+    (worktreeRemove repo emptyDir false) (.worktreeRemove repo emptyDir false {}) Outcome.unit
+  expectOk "worktreeRemove empty dir" resWtEmptyRm
+  writeBytes (joinStr wtPath "dirty.txt") "u".toUTF8
+  expectErr "worktreeRemove dirty" .dirtyWorktree (← worktreeRemove repo wtPath false)
+  discard <| runRawGit repo #["worktree", "lock", "--reason", "hold", ← toPathStr wtPath]
+  w ← snapshotWorld cds others
+  discard <| stepObserved "listWorktrees locked" cds others w
+    (listWorktrees repo) (.listWorktrees repo {}) Outcome.worktrees
+  expectErr "worktreeRemove locked single force" .branchInUse (← worktreeRemove repo wtPath true)
+  expectErr "worktreeRemove main" .branchInUse (← worktreeRemove repo repo true)
+  expectErr "worktreeRemove missing" .notFound (← worktreeRemove repo (joinStr root "no-wt") false)
+  discard <| runRawGit repo #["worktree", "unlock", ← toPathStr wtPath]
+  w ← snapshotWorld cds others
+  let (resWtRmForce, wNext) ← stepObserved "worktreeRemove force" cds others w
+    (worktreeRemove repo wtPath true) (.worktreeRemove repo wtPath true {}) Outcome.unit
+  expectOk "worktreeRemove force" resWtRmForce
+  w := wNext
+  let (resDelForce, wNext) ← stepObserved "deleteBranch force unmerged" cds others w
+    (deleteBranch repo featBr true) (.deleteBranch repo featBr true {}) Outcome.unit
+  expectOk "deleteBranch force unmerged" resDelForce
+  w := wNext
+  let resetBr : RefName := ⟨"reset-br"⟩
+  let (swUntracked, _) ← stepObserved "switch create untracked clobber" cds others w
+    (switch repo (.create resetBr (some c1.hex) false) false)
+    (.switch repo (.create resetBr (some c1.hex) false) false {}) Outcome.unit
+  expectErr "switch create untracked clobber" .dirtyWorktree swUntracked
+  unlinkFile (joinBytes repo spaceRel)
+  w ← snapshotWorld cds others
+  let (resSwCreate, wNext) ← stepObserved "switch create" cds others w
+    (switch repo (.create resetBr (some c1.hex) false))
+    (.switch repo (.create resetBr (some c1.hex) false) false {}) Outcome.unit
+  expectOk "switch create" resSwCreate
+  w := wNext
+  expectErr "switch create dup" .alreadyExists (← switch repo (.create resetBr (some c2.hex) false))
+  let (resSwReset, wNext) ← stepObserved "switch create reset" cds others w
+    (switch repo (.create resetBr (some c2.hex) true))
+    (.switch repo (.create resetBr (some c2.hex) true) false {}) Outcome.unit
+  expectOk "switch create reset" resSwReset
+  w := wNext
+  let (resSwDet, wNext) ← stepObserved "switch detach" cds others w
+    (switch repo (.detach c1.hex)) (.switch repo (.detach c1.hex) false {}) Outcome.unit
+  expectOk "switch detach" resSwDet
+  w := wNext
+  check ((← headState repo) == .ok (.detached c1)) "detached headState"
+  let (resSwMain, wNext) ← stepObserved "switch main" cds others w
+    (switch repo (.branch mainBr)) (.switch repo (.branch mainBr) false {}) Outcome.unit
+  expectOk "switch main" resSwMain
+  w := wNext
+  let (resDelMerged, wNext) ← stepObserved "deleteBranch merged" cds others w
+    (deleteBranch repo resetBr false) (.deleteBranch repo resetBr false {}) Outcome.unit
+  expectOk "deleteBranch merged" resDelMerged
+  w := wNext
+  runDirectedTail root repo mainCd nonEmptyDir binRel mainBr c1 c2 cds others w
 
 private def runDirected (root : ByteArray) : IO Unit := do
-  checkEnvSanitization
+  let mainBr : RefName := ⟨"main"⟩
+  checkEnvSanitizationSubprocess root mainBr
   let repo := joinStr root "main-repo"
   let bare := joinStr root "bare-repo"
   let defRepo := joinStr root "default-branch-repo"
+  let mainCd := defaultCd repo false
+  let defCd := defaultCd defRepo false
   let emptyDir := joinStr root "empty-dir"
   let nonEmptyDir := joinStr root "nonempty-dir"
   let regFile := joinStr root "plain.txt"
   let missing := joinStr root "does-not-exist"
+  let cds := #[mainCd, bare, defCd]
+  let others := #[emptyDir, nonEmptyDir, regFile, missing]
   makeDir emptyDir
   makeDir nonEmptyDir
   writeBytes (joinStr nonEmptyDir "keep") "x".toUTF8
   writeBytes regFile "hello".toUTF8
-  let mut w : WorldState := {
-    otherPaths := ({} : Std.HashMap ByteArray PathKind)
-      |>.insert emptyDir .emptyDir
-      |>.insert nonEmptyDir .nonEmptyDir
-      |>.insert regFile .file
-  }
-  let rInitFile ← init regFile
-  expectErr "init on file" .alreadyExists rInitFile
-  checkStep "init on file" w w (.init regFile false none {}) (.unit rInitFile)
-  let mainBr : RefName := ⟨"main"⟩
-  expectOk "init main" (← init repo false (some mainBr))
-  let w1 := modelWithInit w repo false mainBr
-  checkStep "init main" w w1 (.init repo false (some mainBr) {}) (.unit (.ok ()))
+  let mut w ← snapshotWorld cds others
+  let (resInitFile, w1) ← stepObserved "init on file" cds others w
+    (init regFile) (.init regFile false none {}) Outcome.unit
+  expectErr "init on file" .alreadyExists resInitFile
   w := w1
-  expectOk "reinit main" (← init repo false (some mainBr))
-  checkStep "reinit main" w w (.init repo false (some mainBr) {}) (.unit (.ok ()))
-  expectOk "init bare" (← init bare true (some mainBr))
-  let w2 := modelWithInit w bare true mainBr
-  checkStep "init bare" w w2 (.init bare true (some mainBr) {}) (.unit (.ok ()))
+  let (resInitMain, w2) ← stepObserved "init main" cds others w
+    (init repo false (some mainBr)) (.init repo false (some mainBr) {}) Outcome.unit
+  expectOk "init main" resInitMain
   w := w2
-  expectOk "init default branch" (← init defRepo false none)
-  let defHead ← expectOk "default branch headState" (← headState defRepo)
-  let defBr ← match defHead with
-    | .attached br none => pure br
-    | other => fail s!"expected unborn attached default branch, got {repr other}"
-  let w3 := modelWithInit w defRepo false defBr
-  checkStep "init default branch" w w3 (.init defRepo false none {}) (.unit (.ok ()))
+  let (resReinitMain, w3) ← stepObserved "reinit main" cds others w
+    (init repo false (some mainBr)) (.init repo false (some mainBr) {}) Outcome.unit
+  expectOk "reinit main" resReinitMain
   w := w3
+  let (resInitBare, w4) ← stepObserved "init bare" cds others w
+    (init bare true (some mainBr)) (.init bare true (some mainBr) {}) Outcome.unit
+  expectOk "init bare" resInitBare
+  w := w4
+  let (resInitDef, w5) ← stepObserved "init default branch" cds others w
+    (init defRepo false none) (.init defRepo false none {}) Outcome.unit
+  expectOk "init default branch" resInitDef
+  w := w5
+  let defHead ← expectOk "default branch headState" (← headState defRepo)
+  check (defHead matches .attached _ none) s!"expected unborn attached default branch, got {repr defHead}"
   checkInvalidInputs repo w
   let hookPath := joinStr repo ".git/hooks/pre-commit"
   writeBytes hookPath "#!/bin/sh\nexit 1\n".toUTF8
-  let _ ← LeanSwe.Io.Fs.chmod hookPath 0o755
+  discard <| LeanSwe.Io.Fs.chmod hookPath 0o755
   let sub := joinStr repo "sub/nested"
   makeDir sub
+  w ← snapshotWorld cds others
   for (lbl, p, want) in #[
       ("isRepo root", repo, true), ("isRepo sub", sub, true), ("isRepo bare", bare, true),
-      ("isRepo .git", joinStr repo ".git", true), ("isRepo empty", emptyDir, false),
+      ("isRepo .git", mainCd, true), ("isRepo empty", emptyDir, false),
       ("isRepo file", regFile, false), ("isRepo missing", missing, false)] do
-    let r ← isRepo p
-    check (r == .ok want) s!"{lbl}: got {repr r}"
-    checkStep lbl w w (.isRepo p {}) (.bool r)
-  let rrRoot ← repoRoot repo
+    let (res, _) ← stepObserved lbl cds others w (isRepo p) (.isRepo p {}) Outcome.bool
+    check (res == .ok want) s!"{lbl}: got {repr res}"
+  let (rrRoot, _) ← stepObserved "repoRoot root" cds others w (repoRoot repo) (.repoRoot repo {}) Outcome.bytes
   check (rrRoot == .ok repo) "repoRoot root"
-  checkStep "repoRoot root" w w (.repoRoot repo {}) (.bytes rrRoot)
-  let rrSub ← repoRoot sub
+  let (rrSub, _) ← stepObserved "repoRoot sub" cds others w (repoRoot sub) (.repoRoot sub {}) Outcome.bytes
   check (rrSub == .ok repo) "repoRoot sub"
-  checkStep "repoRoot sub" w w (.repoRoot sub {}) (.bytes rrSub)
   for (lbl, p, want) in #[
-      ("repoRoot bare", bare, GitError.notARepo),
-      ("repoRoot .git", joinStr repo ".git", .notARepo),
-      ("repoRoot empty", emptyDir, .notARepo),
-      ("repoRoot file", regFile, .notARepo),
+      ("repoRoot bare", bare, GitError.notARepo), ("repoRoot .git", mainCd, .notARepo),
+      ("repoRoot empty", emptyDir, .notARepo), ("repoRoot file", regFile, .notARepo),
       ("repoRoot missing", missing, .notFound)] do
-    let r ← repoRoot p
-    expectErr lbl want r
-    checkStep lbl w w (.repoRoot p {}) (.bytes r)
-  let mainCd := defaultCd repo false
+    let (res, _) ← stepObserved lbl cds others w (repoRoot p) (.repoRoot p {}) Outcome.bytes
+    expectErr lbl want res
   check ((← commonDir sub) == .ok mainCd) "commonDir sub"
   check ((← commonDir bare) == .ok bare) "commonDir bare"
-  let hsUnborn ← headState repo
+  let (hsUnborn, _) ← stepObserved "unborn headState" cds others w (headState repo) (.headState repo {}) Outcome.head
   check (hsUnborn == .ok (.attached mainBr none)) "unborn headState"
-  checkStep "unborn headState" w w (.headState repo {}) (.head hsUnborn)
-  let rpUnborn ← revParseCommit repo "HEAD"
+  let (rpUnborn, _) ← stepObserved "unborn revParse" cds others w
+    (revParseCommit repo "HEAD") (.revParseCommit repo "HEAD" {}) Outcome.commit
   expectErr "unborn revParse" .notFound rpUnborn
-  checkStep "unborn revParse" w w (.revParseCommit repo "HEAD" {}) (.commit rpUnborn)
-  let nothingUnborn ← commit repo (mkIdent "empty")
+  let (nothingUnborn, _) ← stepObserved "unborn nothingToCommit" cds others w
+    (commit repo (mkIdent "empty")) (.commit repo (mkIdent "empty") {}) Outcome.commit
   expectErr "unborn nothingToCommit" .nothingToCommit nothingUnborn
-  checkStep "unborn nothingToCommit" w w (.commit repo (mkIdent "empty") {}) (.commit nothingUnborn)
   let tmpUnbornBr : RefName := ⟨"boot"⟩
-  expectOk "switch create unborn" (← switch repo (.create tmpUnbornBr none false))
-  let wu := modelWithSwitch w mainCd repo (.create tmpUnbornBr none false) false
-  checkStep "switch create unborn" w wu (.switch repo (.create tmpUnbornBr none false) false {}) (.unit (.ok ()))
+  let (resSwUnb, wu) ← stepObserved "switch create unborn" cds others w
+    (switch repo (.create tmpUnbornBr none false))
+    (.switch repo (.create tmpUnbornBr none false) false {}) Outcome.unit
+  expectOk "switch create unborn" resSwUnb
   w := wu
-  expectOk "switch back main unborn" (← switch repo (.create mainBr none false))
-  w := modelWithSwitch w mainCd repo (.create mainBr none false) false
+  let (resSwBack, wb) ← stepObserved "switch back main unborn" cds others w
+    (switch repo (.create mainBr none false))
+    (.switch repo (.create mainBr none false) false {}) Outcome.unit
+  expectOk "switch back main unborn" resSwBack
+  w := wb
   let spaceRel := "dir name/with space.txt".toUTF8
   let binRel := "dir name/bin.dat".toUTF8
   let binData := ByteArray.mk #[0, 1, 2, 255, 10, 0]
@@ -734,417 +1475,401 @@ private def runDirected (root : ByteArray) : IO Unit := do
   writeBytes (joinBytes repo litOther) "o1".toUTF8
   writeBytes (joinBytes repo litBrack) "b1".toUTF8
   writeBytes (joinBytes repo litA) "a1".toUTF8
-  w := updateWt w mainCd repo fun wt => {
-    wt with
-    files := wt.files
-      |>.insert spaceRel "v1".toUTF8
-      |>.insert binRel binData
-      |>.insert litStar "s1".toUTF8
-      |>.insert litOther "o1".toUTF8
-      |>.insert litBrack "b1".toUTF8
-      |>.insert litA "a1".toUTF8
-  }
-  let stUntracked ← status repo
-  checkStep "status untracked" w w (.status repo {}) (.status stUntracked)
-  expectErr "add missing" .notFound (← add repo #["nope.txt".toUTF8] false)
-  expectOk "add explicit" (← add repo #[spaceRel, binRel] false)
-  let wa := modelWithAdd w mainCd repo #[spaceRel, binRel]
-  checkStep "add explicit" w wa (.add repo #[spaceRel, binRel] false {}) (.unit (.ok ()))
+  w ← snapshotWorld cds others
+  discard <| stepObserved "status untracked" cds others w (status repo) (.status repo {}) Outcome.status
+  let (resAddMiss, _) ← stepObserved "add missing" cds others w
+    (add repo #["nope.txt".toUTF8] false) (.add repo #["nope.txt".toUTF8] false {}) Outcome.unit
+  expectErr "add missing" .notFound resAddMiss
+  let (resAddExp, wa) ← stepObserved "add explicit" cds others w
+    (add repo #[spaceRel, binRel] false) (.add repo #[spaceRel, binRel] false {}) Outcome.unit
+  expectOk "add explicit" resAddExp
   w := wa
-  let stStaged ← status repo
-  checkStep "status staged+untracked" w w (.status repo {}) (.status stStaged)
-  expectOk "add all" (← add repo #[] true)
-  w := modelWithAdd w mainCd repo #[]
+  discard <| stepObserved "status staged+untracked" cds others w (status repo) (.status repo {}) Outcome.status
+  let (resAddAll, wall) ← stepObserved "add all" cds others w
+    (add repo #[] true) (.add repo #[] true {}) Outcome.unit
+  expectOk "add all" resAddAll
+  w := wall
   let cOpts1 : CommitOptions := {
     message := "#verbatim headline  \n\nbody"
     authorName := "Alice"
     authorEmail := "alice@example.org"
     committerName? := some "Bob"
-    committerEmail? := some "bob@example.org"
+    committerEmail? := none
   }
-  let c1 ← expectOk "commit c1" (← commit repo cOpts1)
-  let wc1 := modelWithCommit w mainCd repo c1
-  checkStep "commit c1" w wc1 (.commit repo cOpts1 {}) (.commit (.ok c1))
+  let (resC1, wc1) ← stepObserved "commit c1" cds others w
+    (commit repo cOpts1) (.commit repo cOpts1 {}) Outcome.commit
+  let c1 ← expectOk "commit c1" resC1
   w := wc1
-  let fmtOut ← runRawGit repo #["log", "-1", "--format=%an|%ae|%cn|%ce|%B"]
-  check (fmtOut == "Alice|alice@example.org|Bob|bob@example.org|#verbatim headline  \n\nbody\n".toUTF8)
-    "commit ident and verbatim message preserved"
-  let nothingClean ← commit repo (mkIdent "nope")
+  let (nothingClean, _) ← stepObserved "clean nothingToCommit" cds others w
+    (commit repo (mkIdent "nope")) (.commit repo (mkIdent "nope") {}) Outcome.commit
   expectErr "clean nothingToCommit" .nothingToCommit nothingClean
-  checkStep "clean nothingToCommit" w w (.commit repo (mkIdent "nope") {}) (.commit nothingClean)
-  let cEmpty ← expectOk "allowEmpty commit" (← commit repo (mkIdent "empty ok" true))
-  let wce := modelWithCommit w mainCd repo cEmpty
-  checkStep "allowEmpty commit" w wce (.commit repo (mkIdent "empty ok" true) {}) (.commit (.ok cEmpty))
+  let (resEmpty, wce) ← stepObserved "allowEmpty commit" cds others w
+    (commit repo (mkIdent "empty ok" true)) (.commit repo (mkIdent "empty ok" true) {}) Outcome.commit
+  let cEmpty ← expectOk "allowEmpty commit" resEmpty
   w := wce
   check ((← revParseCommit repo "HEAD~1") == .ok c1) "revParse HEAD~1"
   check ((← revParseCommit repo "@^") == .ok c1) "revParse @^"
   check ((← revParseCommit repo "refs/heads/main") == .ok cEmpty) "revParse refs/heads/main"
   check ((← revParseCommit repo (c1.hex.take 8).toString) == .ok c1) "revParse short prefix"
   check ((← showFile? repo c1.hex binRel) == .ok (some binData)) "showFile? binary blob"
-  let sfDir ← showFile? repo c1.hex "dir name".toUTF8
+  let (sfDir, _) ← stepObserved "showFile? tree dir" cds others w
+    (showFile? repo c1.hex "dir name".toUTF8) (.showFile? repo c1.hex "dir name".toUTF8 {}) Outcome.optBytes
   check (sfDir == .ok none) "showFile? tree dir is none"
-  checkStep "showFile? tree dir" w w (.showFile? repo c1.hex "dir name".toUTF8 {}) (.optBytes sfDir)
-  let sfMiss ← showFile? repo c1.hex "absent.txt".toUTF8
-  check (sfMiss == .ok none) "showFile? missing blob is none"
+  check ((← showFile? repo c1.hex "absent.txt".toUTF8) == .ok none) "showFile? missing blob is none"
   expectErr "showFile? bad rev" .notFound (← showFile? repo "no-such-ref" binRel)
   writeBytes (joinBytes repo litStar) "s2".toUTF8
   writeBytes (joinBytes repo litOther) "o2".toUTF8
   writeBytes (joinBytes repo litBrack) "b2".toUTF8
   writeBytes (joinBytes repo litA) "a2".toUTF8
-  w := updateWt w mainCd repo fun wt => {
-    wt with
-    files := wt.files
-      |>.insert litStar "s2".toUTF8
-      |>.insert litOther "o2".toUTF8
-      |>.insert litBrack "b2".toUTF8
-      |>.insert litA "a2".toUTF8
-  }
-  let diffLit ← expectOk "diff literal pathspec" (← diffNameStatus repo c1.hex none #[litStar, litBrack])
+  w ← snapshotWorld cds others
+  let (resDiffLit, _) ← stepObserved "diff literal pathspec" cds others w
+    (diffNameStatus repo c1.hex none #[litStar, litBrack])
+    (.diffNameStatus repo c1.hex none #[litStar, litBrack] {}) Outcome.diff
+  let diffLit ← expectOk "diff literal pathspec" resDiffLit
   check (diffLit.size == 2 && diffLit.contains { kind := .modified, path := litStar } &&
     diffLit.contains { kind := .modified, path := litBrack }) "literal pathspecs do not glob"
-  checkStep "diff literal pathspec" w w (.diffNameStatus repo c1.hex none #[litStar, litBrack] {}) (.diff (.ok diffLit))
   expectOk "add literal changes" (← add repo #[] true)
-  w := modelWithAdd w mainCd repo #[]
   unlinkFile (joinBytes repo spaceRel)
   writeBytes (joinBytes repo "moved space.txt".toUTF8) "v1".toUTF8
-  w := updateWt w mainCd repo fun wt => {
-    wt with files := (wt.files.erase spaceRel).insert "moved space.txt".toUTF8 "v1".toUTF8
-  }
   expectOk "add move" (← add repo #[] true)
-  w := modelWithAdd w mainCd repo #[]
-  let stNoRen ← expectOk "status no renames" (← status repo)
+  w ← snapshotWorld cds others
+  let (resNoRen, _) ← stepObserved "status no renames" cds others w (status repo) (.status repo {}) Outcome.status
+  let stNoRen ← expectOk "status no renames" resNoRen
   check (stNoRen.contains { indexStatus := some .deleted, worktreeStatus := none, path := spaceRel } &&
     stNoRen.contains { indexStatus := some .added, worktreeStatus := none, path := "moved space.txt".toUTF8 })
     "status disables rename pairing"
-  checkStep "status no renames" w w (.status repo {}) (.status (.ok stNoRen))
-  let c2 ← expectOk "commit c2" (← commit repo (mkIdent "c2"))
-  w := modelWithCommit w mainCd repo c2
-  let diff12 ← diffNameStatus repo c1.hex (some c2.hex)
-  checkStep "diff c1 c2" w w (.diffNameStatus repo c1.hex (some c2.hex) #[] {}) (.diff diff12)
-  expectOk "reset hard c1" (← reset repo .hard c1.hex)
-  w := modelWithReset w mainCd repo .hard c1.hex
-  expectOk "reset mixed c2" (← reset repo .mixed c2.hex)
-  w := modelWithReset w mainCd repo .mixed c2.hex
-  let stAfterMixed ← status repo
-  checkStep "status after mixed reset" w w (.status repo {}) (.status stAfterMixed)
-  expectOk "reset soft c1" (← reset repo .soft c1.hex)
-  w := modelWithReset w mainCd repo .soft c1.hex
-  let stAfterSoft ← status repo
-  checkStep "status after soft reset" w w (.status repo {}) (.status stAfterSoft)
-  expectOk "reset hard c2 restore" (← reset repo .hard c2.hex)
-  w := modelWithReset w mainCd repo .hard c2.hex
+  let (resC2, wc2) ← stepObserved "commit c2" cds others w
+    (commit repo (mkIdent "c2")) (.commit repo (mkIdent "c2") {}) Outcome.commit
+  let c2 ← expectOk "commit c2" resC2
+  w := wc2
+  discard <| stepObserved "diff c1 c2" cds others w
+    (diffNameStatus repo c1.hex (some c2.hex))
+    (.diffNameStatus repo c1.hex (some c2.hex) #[] {}) Outcome.diff
+  let (resRh1, wNext) ← stepObserved "reset hard c1" cds others w
+    (reset repo .hard c1.hex) (.reset repo .hard c1.hex {}) Outcome.unit
+  expectOk "reset hard c1" resRh1
+  w := wNext
+  let (resRm2, wNext) ← stepObserved "reset mixed c2" cds others w
+    (reset repo .mixed c2.hex) (.reset repo .mixed c2.hex {}) Outcome.unit
+  expectOk "reset mixed c2" resRm2
+  w := wNext
+  discard <| stepObserved "status after mixed reset" cds others w (status repo) (.status repo {}) Outcome.status
+  let (resRs1, wNext) ← stepObserved "reset soft c1" cds others w
+    (reset repo .soft c1.hex) (.reset repo .soft c1.hex {}) Outcome.unit
+  expectOk "reset soft c1" resRs1
+  w := wNext
+  discard <| stepObserved "status after soft reset" cds others w (status repo) (.status repo {}) Outcome.status
+  let (resRh2, wNext) ← stepObserved "reset hard c2 restore" cds others w
+    (reset repo .hard c2.hex) (.reset repo .hard c2.hex {}) Outcome.unit
+  expectOk "reset hard c2 restore" resRh2
+  w := wNext
   expectErr "reset missing rev" .notFound (← reset repo .hard "missing-rev")
-  let featBr : RefName := ⟨"feat/topic"⟩
-  expectOk "createBranch feat" (← createBranch repo featBr (some c1.hex) false)
-  w := updateRepo w mainCd fun r => { r with branches := r.branches.insert featBr c1 }
-  expectErr "createBranch dup" .alreadyExists (← createBranch repo featBr (some c2.hex) false)
-  let rDupMissing ← createBranch repo featBr (some "no-such-start") false
-  expectErr "createBranch dup missing startPoint" .alreadyExists rDupMissing
-  checkStep "createBranch dup missing startPoint" w w
-    (.createBranch repo featBr (some "no-such-start") false {}) (.unit rDupMissing)
-  expectErr "createBranch force checked-out" .branchInUse (← createBranch repo mainBr (some c1.hex) true)
-  expectOk "createBranch force" (← createBranch repo featBr (some c2.hex) true)
-  w := updateRepo w mainCd fun r => { r with branches := r.branches.insert featBr c2 }
-  expectErr "deleteBranch checked-out" .branchInUse (← deleteBranch repo mainBr true)
-  expectErr "deleteBranch missing" .notFound (← deleteBranch repo ⟨"absent"⟩ false)
-  expectOk "switch feat" (← switch repo (.branch featBr))
-  w := modelWithSwitch w mainCd repo (.branch featBr) false
-  writeBytes (joinBytes repo litA) "feat-val".toUTF8
-  w := updateWt w mainCd repo fun wt => { wt with files := wt.files.insert litA "feat-val".toUTF8 }
-  expectOk "add feat" (← add repo #[litA] false)
-  w := modelWithAdd w mainCd repo #[litA]
-  let cFeat ← expectOk "commit feat" (← commit repo (mkIdent "feat"))
-  w := modelWithCommit w mainCd repo cFeat
-  writeBytes (joinBytes repo litA) "dirty-val".toUTF8
-  w := updateWt w mainCd repo fun wt => { wt with files := wt.files.insert litA "dirty-val".toUTF8 }
-  let swDirty ← switch repo (.branch mainBr) false
-  expectErr "switch dirty tracked" .dirtyWorktree swDirty
-  checkStep "switch dirty tracked" w w (.switch repo (.branch mainBr) false {}) (.unit swDirty)
-  expectOk "switch force main" (← switch repo (.branch mainBr) true)
-  w := modelWithSwitch w mainCd repo (.branch mainBr) true
-  expectErr "deleteBranch unmerged" .dirtyWorktree (← deleteBranch repo featBr false)
-  check ((← isAncestor repo c1 cFeat) == .ok true) "isAncestor c1 cFeat"
-  check ((← isAncestor repo cFeat c1) == .ok false) "isAncestor cFeat c1"
-  check ((← isAncestor repo c1 c1) == .ok true) "isAncestor reflexive"
-  let deadCid : CommitId := { hex := String.ofList (List.replicate 36 '0') ++ "dead" }
-  expectErr "isAncestor missing" .notFound (← isAncestor repo deadCid c1)
-  expectErr "mergeBase missing" .notFound (← mergeBase? repo deadCid c1)
-  check ((← mergeBase? repo c2 cFeat) == .ok (some c2)) "mergeBase c2 cFeat"
-  let wtPath := joinStr root "linked-wt"
-  let wtOpts : WorktreeAddOptions := { path := wtPath, target? := some featBr.raw }
-  expectOk "worktreeAdd feat" (← worktreeAdd repo wtOpts)
-  w := modelWithWorktreeAdd w mainCd repo wtOpts
-  check ((← commonDir wtPath) == .ok mainCd) "linked worktree commonDir"
-  check ((← repoRoot wtPath) == .ok wtPath) "linked worktree repoRoot"
-  expectErr "switch branch in use" .branchInUse (← switch repo (.branch featBr))
-  expectErr "worktreeAdd branch in use" .branchInUse (← worktreeAdd repo { path := joinStr root "wt-dup", target? := some featBr.raw })
-  expectErr "worktreeAdd dup branch" .alreadyExists (← worktreeAdd repo { path := joinStr root "wt-dup", newBranch? := some featBr })
-  expectErr "worktreeAdd nonempty" .alreadyExists (← worktreeAdd repo { path := nonEmptyDir, detach := true })
-  expectErr "worktreeAdd file" .alreadyExists (← worktreeAdd repo { path := regFile, detach := true })
-  let wtEmptyOpts : WorktreeAddOptions := { path := emptyDir, detach := true, target? := some c1.hex }
-  expectOk "worktreeAdd empty dir" (← worktreeAdd repo wtEmptyOpts)
-  w := modelWithWorktreeAdd w mainCd repo wtEmptyOpts
-  expectOk "worktreeRemove empty dir" (← worktreeRemove repo emptyDir false)
-  w := updateRepo w mainCd fun r => { r with worktrees := r.worktrees.erase emptyDir }
-  writeBytes (joinStr wtPath "dirty.txt") "u".toUTF8
-  w := updateWt w mainCd wtPath fun wt => { wt with files := wt.files.insert "dirty.txt".toUTF8 "u".toUTF8 }
-  expectErr "worktreeRemove dirty" .dirtyWorktree (← worktreeRemove repo wtPath false)
-  let _ ← runRawGit repo #["worktree", "lock", "--reason", "hold", (← toPathStr wtPath)]
-  w := updateWt w mainCd wtPath fun wt => { wt with isLocked := true, lockReason := some "hold".toUTF8 }
-  let wts ← listWorktrees repo
-  checkStep "listWorktrees locked" w w (.listWorktrees repo {}) (.worktrees wts)
-  expectErr "worktreeRemove locked single force" .branchInUse (← worktreeRemove repo wtPath true)
-  expectErr "worktreeRemove main" .branchInUse (← worktreeRemove repo repo true)
-  expectErr "worktreeRemove missing" .notFound (← worktreeRemove repo (joinStr root "no-wt") false)
-  let _ ← runRawGit repo #["worktree", "unlock", (← toPathStr wtPath)]
-  w := updateWt w mainCd wtPath fun wt => { wt with isLocked := false, lockReason := none }
-  expectOk "worktreeRemove force" (← worktreeRemove repo wtPath true)
-  w := updateRepo w mainCd fun r => { r with worktrees := r.worktrees.erase wtPath }
-  expectOk "deleteBranch force unmerged" (← deleteBranch repo featBr true)
-  w := updateRepo w mainCd fun r => { r with branches := r.branches.erase featBr }
-  let resetBr : RefName := ⟨"reset-br"⟩
-  let swUntracked ← switch repo (.create resetBr (some c1.hex) false)
-  expectErr "switch create untracked clobber" .dirtyWorktree swUntracked
-  checkStep "switch create untracked clobber" w w (.switch repo (.create resetBr (some c1.hex) false) false {})
-    (.unit swUntracked)
-  unlinkFile (joinBytes repo spaceRel)
-  w := updateWt w mainCd repo fun wt => { wt with files := wt.files.erase spaceRel }
-  expectOk "switch create" (← switch repo (.create resetBr (some c1.hex) false))
-  w := modelWithSwitch w mainCd repo (.create resetBr (some c1.hex) false) false
-  expectErr "switch create dup" .alreadyExists (← switch repo (.create resetBr (some c2.hex) false))
-  expectOk "switch create reset" (← switch repo (.create resetBr (some c2.hex) true))
-  w := modelWithSwitch w mainCd repo (.create resetBr (some c2.hex) true) false
-  expectOk "switch detach" (← switch repo (.detach c1.hex))
-  w := modelWithSwitch w mainCd repo (.detach c1.hex) false
-  check ((← headState repo) == .ok (.detached c1)) "detached headState"
-  expectOk "switch main" (← switch repo (.branch mainBr))
-  w := modelWithSwitch w mainCd repo (.branch mainBr) false
-  expectOk "deleteBranch merged" (← deleteBranch repo resetBr false)
-  w := updateRepo w mainCd fun r => { r with branches := r.branches.erase resetBr }
-  runDirectedTail root repo mainCd nonEmptyDir binRel mainBr c1 c2 w
+  runDirectedBranches root repo mainCd emptyDir nonEmptyDir regFile litA spaceRel binRel mainBr
+    c1 c2 cds others w
 
 private def filePool : Array ByteArray :=
   #["alpha.txt", "beta name.txt", "sub/gamma.txt", "lit*.dat", "[k].dat"].map String.toUTF8
 
 private def branchPool : Array RefName :=
-  #["main", "dev", "rel/v1", "topic"].map fun s => { raw := s }
+  #["main", "main/sub", "dev", "rel", "rel/v1", "topic"].map fun s => { raw := s }
 
 private def payloadPool : Array ByteArray :=
   #[ByteArray.empty, "one".toUTF8, "two\nlines".toUTF8, ByteArray.mk #[0, 42, 255]]
 
+private def pickStartPoint? (rng : Rng) (knownCommits : Array CommitId) (mainBr : RefName) :
+    Option String × Rng :=
+  let (kind, nextRng) := rng.nextNat 4
+  match kind with
+  | 0 => (none, nextRng)
+  | 1 =>
+    if knownCommits.isEmpty then (none, nextRng)
+    else
+      let (c, outRng) := nextRng.choose knownCommits ⟨""⟩
+      (some c.hex, outRng)
+  | 2 =>
+    let (br, outRng) := nextRng.choose branchPool mainBr
+    (some br.raw, outRng)
+  | _ => (some "no-such-start", nextRng)
+
 private def runRandomLoop (root : ByteArray) (seed : UInt64) (steps : Nat) : IO Unit := do
   let repo := joinStr root "fuzz-repo"
   let sentinel := joinStr root "sentinel-repo"
+  let probeFile := joinStr root "fuzz-plain.txt"
+  let extraRepoA := joinStr root "fuzz-extra-a"
+  let extraRepoB := joinStr root "fuzz-extra-bare"
   let mainBr : RefName := ⟨"main"⟩
+  writeBytes probeFile "plain".toUTF8
   expectOk "fuzz init repo" (← init repo false (some mainBr))
   expectOk "fuzz init sentinel" (← init sentinel false (some mainBr))
-  let mut w : WorldState := modelWithInit (modelWithInit {} repo false mainBr) sentinel false mainBr
   let cd := defaultCd repo false
+  let sentinelSnap0 ← snapshotRawTree sentinel ByteArray.empty
+  let mut cds : Array ByteArray := #[cd]
+  let others : Array ByteArray := #[probeFile, extraRepoA, extraRepoB]
+  let mut w ← snapshotWorld cds others
   let mut rng := Rng.seed seed
   let mut knownCommits : Array CommitId := #[]
   let mut linkedWts : Array ByteArray := #[]
   let mut nextWtId : Nat := 0
-  let mut activeWt : ByteArray := repo
   for stepIdx in [:steps] do
-    let (choice, r1) := rng.nextNat 18
-    rng := r1
+    let (choice, nextRng) := rng.nextNat 21
+    rng := nextRng
     let wtsAll := #[repo] ++ linkedWts
-    let (pickedWt, r2) := rng.choose wtsAll repo
-    rng := r2
-    activeWt := pickedWt
+    let (activeWt, wtRng) := rng.choose wtsAll repo
+    rng := wtRng
     match choice with
     | 0 =>
-      let (rel, r3) := rng.choose filePool "alpha.txt".toUTF8
-      let (data, r4) := r3.choose payloadPool "one".toUTF8
-      rng := r4
+      let (rel, aRng) := rng.choose filePool "alpha.txt".toUTF8
+      let (data, bRng) := aRng.choose payloadPool "one".toUTF8
+      rng := bRng
       writeBytes (joinBytes activeWt rel) data
-      w := updateWt w cd activeWt fun wt => { wt with files := wt.files.insert rel data }
+      w ← snapshotWorld cds others
     | 1 =>
-      let (rel, r3) := rng.choose filePool "alpha.txt".toUTF8
-      rng := r3
-      let full := joinBytes activeWt rel
+      let (rel, aRng) := rng.choose filePool "alpha.txt".toUTF8
+      rng := aRng
       let hasFile := match (w.repos.get? cd).bind (·.worktrees.get? activeWt) with
         | some wt => wt.files.contains rel
         | none => false
       if hasFile then
-        unlinkFile full
-        w := updateWt w cd activeWt fun wt => { wt with files := wt.files.erase rel }
+        unlinkFile (joinBytes activeWt rel)
+        w ← snapshotWorld cds others
     | 2 =>
-      let (useAll, r3) := rng.nextBool
-      let (rel, r4) := r3.choose filePool "alpha.txt".toUTF8
-      rng := r4
+      let (useAll, aRng) := rng.nextBool
+      let (rel, bRng) := aRng.choose filePool "alpha.txt".toUTF8
+      rng := bRng
       let paths := if useAll then #[] else #[rel]
-      let res ← add activeWt paths useAll
-      let w' := match res with
-        | .ok () => modelWithAdd w cd activeWt paths
-        | .error _ => w
-      checkStep s!"rand[{stepIdx}] add" w w' (.add activeWt paths useAll {}) (.unit res)
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] add" cds others w
+        (add activeWt paths useAll) (.add activeWt paths useAll {}) Outcome.unit
       w := w'
     | 3 =>
-      let (allowEmpty, r3) := rng.nextBool
-      rng := r3
-      let cOpts := mkIdent s!"step-{stepIdx}" allowEmpty
-      let res ← commit activeWt cOpts
-      let w' := match res with
-        | .ok cid => modelWithCommit w cd activeWt cid
-        | .error _ => w
-      checkStep s!"rand[{stepIdx}] commit" w w' (.commit activeWt cOpts {}) (.commit res)
+      let (allowEmpty, aRng) := rng.nextBool
+      let (altName, bRng) := aRng.nextBool
+      let (altEmail, cRng) := bRng.nextBool
+      rng := cRng
+      let cOpts : CommitOptions := {
+        message := s!"step-{stepIdx}"
+        authorName := "Alice"
+        authorEmail := "alice@example.org"
+        committerName? := if altName then some "Bob" else none
+        committerEmail? := if altEmail then some "bob@example.org" else none
+        allowEmpty
+      }
+      let (res, w') ← stepObserved s!"rand[{stepIdx}] commit" cds others w
+        (commit activeWt cOpts) (.commit activeWt cOpts {}) Outcome.commit
       if let .ok cid := res then
         knownCommits := knownCommits.push cid
       w := w'
     | 4 =>
-      let res ← status activeWt
-      checkStep s!"rand[{stepIdx}] status" w w (.status activeWt {}) (.status res)
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] status" cds others w
+        (status activeWt) (.status activeWt {}) Outcome.status
+      w := w'
     | 5 =>
-      let res ← headState activeWt
-      checkStep s!"rand[{stepIdx}] headState" w w (.headState activeWt {}) (.head res)
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] headState" cds others w
+        (headState activeWt) (.headState activeWt {}) Outcome.head
+      w := w'
     | 6 =>
-      let (br, r3) := rng.choose branchPool mainBr
-      let (force, r4) := r3.nextBool
-      let (useSp, r5) := r4.nextBool
-      let (sp?, r6) :=
-        if useSp && !knownCommits.isEmpty then
-          let (c, rx) := r5.choose knownCommits ⟨""⟩
-          (some c.hex, rx)
-        else
-          (none, r5)
-      rng := r6
-      let res ← createBranch activeWt br sp? force
-      let w' := match res with
-        | .ok () =>
-          updateRepo w cd fun r =>
-            match resolveRev r (r.worktrees.get? activeWt) (sp?.getD "HEAD") with
-            | some cid => setBranchHeads r br cid
-            | none => r
-        | .error _ => w
-      checkStep s!"rand[{stepIdx}] createBranch" w w' (.createBranch activeWt br sp? force {}) (.unit res)
+      let (br, aRng) := rng.choose branchPool mainBr
+      let (force, bRng) := aRng.nextBool
+      let (sp?, cRng) := pickStartPoint? bRng knownCommits mainBr
+      rng := cRng
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] createBranch" cds others w
+        (createBranch activeWt br sp? force)
+        (.createBranch activeWt br sp? force {}) Outcome.unit
       w := w'
     | 7 =>
-      let (br, r3) := rng.choose branchPool mainBr
-      let (force, r4) := r3.nextBool
-      rng := r4
-      let res ← deleteBranch activeWt br force
-      let w' := match res with
-        | .ok () => updateRepo w cd fun r => { r with branches := r.branches.erase br }
-        | .error _ => w
-      checkStep s!"rand[{stepIdx}] deleteBranch" w w' (.deleteBranch activeWt br force {}) (.unit res)
+      let (br, aRng) := rng.choose branchPool mainBr
+      let (force, bRng) := aRng.nextBool
+      rng := bRng
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] deleteBranch" cds others w
+        (deleteBranch activeWt br force)
+        (.deleteBranch activeWt br force {}) Outcome.unit
       w := w'
     | 8 =>
-      let (modePick, r3) := rng.nextNat 3
-      let (br, r4) := r3.choose branchPool mainBr
-      let (force, r5) := r4.nextBool
-      let (rst, r6) := r5.nextBool
-      let (target, r7) := match modePick with
-        | 0 => (SwitchTarget.branch br, r6)
-        | 1 => (SwitchTarget.create br none rst, r6)
+      let (modePick, aRng) := rng.nextNat 3
+      let (br, bRng) := aRng.choose branchPool mainBr
+      let (force, cRng) := bRng.nextBool
+      let (rst, dRng) := cRng.nextBool
+      let (target, eRng) := match modePick with
+        | 0 => (SwitchTarget.branch br, dRng)
+        | 1 =>
+          let (sp?, spRng) := pickStartPoint? dRng knownCommits mainBr
+          (SwitchTarget.create br sp? rst, spRng)
         | _ =>
-          if knownCommits.isEmpty then (SwitchTarget.detach "HEAD", r6)
+          if knownCommits.isEmpty then (SwitchTarget.detach "HEAD", dRng)
           else
-            let (c, rx) := r6.choose knownCommits ⟨""⟩
-            (SwitchTarget.detach c.hex, rx)
-      rng := r7
-      let res ← switch activeWt target force
-      let w' := match res with
-        | .ok () => modelWithSwitch w cd activeWt target force
-        | .error _ => w
-      checkStep s!"rand[{stepIdx}] switch" w w' (.switch activeWt target force {}) (.unit res)
+            let (c, cPickRng) := dRng.choose knownCommits ⟨""⟩
+            (SwitchTarget.detach c.hex, cPickRng)
+      rng := eRng
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] switch" cds others w
+        (switch activeWt target force) (.switch activeWt target force {}) Outcome.unit
       w := w'
     | 9 =>
-      let (modePick, r3) := rng.nextNat 3
+      let (modePick, aRng) := rng.nextNat 3
       let mode := match modePick with | 0 => ResetMode.soft | 1 => .mixed | _ => .hard
-      let (rev, r4) :=
-        if knownCommits.isEmpty then ("HEAD", r3)
+      let (rev, bRng) :=
+        if knownCommits.isEmpty then ("HEAD", aRng)
         else
-          let (c, rx) := r3.choose knownCommits ⟨""⟩
-          (c.hex, rx)
-      rng := r4
-      let res ← reset activeWt mode rev
-      let w' := match res with
-        | .ok () => modelWithReset w cd activeWt mode rev
-        | .error _ => w
-      checkStep s!"rand[{stepIdx}] reset" w w' (.reset activeWt mode rev {}) (.unit res)
+          let (c, cPickRng) := aRng.choose knownCommits ⟨""⟩
+          (c.hex, cPickRng)
+      rng := bRng
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] reset" cds others w
+        (reset activeWt mode rev) (.reset activeWt mode rev {}) Outcome.unit
       w := w'
     | 10 =>
-      let (rel, r3) := rng.choose filePool "alpha.txt".toUTF8
-      let (rev, r4) :=
-        if knownCommits.isEmpty then ("HEAD", r3)
+      let (rel, aRng) := rng.choose filePool "alpha.txt".toUTF8
+      let (rev, bRng) :=
+        if knownCommits.isEmpty then ("HEAD", aRng)
         else
-          let (c, rx) := r3.choose knownCommits ⟨""⟩
-          (c.hex, rx)
-      rng := r4
-      let res ← showFile? activeWt rev rel
-      checkStep s!"rand[{stepIdx}] showFile?" w w (.showFile? activeWt rev rel {}) (.optBytes res)
+          let (c, cPickRng) := aRng.choose knownCommits ⟨""⟩
+          (c.hex, cPickRng)
+      rng := bRng
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] showFile?" cds others w
+        (showFile? activeWt rev rel) (.showFile? activeWt rev rel {}) Outcome.optBytes
+      w := w'
     | 11 =>
-      let (twoRev, r3) := rng.nextBool
-      let (useFilter, r4) := r3.nextBool
-      let (rel, r5) := r4.choose filePool "alpha.txt".toUTF8
-      let (revA, r6) :=
-        if knownCommits.isEmpty then ("HEAD", r5)
-        else let (c, rx) := r5.choose knownCommits ⟨""⟩; (c.hex, rx)
-      let (revB?, r7) :=
+      let (twoRev, aRng) := rng.nextBool
+      let (useFilter, bRng) := aRng.nextBool
+      let (rel, cRng) := bRng.choose filePool "alpha.txt".toUTF8
+      let (revA, dRng) :=
+        if knownCommits.isEmpty then ("HEAD", cRng)
+        else let (c, pRng) := cRng.choose knownCommits ⟨""⟩; (c.hex, pRng)
+      let (revB?, eRng) :=
         if twoRev && !knownCommits.isEmpty then
-          let (c, rx) := r6.choose knownCommits ⟨""⟩
-          (some c.hex, rx)
-        else (none, r6)
-      rng := r7
+          let (c, pRng) := dRng.choose knownCommits ⟨""⟩
+          (some c.hex, pRng)
+        else (none, dRng)
+      rng := eRng
       let paths := if useFilter then #[rel] else #[]
-      let res ← diffNameStatus activeWt revA revB? paths
-      checkStep s!"rand[{stepIdx}] diff" w w (.diffNameStatus activeWt revA revB? paths {}) (.diff res)
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] diff" cds others w
+        (diffNameStatus activeWt revA revB? paths)
+        (.diffNameStatus activeWt revA revB? paths {}) Outcome.diff
+      w := w'
     | 12 =>
       if !knownCommits.isEmpty then
-        let (a, r3) := rng.choose knownCommits ⟨""⟩
-        let (b, r4) := r3.choose knownCommits ⟨""⟩
-        rng := r4
-        let rAnc ← isAncestor activeWt a b
-        checkStep s!"rand[{stepIdx}] isAncestor" w w (.isAncestor activeWt a b {}) (.bool rAnc)
-        let rMb ← mergeBase? activeWt a b
-        checkStep s!"rand[{stepIdx}] mergeBase?" w w (.mergeBase? activeWt a b {}) (.optCommit rMb)
+        let (a, aRng) := rng.choose knownCommits ⟨""⟩
+        let (b, bRng) := aRng.choose knownCommits ⟨""⟩
+        rng := bRng
+        let (_, w1) ← stepObserved s!"rand[{stepIdx}] isAncestor" cds others w
+          (isAncestor activeWt a b) (.isAncestor activeWt a b {}) Outcome.bool
+        let (_, w2) ← stepObserved s!"rand[{stepIdx}] mergeBase?" cds others w1
+          (mergeBase? activeWt a b) (.mergeBase? activeWt a b {}) Outcome.optCommit
+        w := w2
     | 13 =>
-      let res ← listWorktrees activeWt
-      checkStep s!"rand[{stepIdx}] listWorktrees" w w (.listWorktrees activeWt {}) (.worktrees res)
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] listWorktrees" cds others w
+        (listWorktrees activeWt) (.listWorktrees activeWt {}) Outcome.worktrees
+      w := w'
     | 14 =>
       if linkedWts.size < 2 then
         let wtPath := joinStr root s!"rand-wt-{nextWtId}"
         nextWtId := nextWtId + 1
-        let (br, r3) := rng.choose branchPool mainBr
-        let (detach, r4) := r3.nextBool
-        rng := r4
-        let wtOpts : WorktreeAddOptions :=
-          if detach then { path := wtPath, detach := true }
-          else { path := wtPath, target? := some br.raw }
-        let res ← worktreeAdd activeWt wtOpts
-        let w' := match res with
-          | .ok () => modelWithWorktreeAdd w cd activeWt wtOpts
-          | .error _ => w
-        checkStep s!"rand[{stepIdx}] worktreeAdd" w w' (.worktreeAdd activeWt wtOpts {}) (.unit res)
+        let (variant, aRng) := rng.nextNat 4
+        let (br, bRng) := aRng.choose branchPool mainBr
+        let (force, cRng) := bRng.nextBool
+        let (wtOpts, dRng) : WorktreeAddOptions × Rng := match variant with
+          | 0 =>
+            let (sp?, spRng) := pickStartPoint? cRng knownCommits mainBr
+            ({ path := wtPath, detach := true, target? := sp?, force }, spRng)
+          | 1 => ({ path := wtPath, target? := some br.raw, force }, cRng)
+          | 2 =>
+            let (sp?, spRng) := pickStartPoint? cRng knownCommits mainBr
+            let (useFresh, fRng) := spRng.nextBool
+            let newBr : RefName := if useFresh then ⟨s!"wt-br-{nextWtId}"⟩ else br
+            ({ path := wtPath, newBranch? := some newBr, target? := sp?, force }, fRng)
+          | _ =>
+            if knownCommits.isEmpty then ({ path := wtPath, detach := true }, cRng)
+            else
+              let (c, cPickRng) := cRng.choose knownCommits ⟨""⟩
+              ({ path := wtPath, target? := some c.hex }, cPickRng)
+        rng := dRng
+        let (res, w') ← stepObserved s!"rand[{stepIdx}] worktreeAdd" cds others w
+          (worktreeAdd activeWt wtOpts) (.worktreeAdd activeWt wtOpts {}) Outcome.unit
         if res.isOk then
           linkedWts := linkedWts.push wtPath
         w := w'
     | 15 =>
       if !linkedWts.isEmpty then
-        let (wtPath, r3) := rng.choose linkedWts repo
-        let (force, r4) := r3.nextBool
-        rng := r4
-        let res ← worktreeRemove repo wtPath force
-        let w' := match res with
-          | .ok () => updateRepo w cd fun r => { r with worktrees := r.worktrees.erase wtPath }
-          | .error _ => w
-        checkStep s!"rand[{stepIdx}] worktreeRemove" w w' (.worktreeRemove repo wtPath force {}) (.unit res)
+        let (wtPath, aRng) := rng.choose linkedWts repo
+        let (force, bRng) := aRng.nextBool
+        rng := bRng
+        let (res, w') ← stepObserved s!"rand[{stepIdx}] worktreeRemove" cds others w
+          (worktreeRemove repo wtPath force)
+          (.worktreeRemove repo wtPath force {}) Outcome.unit
         if res.isOk then
           linkedWts := linkedWts.filter (· != wtPath)
         w := w'
     | 16 =>
-      let (br, r3) := rng.choose branchPool mainBr
-      rng := r3
-      let res ← revParseCommit activeWt br.raw
-      checkStep s!"rand[{stepIdx}] revParseCommit" w w (.revParseCommit activeWt br.raw {}) (.commit res)
+      let (br, aRng) := rng.choose branchPool mainBr
+      rng := aRng
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] revParseCommit" cds others w
+        (revParseCommit activeWt br.raw) (.revParseCommit activeWt br.raw {}) Outcome.commit
+      w := w'
+    | 17 =>
+      let (pick, aRng) := rng.nextNat 3
+      rng := aRng
+      let (targetPath, bare) := match pick with
+        | 0 => (extraRepoA, false)
+        | 1 => (extraRepoB, true)
+        | _ => (probeFile, false)
+      let candCd := defaultCd targetPath bare
+      if targetPath != probeFile && !cds.contains candCd then
+        cds := cds.push candCd
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] init" cds others w
+        (init targetPath bare (some mainBr))
+        (.init targetPath bare (some mainBr) {}) Outcome.unit
+      w := w'
+    | 18 =>
+      let (pick, aRng) := rng.nextNat 4
+      rng := aRng
+      let target := match pick with
+        | 0 => activeWt
+        | 1 => cd
+        | 2 => joinStr activeWt "missing-sub"
+        | _ => probeFile
+      let (_, w') ← stepObserved s!"rand[{stepIdx}] isRepo" cds others w
+        (isRepo target) (.isRepo target {}) Outcome.bool
+      w := w'
+    | 19 =>
+      let wtPath := joinStr root s!"rand-scoped-{nextWtId}"
+      nextWtId := nextWtId + 1
+      let (sp?, aRng) := pickStartPoint? rng knownCommits mainBr
+      let (writeScratch, bRng) := aRng.nextBool
+      rng := bRng
+      let wtOpts : WorktreeAddOptions := { path := wtPath, detach := true, target? := sp? }
+      let callsRef ← IO.mkRef 0
+      let preRef ← IO.mkRef (none : Option WorldState)
+      let postRef ← IO.mkRef w
+      let res ← withWorktree activeWt wtOpts {} fun p => do
+        callsRef.modify (· + 1)
+        check (← isDirOnDisk p) s!"rand[{stepIdx}] withWorktree created dir"
+        preRef.set (some (← snapshotWorld cds others))
+        if writeScratch then
+          writeBytes (joinStr p "scoped.tmp") "x".toUTF8
+        postRef.set (← snapshotWorld cds others)
+        pure "ok"
+      let calls ← callsRef.get
+      let trace : WithWorktreeTrace String String := {
+        calls
+        path? := if calls == 1 then some wtPath else none
+        pre? := ← preRef.get
+        post := ← postRef.get
+        result? := if calls == 1 then some (.ok "ok") else none
+      }
+      let out : StdOut := match res with
+        | .ok v => .withWorktree (.ok v)
+        | .error e => .withWorktree (.err e)
+      if res.isOk then
+        check (!(← pathExistsOnDisk wtPath)) s!"rand[{stepIdx}] withWorktree cleaned dir"
+      let w' ← snapshotWorld cds others
+      checkStep s!"rand[{stepIdx}] withWorktree" w w'
+        (.withWorktree activeWt wtOpts {} {} trace) out
+      w := w'
     | _ =>
-      let rRoot ← repoRoot activeWt
-      checkStep s!"rand[{stepIdx}] repoRoot" w w (.repoRoot activeWt {}) (.bytes rRoot)
-      let rCd ← commonDir activeWt
-      checkStep s!"rand[{stepIdx}] commonDir" w w (.commonDir activeWt {}) (.bytes rCd)
-      let rSent ← headState sentinel
-      check (rSent == .ok (.attached mainBr none)) s!"rand[{stepIdx}] sentinel unchanged"
+      let (_, w1) ← stepObserved s!"rand[{stepIdx}] repoRoot" cds others w
+        (repoRoot activeWt) (.repoRoot activeWt {}) Outcome.bytes
+      let (_, w2) ← stepObserved s!"rand[{stepIdx}] commonDir" cds others w1
+        (commonDir activeWt) (.commonDir activeWt {}) Outcome.bytes
+      w := w2
+    let sentinelSnap ← snapshotRawTree sentinel ByteArray.empty
+    check (rawTreeEq sentinelSnap0 sentinelSnap) s!"rand[{stepIdx}] sentinel repo mutated on disk"
 
 /-- Differential fuzz suite covering all 21 `LeanSwe.Io.Git` entrypoints against `LeanSweProofs.Io.Git.Model`. -/
 def suite : FuzzSuite := {

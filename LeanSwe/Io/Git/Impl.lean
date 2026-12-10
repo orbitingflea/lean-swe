@@ -567,111 +567,318 @@ private def findLastAsciiLowerFrom? (haystack needle : ByteArray) (minStart : Na
         if matchesAtAsciiLower haystack needle idx then some idx else go rem
     go (haystack.size - needle.size - minStart)
 
+private def startsWithAsciiLowerAt (haystack needle : ByteArray) (start : Nat) : Bool :=
+  start + needle.size ≤ haystack.size && matchesAtAsciiLower haystack needle start
+
+private def startsWithAsciiLower (haystack needle : ByteArray) : Bool :=
+  startsWithAsciiLowerAt haystack needle 0
+
+private def endsWithAsciiLower (haystack needle : ByteArray) : Bool :=
+  needle.size ≤ haystack.size && matchesAtAsciiLower haystack needle (haystack.size - needle.size)
+
+private def stripTrailingAsciiWs (bs : ByteArray) : ByteArray :=
+  let rec go : Nat → Nat
+    | 0 => 0
+    | n + 1 =>
+      match bs[n]? with
+      | some 0x0A | some 0x0D | some 0x20 | some 0x09 => go n
+      | _ => n + 1
+  bs.extract 0 (go bs.size)
+
+private def stripTrailingDot (bs : ByteArray) : ByteArray :=
+  if bs.size > 0 && bs[bs.size - 1]? == some 0x2E then
+    bs.extract 0 (bs.size - 1)
+  else
+    bs
+
+private def stripDiagHeaderAt (bs : ByteArray) (pos : Nat) : Option (Bool × Nat) :=
+  if startsWithAsciiLowerAt bs "fatal: ".toUTF8 pos then
+    some (true, pos + 7)
+  else if startsWithAsciiLowerAt bs "error: ".toUTF8 pos then
+    some (true, pos + 7)
+  else if startsWithAsciiLowerAt bs "warning: ".toUTF8 pos then
+    some (false, pos + 9)
+  else if startsWithAsciiLowerAt bs "hint: ".toUTF8 pos then
+    some (false, pos + 6)
+  else if startsWithAsciiLowerAt bs "preparing worktree ".toUTF8 pos then
+    some (false, pos)
+  else if startsWithAsciiLowerAt bs "aborting".toUTF8 pos then
+    some (false, pos)
+  else if startsWithAsciiLowerAt bs "please ".toUTF8 pos then
+    some (false, pos)
+  else
+    none
+
 private def cannotChangePrefix : ByteArray := "cannot change to '".toUTF8
 
 private def cannotChangeSep : ByteArray := "': ".toUTF8
 
+private def colonSpaceSep : ByteArray := ": ".toUTF8
+
+private def stripLeadingDiag (bs : ByteArray) : ByteArray :=
+  match stripDiagHeaderAt bs 0 with
+  | some (true, bodyStart) => bs.extract bodyStart bs.size
+  | _ => bs
+
+private def startsWithCannotChange (stderr : ByteArray) : Bool :=
+  startsWithAsciiLower (stripLeadingDiag stderr) cannotChangePrefix
+
 private def cannotChangeReason? (stderr : ByteArray) : Option ByteArray := do
-  let start ← findFirstAsciiLower? stderr cannotChangePrefix
-  let sepIdx ← findLastAsciiLowerFrom? stderr cannotChangeSep (start + cannotChangePrefix.size)
-  some (stderr.extract (sepIdx + cannotChangeSep.size) stderr.size)
+  let body := stripLeadingDiag stderr
+  if !startsWithAsciiLower body cannotChangePrefix then
+    none
+  let sepIdx ← findLastAsciiLowerFrom? body cannotChangeSep cannotChangePrefix.size
+  some (stripTrailingAsciiWs (body.extract (sepIdx + cannotChangeSep.size) body.size))
 
-private def hasAnyMarker (haystack : ByteArray) (markers : Array ByteArray) : Bool :=
-  markers.any (containsAsciiLower haystack ·)
+private def extractDiagMessages (stderr : ByteArray) : Array ByteArray :=
+  let flush (acc : Array ByteArray) (active : Option Nat) (stop : Nat) : Array ByteArray :=
+    match active with
+    | some start =>
+      let msg := stripTrailingAsciiWs (stderr.extract start stop)
+      if msg.isEmpty then acc else acc.push msg
+    | none => acc
+  let rec go : Nat → Nat → Option Nat → Array ByteArray → Array ByteArray
+    | 0, _, active, acc => flush acc active stderr.size
+    | rem + 1, idx, active, acc =>
+      if idx < stderr.size then
+        let atLineStart := idx == 0 || stderr[idx - 1]? == some 0x0A
+        let (active', acc') :=
+          if atLineStart then
+            match stripDiagHeaderAt stderr idx with
+            | some (true, bodyStart) => (some bodyStart, flush acc active idx)
+            | some (false, _) => (none, flush acc active idx)
+            | none => (active, acc)
+          else
+            (active, acc)
+        go rem (idx + 1) active' acc'
+      else
+        flush acc active stderr.size
+  go stderr.size 0 none #[]
 
-private def notRepoMarkers : Array ByteArray :=
+private def afterLastSep? (bs sep : ByteArray) (minStart : Nat) : Option ByteArray := do
+  let idx ← findLastAsciiLowerFrom? bs sep minStart
+  some (bs.extract (idx + sep.size) bs.size)
+
+private def startsWithAny (bs : ByteArray) (prefixes : Array ByteArray) : Bool :=
+  prefixes.any (startsWithAsciiLower bs ·)
+
+private def endsWithAny (bs : ByteArray) (suffixes : Array ByteArray) : Bool :=
+  suffixes.any (endsWithAsciiLower bs ·)
+
+private def noSpaceColonOrNl (bs : ByteArray) : Bool :=
+  !bs.isEmpty && allBytes bs fun b => b != 0x20 && b != 0x3A && b != 0x0A && b != 0x0D
+
+private def hasQuotedRefThen (msg sep : ByteArray) : Bool :=
+  if !startsWithAsciiLower msg "'".toUTF8 then
+    false
+  else match findFirstAsciiLower? msg sep with
+    | none => false
+    | some idx => idx > 1 && noSpaceColonOrNl (msg.extract 1 idx) && endsWithAsciiLower msg "'".toUTF8
+
+private def hasQuotedOidAfter (msg sep : ByteArray) : Bool :=
+  match findLastAsciiLowerFrom? msg sep 6 with
+  | none => false
+  | some idx =>
+    let tail := msg.extract (idx + sep.size) msg.size
+    tail.size ≥ 2 && endsWithAsciiLower tail "'".toUTF8 &&
+      noSpaceColonOrNl (tail.extract 0 (tail.size - 1))
+
+private def isRefPrefixCollision (msg : ByteArray) : Bool :=
+  startsWithAsciiLower msg "cannot lock ref '".toUTF8 &&
+    endsWithAsciiLower msg "'".toUTF8 &&
+    containsAsciiLower msg "': '".toUTF8 &&
+    containsAsciiLower msg "' exists; cannot create '".toUTF8
+
+private def notRepoPrefixes : Array ByteArray :=
   #[
     "not a git repository",
-    "must be run in a work tree",
-    "not allowed in a bare repository"
+    "this operation must be run in a work tree",
+    "must be run in a work tree"
   ].map String.toUTF8
 
-private def priorityNotFoundMarkers : Array ByteArray :=
-  #["did not match any", "is not a working tree"].map String.toUTF8
-
-private def alreadyExistsMarkers : Array ByteArray :=
-  #["already exists", "file exists"].map String.toUTF8
-
-private def branchInUseMarkers : Array ByteArray :=
+private def notRepoSuffixes : Array ByteArray :=
   #[
-    "is already used by worktree",
-    "is already checked out at",
-    "used by worktree at",
-    "cannot delete the branch",
-    "cannot remove a locked working tree",
-    "is a main working tree"
+    "not allowed in a bare repository",
+    "cannot be used in a bare repository"
   ].map String.toUTF8
 
-private def nothingToCommitMarkers : Array ByteArray :=
-  #["nothing to commit", "nothing added to commit", "no changes added to commit"].map String.toUTF8
+private def nothingToCommitPrefixes : Array ByteArray :=
+  #[
+    "nothing to commit",
+    "nothing added to commit",
+    "no changes added to commit"
+  ].map String.toUTF8
 
-private def conflictMarkers : Array ByteArray :=
+private def conflictPrefixes : Array ByteArray :=
   #[
     "merge conflict",
     "conflict (",
     "unresolved conflict",
-    "needs merge",
     "you have unmerged paths",
-    "unmerged files",
-    "because of unmerged",
+    "committing is not possible because you have unmerged files",
+    "exiting because of an unresolved conflict",
     "you need to resolve your current index first"
   ].map String.toUTF8
 
-private def dirtyWorktreeMarkers : Array ByteArray :=
+private def dirtyWorktreePrefixes : Array ByteArray :=
   #[
-    "not fully merged",
-    "would be overwritten by",
-    "would be removed by",
-    "contains modified or untracked files",
-    "your local changes to the following files",
-    "please commit your changes or stash them",
-    "cannot switch branch while",
+    "your local changes to the following files would be overwritten by ",
+    "your local changes to the following files would be removed by ",
+    "the following untracked working tree files would be overwritten by ",
+    "the following untracked working tree files would be removed by ",
+    "updating the following directories would lose untracked files in them",
+    "cannot switch branch while ",
     "working trees containing submodules cannot be moved or removed unless forced"
   ].map String.toUTF8
 
-private def notFoundMarkers : Array ByteArray :=
+private def notFoundPrefixes : Array ByteArray :=
   #[
     "not a valid object name",
     "not a valid commit name",
+    "not a valid branch point:",
     "not a valid ref",
-    "not a commit",
-    "a branch is expected, got",
+    "cannot switch branch to a non-commit",
+    "unable to read tree",
+    "a branch is expected, got ",
     "invalid reference:",
     "invalid object name",
     "unknown revision",
-    "ambiguous argument",
-    "does not exist in",
     "needed a single revision",
-    "bad revision",
-    "bad object",
-    "exists on disk, but not in",
+    "bad revision '",
+    "bad object ",
+    "could not parse object '",
     "no such ref",
-    "no commit on branch",
-    "does not have any commits yet"
+    "no commit on branch "
   ].map String.toUTF8
 
-private def missingTreeMarkers : Array ByteArray :=
-  #["does not exist in", "exists on disk, but not in", "not a valid object name"].map String.toUTF8
+private def isLeadingDirExists (msg : ByteArray) : Bool :=
+  let checkQuoted (pfx : ByteArray) : Bool :=
+    startsWithAsciiLower msg pfx &&
+      match afterLastSep? msg cannotChangeSep pfx.size with
+      | some reason =>
+        startsWithAsciiLower reason "file exists".toUTF8 ||
+          startsWithAsciiLower reason "not a directory".toUTF8
+      | none => false
+  (startsWithAsciiLower msg "cannot mkdir ".toUTF8 &&
+    match afterLastSep? msg colonSpaceSep 13 with
+    | some reason => startsWithAsciiLower reason "file exists".toUTF8
+    | none => false) ||
+    checkQuoted "could not create leading directories of '".toUTF8 ||
+    checkQuoted "could not create work tree dir '".toUTF8
+
+private def isMissingTreeDiag (msg : ByteArray) : Bool :=
+  startsWithAsciiLower msg "git cat-file: could not get object info".toUTF8 ||
+    startsWithAsciiLower msg "not a valid object name".toUTF8 ||
+    (startsWithAsciiLower msg "path '".toUTF8 &&
+      (hasQuotedOidAfter msg "' does not exist in '".toUTF8 ||
+        hasQuotedOidAfter msg "' exists on disk, but not in '".toUTF8))
+
+private def classifyDiag (msg : ByteArray) : Option GitError :=
+  let singleLine := !containsByte msg 0x0A
+  let noDot := stripTrailingDot msg
+  if startsWithAny msg notRepoPrefixes || (singleLine && endsWithAny noDot notRepoSuffixes) then
+    some .notARepo
+  else if startsWithAsciiLower msg "pathspec '".toUTF8 &&
+      endsWithAny noDot (#["' did not match any files", "' did not match any file(s) known to git",
+        "' did not match any"].map String.toUTF8) then
+    some .notFound
+  else if startsWithAsciiLower msg "'".toUTF8 &&
+      endsWithAsciiLower noDot "' is not a working tree".toUTF8 then
+    some .notFound
+  else if startsWithAsciiLower msg "'".toUTF8 &&
+      endsWithAsciiLower noDot "' is a main working tree".toUTF8 then
+    some .branchInUse
+  else if startsWithAsciiLower msg "'".toUTF8 &&
+      endsWithAny noDot (#["' contains modified or untracked files, use --force to delete it",
+        "' contains modified or untracked files"].map String.toUTF8) then
+    some .dirtyWorktree
+  else if isLeadingDirExists msg || isRefPrefixCollision msg ||
+      (startsWithAsciiLower msg "a branch named '".toUTF8 &&
+        endsWithAsciiLower noDot "' already exists".toUTF8) ||
+      (startsWithAsciiLower msg "'".toUTF8 &&
+        endsWithAsciiLower noDot "' already exists".toUTF8) then
+    some .alreadyExists
+  else if startsWithAsciiLower msg "cannot remove a locked working tree".toUTF8 ||
+      (startsWithAsciiLower msg "cannot force update the branch '".toUTF8 &&
+        containsAsciiLower msg "' used by worktree at '".toUTF8) ||
+      startsWithAsciiLower msg "cannot delete branch '".toUTF8 ||
+      startsWithAsciiLower msg "cannot delete the branch '".toUTF8 ||
+      hasQuotedRefThen msg "' is already used by worktree at '".toUTF8 ||
+      hasQuotedRefThen msg "' is already checked out at '".toUTF8 then
+    some .branchInUse
+  else if startsWithAny msg nothingToCommitPrefixes then
+    some .nothingToCommit
+  else if startsWithAny msg conflictPrefixes || (singleLine && endsWithAsciiLower msg ": needs merge".toUTF8) then
+    some .conflict
+  else if startsWithAny msg dirtyWorktreePrefixes ||
+      (startsWithAsciiLower msg "the branch '".toUTF8 &&
+        endsWithAsciiLower noDot "' is not fully merged".toUTF8) ||
+      (startsWithAsciiLower msg "entry '".toUTF8 &&
+        endsWithAsciiLower noDot "' not uptodate. cannot merge".toUTF8) then
+    some .dirtyWorktree
+  else if startsWithAny msg notFoundPrefixes || isMissingTreeDiag msg ||
+      (startsWithAsciiLower msg "object ".toUTF8 &&
+        endsWithAsciiLower noDot ", not a commit".toUTF8) ||
+      (match afterLastSep? msg colonSpaceSep 0 with
+        | some tail => startsWithAsciiLower tail "expected commit type, but the object dereferences to".toUTF8
+        | none => false) ||
+      (startsWithAsciiLower msg "ambiguous argument '".toUTF8 &&
+        containsAsciiLower msg ": unknown revision or path not in the working tree".toUTF8) ||
+      (startsWithAsciiLower msg "your current branch '".toUTF8 &&
+        endsWithAsciiLower noDot "' does not have any commits yet".toUTF8) ||
+      (startsWithAsciiLower msg "branch '".toUTF8 &&
+        endsWithAsciiLower noDot "' not found".toUTF8) then
+    some .notFound
+  else
+    none
+
+private def splitLines (bs : ByteArray) : Array ByteArray :=
+  let rec go : Nat → Nat → Nat → Array ByteArray → Array ByteArray
+    | 0, _, start, acc =>
+      if start < bs.size then acc.push (bs.extract start bs.size) else acc
+    | rem + 1, idx, start, acc =>
+      if h : idx < bs.size then
+        if bs[idx] == 0x0A then
+          let stop := if idx > start && bs[idx - 1]? == some 0x0D then idx - 1 else idx
+          go rem (idx + 1) (idx + 1) (acc.push (bs.extract start stop))
+        else
+          go rem (idx + 1) start acc
+      else if start < bs.size then
+        acc.push (bs.extract start bs.size)
+      else
+        acc
+  go bs.size 0 0 #[]
+
+private def classifyStdout (stdout : ByteArray) : Option GitError :=
+  let lines := (splitLines stdout).filter fun ln =>
+    match (ln[0]? : Option UInt8) with
+    | some 0x09 | some 0x20 | none => false
+    | some _ => true
+  if lines.any (startsWithAny · (#["conflict (", "merge conflict"].map String.toUTF8)) then
+    some .conflict
+  else if lines.any (startsWithAny · nothingToCommitPrefixes) then
+    some .nothingToCommit
+  else
+    none
 
 def isNotRepoOrMissing (res : RunResult) : Bool :=
   match res.status with
   | .exited _ =>
-    let err := res.stderr
-    if containsAsciiLower err cannotChangePrefix then
-      match cannotChangeReason? err with
+    if startsWithCannotChange res.stderr then
+      match cannotChangeReason? res.stderr with
       | some reason =>
-        containsAsciiLower reason "no such file or directory".toUTF8 ||
-          containsAsciiLower reason "not a directory".toUTF8
+        startsWithAsciiLower reason "no such file or directory".toUTF8 ||
+          startsWithAsciiLower reason "not a directory".toUTF8
       | none => false
     else
-      containsAsciiLower err "not a git repository".toUTF8
+      (extractDiagMessages res.stderr).any (startsWithAsciiLower · "not a git repository".toUTF8)
   | .signaled _ => false
 
 def isMissingTreePath (res : RunResult) : Bool :=
   match res.status with
   | .exited _ =>
-    !containsAsciiLower res.stderr cannotChangePrefix &&
-      hasAnyMarker res.stderr missingTreeMarkers
+    !startsWithCannotChange res.stderr &&
+      (extractDiagMessages res.stderr).any isMissingTreeDiag
   | .signaled _ => false
 
 def mapProcessError : ProcessError → GitError
@@ -684,41 +891,21 @@ def classifyGitFailure (res : RunResult) : GitError :=
   match res.status with
   | .signaled _ => .commandFailed
   | .exited _ =>
-    let err := res.stderr
-    let out := res.stdout
-    if containsAsciiLower err cannotChangePrefix then
-      match cannotChangeReason? err with
+    if startsWithCannotChange res.stderr then
+      match cannotChangeReason? res.stderr with
       | some reason =>
-        if containsAsciiLower reason "not a directory".toUTF8 then
+        if startsWithAsciiLower reason "not a directory".toUTF8 then
           .notARepo
-        else if containsAsciiLower reason "no such file or directory".toUTF8 then
+        else if startsWithAsciiLower reason "no such file or directory".toUTF8 then
           .notFound
         else
           .commandFailed
       | none => .commandFailed
-    else if hasAnyMarker err notRepoMarkers then
-      .notARepo
-    else if res.status == .exited 1 && err.isEmpty && hasAnyMarker out nothingToCommitMarkers then
-      .nothingToCommit
-    else if hasAnyMarker err priorityNotFoundMarkers then
-      .notFound
-    else if hasAnyMarker err alreadyExistsMarkers then
-      .alreadyExists
-    else if hasAnyMarker err branchInUseMarkers then
-      .branchInUse
-    else if hasAnyMarker err nothingToCommitMarkers then
-      .nothingToCommit
-    else if hasAnyMarker err conflictMarkers || hasAnyMarker out conflictMarkers then
-      .conflict
-    else if hasAnyMarker err dirtyWorktreeMarkers then
-      .dirtyWorktree
-    else if hasAnyMarker err notFoundMarkers ||
-        (containsAsciiLower err "branch '".toUTF8 && containsAsciiLower err "not found".toUTF8) then
-      .notFound
-    else if hasAnyMarker out nothingToCommitMarkers then
-      .nothingToCommit
     else
-      .commandFailed
+      let diags := extractDiagMessages res.stderr
+      match diags.findSome? classifyDiag with
+      | some err => err
+      | none => (classifyStdout res.stdout).getD .commandFailed
 
 def stdoutWithinCap (maxOutputBytes : Option Nat) (res : RunResult) : Bool :=
   maxOutputBytes.all (res.stdout.size ≤ ·)

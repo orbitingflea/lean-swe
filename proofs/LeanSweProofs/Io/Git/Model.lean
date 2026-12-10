@@ -12,13 +12,17 @@ host paths relevant to lookup and collision checks (`file`, `emptyDir`, `nonEmpt
 separately in `WorldState.otherPaths`.
 
 Every exported operation in `LeanSwe.Io.Git` is covered by `step`. Hash generation (`commit`),
-default initial branch naming and canonical `commonDir` selection (`init`; re-init matches by
-`mainPath`, or `commonDir` when `bare = true`), lowest-common-ancestor tie
-breaking (`mergeBase?`), and output traversal order (`status`, `diffNameStatus`, `listWorktrees`)
-remain intentionally unconstrained beyond their logical contracts. Operational faults
-(`.toolNotFound`, `.outputTooLarge`, `.timedOut`, and `.commandFailed`) are gated strictly behind
-the explicit boolean flags in `Env`, except that `opts.timeoutMs = some 0` yields `.error .timedOut`
-with unchanged state immediately after input validation.
+default initial branch naming and canonical `commonDir` selection (`init`; re-init matches an
+existing non-bare worktree when `bare = false`, an existing bare repository at `mainPath` when
+`bare = true`, and converts a non-bare repository's `commonDir` to bare when `bare = true`),
+lowest-common-ancestor tie breaking (`mergeBase?`), and output traversal order (`status`,
+`diffNameStatus`, `listWorktrees`) remain intentionally unconstrained beyond their logical
+contracts. Operational faults (`.toolNotFound`, `.outputTooLarge`, `.timedOut`, and
+`.commandFailed`) are gated strictly behind the explicit boolean flags in `Env`, except that
+`opts.timeoutMs = some 0` yields `.error .timedOut` with unchanged state immediately after input
+validation. Executable file modes, symlinks, submodules/gitlinks, ignore rules, configured branch
+upstreams, unmerged index stages, extended revision syntax such as peels/reflogs/tags, and host
+process, environment, or stdio state stay outside this logical model.
 -/
 
 namespace LeanSweProofs.Io.Git.Model
@@ -32,6 +36,11 @@ abbrev FileMap := Std.HashMap ByteArray ByteArray
 structure CommitNode where
   parents : List CommitId := []
   tree : FileMap := {}
+  message : String := ""
+  authorName : String := ""
+  authorEmail : String := ""
+  committerName : String := ""
+  committerEmail : String := ""
   deriving Inhabited
 
 /-- Logical state of a registered main or linked Git worktree. -/
@@ -44,6 +53,7 @@ structure WorktreeState where
   pruneReason : Option ByteArray := none
   index : FileMap := {}
   files : FileMap := {}
+  emptyDirs : Std.HashSet ByteArray := {}
   deriving Inhabited
 
 /-- Logical state of one Git repository sharing a single `commonDir`. -/
@@ -296,16 +306,78 @@ private def mapEq {κ α : Type} [BEq κ] [Hashable κ] (eq : α → α → Bool
         | some vb => eq va vb
         | none => false
 
+private def relSuffix? (base child : ByteArray) : Option ByteArray :=
+  if base == "/".toUTF8 && child.size > 1 && child[0]? == some 0x2F then
+    some (child.extract 1 child.size)
+  else if base.size < child.size && startsWithBytes child base && child[base.size]? == some 0x2F then
+    some (child.extract (base.size + 1) child.size)
+  else
+    none
+
+private def isPathUnder (base child : ByteArray) : Bool :=
+  base == child || (relSuffix? base child).isSome
+
+private def pathsOverlap (a b : ByteArray) : Bool :=
+  a != b && (isPathUnder a b || isPathUnder b a)
+
+private def branchNamesCollide (a b : RefName) : Bool :=
+  pathsOverlap a.raw.toUTF8 b.raw.toUTF8
+
+private def branchCollides (branches : Std.HashMap RefName CommitId) (br : RefName) : Bool :=
+  branches.fold (init := false) fun acc existing _ => acc || branchNamesCollide existing br
+
+private def hasFileOverlap (fm : FileMap) (p : ByteArray) : Bool :=
+  fm.fold (init := false) fun acc k _ => acc || pathsOverlap p k
+
+private def addStrictPrefixes (acc : Std.HashSet ByteArray) (rel : ByteArray) :
+    Std.HashSet ByteArray :=
+  let rec go : Nat → Nat → Std.HashSet ByteArray → Std.HashSet ByteArray
+    | 0, _, s => s
+    | rem + 1, idx, s =>
+      if h : idx < rel.size then
+        let s' := if rel[idx] == 0x2F && idx > 0 then s.insert (rel.extract 0 idx) else s
+        go rem (idx + 1) s'
+      else
+        s
+  go rel.size 0 acc
+
+private def allWtDirs (files : FileMap) (emptyDirs : Std.HashSet ByteArray) :
+    Std.HashSet ByteArray :=
+  let fromFiles := files.fold (init := ({} : Std.HashSet ByteArray)) fun acc k _ =>
+    addStrictPrefixes acc k
+  emptyDirs.fold (init := fromFiles) fun acc d => addStrictPrefixes (acc.insert d) d
+
+private def setEq (a b : Std.HashSet ByteArray) : Bool :=
+  a.size == b.size && a.fold (init := true) fun acc k => acc && b.contains k
+
 private def fileMapEq (a b : FileMap) : Bool :=
   mapEq (· == ·) a b
 
 private def commitNodeEq (a b : CommitNode) : Bool :=
-  a.parents == b.parents && fileMapEq a.tree b.tree
+  a.parents == b.parents && fileMapEq a.tree b.tree &&
+    a.message == b.message && a.authorName == b.authorName && a.authorEmail == b.authorEmail &&
+    a.committerName == b.committerName && a.committerEmail == b.committerEmail
 
-private def worktreeEq (a b : WorktreeState) : Bool :=
+private def worktreeEqNoDirs (a b : WorktreeState) : Bool :=
   a.head == b.head && a.isBare == b.isBare && a.isLocked == b.isLocked &&
     a.lockReason == b.lockReason && a.isPrunable == b.isPrunable &&
     a.pruneReason == b.pruneReason && fileMapEq a.index b.index && fileMapEq a.files b.files
+
+private def worktreeEq (a b : WorktreeState) : Bool :=
+  worktreeEqNoDirs a b && setEq (allWtDirs a.files a.emptyDirs) (allWtDirs b.files b.emptyDirs)
+
+private def emptyDirsAfterFileChange (oldFiles newFiles : FileMap)
+    (oldEmpty newEmpty : Std.HashSet ByteArray) : Bool :=
+  let oldDirs := allWtDirs oldFiles oldEmpty
+  let newDirs := allWtDirs newFiles newEmpty
+  let oldFileDirs := allWtDirs oldFiles {}
+  let newFileDirs := allWtDirs newFiles {}
+  let blockedByNewFile (d : ByteArray) : Bool :=
+    newFiles.fold (init := false) fun acc f _ => acc || isPathUnder f d
+  newDirs.fold (init := true) (fun acc d =>
+    acc && (newFileDirs.contains d || (oldDirs.contains d && !blockedByNewFile d))) &&
+  oldDirs.fold (init := true) fun acc d =>
+    acc && (blockedByNewFile d || oldFileDirs.contains d || newDirs.contains d)
 
 private def repoEq (a b : RepoState) : Bool :=
   a.mainPath == b.mainPath && mapEq commitNodeEq a.commits b.commits &&
@@ -351,7 +423,7 @@ private def isAcyclic (commits : Std.HashMap CommitId CommitNode) : Bool :=
   step commits.size {}
 
 private def validFileMap (fm : FileMap) : Bool :=
-  fm.fold (init := true) fun acc k _ => acc && validRelPath k
+  fm.fold (init := true) fun acc k _ => acc && validRelPath k && !hasFileOverlap fm k
 
 private def RepoState.isValid (r : RepoState) : Bool :=
   validAbsPath r.mainPath &&
@@ -361,65 +433,107 @@ private def RepoState.isValid (r : RepoState) : Bool :=
         node.parents.all r.commits.contains && validFileMap node.tree) &&
     isAcyclic r.commits &&
     r.branches.fold (init := true) (fun acc br cid =>
-      acc && validRefName br && r.commits.contains cid) &&
+      acc && validRefName br && r.commits.contains cid && !branchCollides r.branches br) &&
     r.worktrees.fold (init := true) fun acc wtPath wt =>
       let headOk := match wt.head with
         | .attached br (some cid) => validRefName br && r.branches.get? br == some cid
         | .attached br none => validRefName br && !r.branches.contains br
         | .detached cid => r.commits.contains cid
-      let bareOk := !wt.isBare || (wt.index.isEmpty && wt.files.isEmpty)
-      acc && validAbsPath wtPath && headOk && bareOk &&
+      let bareOk := !wt.isBare || (wt.index.isEmpty && wt.files.isEmpty && wt.emptyDirs.isEmpty)
+      let dirsOk := wt.emptyDirs.fold (init := true) fun ok d =>
+        ok && validRelPath d && !wt.files.contains d && !hasFileOverlap wt.files d
+      acc && validAbsPath wtPath && headOk && bareOk && dirsOk &&
         validFileMap wt.index && validFileMap wt.files
 
 private def WorldState.isValid (w : WorldState) : Bool :=
-  let (ok, _) := w.repos.fold (init := (true, ({} : Std.HashSet ByteArray))) fun (acc, seen) cd r =>
+  let initSeen : Std.HashSet (ByteArray × Bool) := {}
+  let initPaths : Std.HashSet ByteArray := {}
+  let (ok, _, wtPaths) := w.repos.fold (init := (true, initSeen, initPaths)) fun (acc, seen, paths) cd r =>
     if !acc || !validAbsPath cd || !r.isValid then
-      (false, seen)
+      (false, seen, paths)
     else
-      r.worktrees.fold (init := (true, seen)) fun (okWt, s) wtPath _ =>
-        if !okWt || s.contains wtPath then (false, s) else (true, s.insert wtPath)
-  ok && w.otherPaths.fold (init := true) fun acc p _ => acc && validAbsPath p
-
-private def relSuffix? (base child : ByteArray) : Option ByteArray :=
-  if base == "/".toUTF8 && child.size > 1 && child[0]? == some 0x2F then
-    some (child.extract 1 child.size)
-  else if base.size < child.size && startsWithBytes child base && child[base.size]? == some 0x2F then
-    some (child.extract (base.size + 1) child.size)
-  else
-    none
-
-private def isPathUnder (base child : ByteArray) : Bool :=
-  base == child || (relSuffix? base child).isSome
+      r.worktrees.fold (init := (true, seen, paths)) fun (okWt, s, ps) wtPath wt =>
+        let key := (wtPath, wt.isBare)
+        if !okWt || s.contains key then (false, s, ps)
+        else (true, s.insert key, ps.insert wtPath)
+  ok && w.otherPaths.fold (init := true) fun acc p _ =>
+    acc && validAbsPath p && !w.repos.contains p && !wtPaths.contains p
 
 private def isWorktreeFile (w : WorldState) (path : ByteArray) : Bool :=
   w.repos.fold (init := false) fun acc _ r =>
     acc || r.worktrees.fold (init := false) fun accWt wtPath wt =>
-      accWt || (!wt.isBare && match relSuffix? wtPath path with
+      accWt || (!wt.isBare && !wt.isPrunable && match relSuffix? wtPath path with
         | some rel => wt.files.contains rel
         | none => false)
 
+private def hasOtherFileAncestor (w : WorldState) (path : ByteArray) : Bool :=
+  w.otherPaths.fold (init := false) fun acc p kind =>
+    acc || (kind == .file && (relSuffix? p path).isSome)
+
+private def hasWorktreeFileAncestor (w : WorldState) (path : ByteArray) : Bool :=
+  w.repos.fold (init := false) fun acc _ r =>
+    acc || r.worktrees.fold (init := false) fun accWt wtPath wt =>
+      accWt || (!wt.isBare && !wt.isPrunable && match relSuffix? wtPath path with
+        | some rel => wt.files.fold (init := false) fun hit fk _ => hit || (relSuffix? fk rel).isSome
+        | none => false)
+
+private def hasFileAncestor (w : WorldState) (path : ByteArray) : Bool :=
+  hasOtherFileAncestor w path || hasWorktreeFileAncestor w path
+
+private def hasWorktreeDescendant (w : WorldState) (path : ByteArray) : Bool :=
+  w.repos.fold (init := false) fun acc _ r =>
+    acc || r.worktrees.fold (init := false) fun accWt wtPath wt =>
+      accWt || (!wt.isBare && !wt.isPrunable && match relSuffix? wtPath path with
+        | some rel => wt.files.fold (init := false) fun hit fk _ => hit || (relSuffix? rel fk).isSome
+        | none => false)
+
+private def hasBareWorktreeAt (w : WorldState) (path : ByteArray) : Bool :=
+  w.repos.fold (init := false) fun acc _ r =>
+    acc || (r.worktrees.get? path).any (·.isBare)
+
 private def locateRepo (w : WorldState) (repoPath : ByteArray) :
     Option (ByteArray × RepoState × Option (ByteArray × WorktreeState)) :=
-  match w.repos.get? repoPath with
-  | some r =>
-    match r.worktrees.get? repoPath with
-    | some wt => some (repoPath, r, some (repoPath, wt))
-    | none => some (repoPath, r, none)
-  | none =>
+  if w.otherPaths.get? repoPath == some .file || isWorktreeFile w repoPath ||
+      hasFileAncestor w repoPath then
+    none
+  else
+    let pickBetter
+        (cur : Option (Nat × Nat × ByteArray × RepoState × Option (ByteArray × WorktreeState)))
+        (len rank : Nat) (cd : ByteArray) (r : RepoState)
+        (wt? : Option (ByteArray × WorktreeState)) :=
+      match cur with
+      | none => some (len, rank, cd, r, wt?)
+      | some (bestLen, bestRank, _, _, _) =>
+        if len > bestLen || (len == bestLen && rank > bestRank) then
+          some (len, rank, cd, r, wt?)
+        else
+          cur
     let best := w.repos.fold (init := none) fun acc cd r =>
-      r.worktrees.fold (init := acc) fun cur wtPath wt =>
-        let matched := wtPath == repoPath || (!wt.isBare && isPathUnder wtPath repoPath)
-        if !matched then cur
-        else match cur with
-          | none => some (cd, r, wtPath, wt)
-          | some (_, _, bestPath, _) =>
-            if wtPath.size > bestPath.size then some (cd, r, wtPath, wt) else cur
-    best.bind fun (cd, r, wtPath, wt) =>
-      match relSuffix? wtPath repoPath with
-      | some rel =>
-        if w.otherPaths.get? repoPath == some .file || wt.files.contains rel then none
-        else some (cd, r, some (wtPath, wt))
-      | none => some (cd, r, some (wtPath, wt))
+      let acc1 :=
+        if isPathUnder cd repoPath then
+          match r.worktrees.get? cd with
+          | some wt =>
+            if wt.isBare then pickBetter acc cd.size 1 cd r (some (cd, wt))
+            else pickBetter acc cd.size 0 cd r none
+          | none => pickBetter acc cd.size 0 cd r none
+        else
+          acc
+      r.worktrees.fold (init := acc1) fun cur wtPath wt =>
+        if wt.isPrunable then cur
+        else
+          let matched := wtPath == repoPath || (isPathUnder wtPath repoPath && (
+            wt.isBare ||
+            match relSuffix? wtPath repoPath with
+            | some rel =>
+              (allWtDirs wt.files wt.emptyDirs).contains rel ||
+                w.otherPaths.get? repoPath == some .emptyDir ||
+                w.otherPaths.get? repoPath == some .nonEmptyDir
+            | none => false))
+          if matched then
+            pickBetter cur wtPath.size (if wt.isBare then 1 else 2) cd r (some (wtPath, wt))
+          else
+            cur
+    best.map fun (_, _, cd, r, wt?) => (cd, r, wt?)
 
 private def headCommit? : HeadState → Option CommitId
   | .attached _ c? => c?
@@ -598,9 +712,20 @@ private def sameSet {α : Type} [BEq α] (expected actual : Array α) : Bool :=
 
 private def branchCheckedOut (r : RepoState) (br : RefName) : Bool :=
   r.worktrees.fold (init := false) fun acc _ wt =>
-    acc || match wt.head with
+    acc || (!wt.isBare && match wt.head with
+      | .attached b _ => b == br
+      | .detached _ => false)
+
+private def clearBareBranchHeads (r : RepoState) (br : RefName) : RepoState :=
+  let wts := r.worktrees.fold (init := r.worktrees) fun acc p wt =>
+    let onBranch := match wt.head with
       | .attached b _ => b == br
       | .detached _ => false
+    if wt.isBare && onBranch then
+      acc.insert p { wt with head := .attached br none }
+    else
+      acc
+  { r with branches := r.branches.erase br, worktrees := wts }
 
 private def updateBranchHeads (r : RepoState) (br : RefName) (cid : CommitId) : RepoState :=
   let wts := r.worktrees.fold (init := r.worktrees) fun acc p wt =>
@@ -616,7 +741,31 @@ private def setWorktree (w : WorldState) (cd : ByteArray) (r : RepoState)
     (wtPath : ByteArray) (wt : WorktreeState) : WorldState :=
   setRepo w cd { r with worktrees := r.worktrees.insert wtPath wt }
 
+private def worldEqWithFlexEmptyDirs (w : WorldState) (cd : ByteArray) (r1 : RepoState)
+    (wtPath : ByteArray) (oldWt wtExp : WorktreeState) (w' : WorldState) : Bool :=
+  otherStatePreserved (some cd) none w w' &&
+    match w'.repos.get? cd with
+    | none => false
+    | some r' =>
+      r1.mainPath == r'.mainPath &&
+        mapEq commitNodeEq r1.commits r'.commits &&
+        mapEq (· == ·) r1.branches r'.branches &&
+        otherMapPreserved worktreeEq (some wtPath) r1.worktrees r'.worktrees &&
+        match r'.worktrees.get? wtPath with
+        | none => false
+        | some wtActual =>
+          worktreeEqNoDirs wtExp wtActual &&
+            emptyDirsAfterFileChange oldWt.files wtExp.files oldWt.emptyDirs wtActual.emptyDirs
+
 private def switchWouldClobber (curTree tgtTree : FileMap) (wt : WorktreeState) : Bool :=
+  let present := allKeys [wt.index, wt.files]
+  let cleanlyRemoved (q : ByteArray) : Bool :=
+    let cq := curTree.get? q
+    cq.isSome && (tgtTree.get? q).isNone &&
+      wt.index.get? q == cq && (wt.files.get? q == cq || (wt.files.get? q).isNone)
+  let hasDfConflict (p : ByteArray) : Bool :=
+    present.fold (init := false) fun hit q =>
+      hit || (pathsOverlap p q && !cleanlyRemoved q)
   (allKeys [curTree, tgtTree, wt.index, wt.files]).fold (init := false) fun dirty p =>
     if dirty then true
     else
@@ -625,14 +774,16 @@ private def switchWouldClobber (curTree tgtTree : FileMap) (wt : WorktreeState) 
       let i := wt.index.get? p
       let f := wt.files.get? p
       if c == t then false
-      else !(i == c && f == c) && !(i == t && f == t) && !(t.isNone && i == c && f.isNone)
+      else
+        let entryOk := (i == c && (f == c || f.isNone)) || (i == t && (t.isSome || f.isNone))
+        !entryOk || hasDfConflict p
 
 private def applyHardResetFiles (tgtTree : FileMap) (wt : WorktreeState) : FileMap :=
   (allKeys [tgtTree, wt.index, wt.files]).fold (init := {}) fun acc p =>
     match tgtTree.get? p with
     | some v => acc.insert p v
     | none =>
-      if wt.index.contains p then acc
+      if wt.index.contains p || hasFileOverlap tgtTree p then acc
       else match wt.files.get? p with
         | some v => acc.insert p v
         | none => acc
@@ -644,11 +795,14 @@ private def applySwitchTrees (curTree tgtTree : FileMap) (wt : WorktreeState) (r
   else
     let keys := allKeys [curTree, tgtTree, wt.index, wt.files]
     keys.fold (init := ({}, {})) fun (ix, fl) p =>
-      if curTree.get? p == tgtTree.get? p then
-        let ix' := match wt.index.get? p with | some v => ix.insert p v | none => ix
+      let c := curTree.get? p
+      let t := tgtTree.get? p
+      let i := wt.index.get? p
+      if c == t || i == t then
+        let ix' := match i with | some v => ix.insert p v | none => ix
         let fl' := match wt.files.get? p with | some v => fl.insert p v | none => fl
         (ix', fl')
-      else match tgtTree.get? p with
+      else match t with
         | some v => (ix.insert p v, fl.insert p v)
         | none => (ix, fl)
 
@@ -659,14 +813,59 @@ private def pathOccupiedByRepo (w : WorldState) (path : ByteArray) : Bool :=
 private def missingRepoErr (w : WorldState) (repoPath : ByteArray) : GitError :=
   match w.otherPaths.get? repoPath with
   | some .emptyDir | some .nonEmptyDir | some .file => .notARepo
-  | none => if isWorktreeFile w repoPath then .notARepo else .notFound
+  | none =>
+    if isWorktreeFile w repoPath || hasFileAncestor w repoPath then .notARepo else .notFound
 
-private def findInitRepo (w : WorldState) (path : ByteArray) (bare : Bool) :
-    Option (ByteArray × RepoState) :=
-  w.repos.fold (init := none) fun acc cd r =>
+private inductive InitTarget where
+  | reinit (cd : ByteArray)
+  | convertBare (cd : ByteArray) (r : RepoState)
+  | freshOnNonBare (existCd : ByteArray) (existR : RepoState)
+  | fresh (allowInitialFiles : Bool)
+
+private def findInitTarget (w : WorldState) (path : ByteArray) (bare : Bool) : InitTarget :=
+  let matched := w.repos.fold (init := (none : Option InitTarget)) fun acc cd r =>
     match acc with
     | some _ => acc
-    | none => if r.mainPath == path || (bare && cd == path) then some (cd, r) else none
+    | none =>
+      if !bare then
+        if (r.worktrees.get? path).any (!·.isBare) then some (.reinit cd) else none
+      else if r.mainPath == path && (r.worktrees.get? path).any (·.isBare) then
+        some (.reinit cd)
+      else if cd == path && (r.worktrees.get? path).isNone then
+        some (.convertBare cd r)
+      else if (r.worktrees.get? path).any (!·.isBare) then
+        some (.freshOnNonBare cd r)
+      else
+        none
+  match matched with
+  | some t => t
+  | none =>
+    let allowInitialFiles :=
+      w.otherPaths.get? path == some .nonEmptyDir ||
+        w.repos.contains path ||
+        hasBareWorktreeAt w path ||
+        hasWorktreeDescendant w path
+    .fresh allowInitialFiles
+
+private def pushIf (cond : Bool) (e : GitError) (es : List GitError) : List GitError :=
+  if cond && !es.contains e then e :: es else es
+
+private def isSinglePathRepo (path : ByteArray) (w' : WorldState) (cd? : Option ByteArray) : Bool :=
+  match cd? with
+  | none => true
+  | some cd =>
+    (w'.repos.get? cd).all fun r' =>
+      r'.worktrees.fold (init := true) fun ok p _ => ok && p == path
+
+private def otherReposPreserved2 (ex1? ex2? : Option ByteArray)
+    (a b : Std.HashMap ByteArray RepoState) : Bool :=
+  a.fold (init := true) (fun acc k va =>
+    acc && (ex1? == some k || ex2? == some k || (b.get? k).any (repoEq va))) &&
+  b.fold (init := true) fun acc k vb =>
+    acc && (ex1? == some k || ex2? == some k || (a.get? k).any (repoEq · vb))
+
+private def fileMapSubset (sub sup : FileMap) : Bool :=
+  sub.fold (init := true) fun acc k v => acc && sup.get? k == some v
 
 private def isTimedOutRes {β : Type} : Except GitError β → Bool
   | .error .timedOut => true
@@ -710,16 +909,16 @@ private def checkRead {β : Type} (env : Env) (opts : GitOptions) (w w' : WorldS
 
 private def checkMut {β : Type} (env : Env) (opts : GitOptions) (exemptCd? : Option ByteArray)
     (w w' : WorldState) (res : Except GitError β) (body : β → Bool)
-    (expectedErr? : Option GitError) (exemptPath? : Option ByteArray := none) : Bool :=
+    (allowedErrs : List GitError) (exemptPath? : Option ByteArray := none) : Bool :=
   if opts.timeoutMs == some 0 then
     isTimedOutRes res && worldEq w w'
   else match res with
     | .error e =>
       match checkFault env opts true exemptCd? exemptPath? w w' e with
       | some ok => ok
-      | none => worldEq w w' && expectedErr? == some e
+      | none => worldEq w w' && allowedErrs.contains e
     | .ok v =>
-      env.toolAvailable && expectedErr?.isNone && body v
+      env.toolAvailable && allowedErrs.isEmpty && body v
 
 private def isInvalidRes {β : Type} : Except GitError β → Bool
   | .error .invalidInput => true
@@ -734,74 +933,77 @@ private def stepWorktreeAddCore (env : Env) (w w' : WorldState) (repoPath : Byte
     let exempt? := loc?.map Prod.fst
     match loc? with
     | none =>
-      checkMut env opts none w w' res (fun _ => false) (some (missingRepoErr w repoPath))
-        (some wtOpts.path)
+      checkMut env opts none w w' res (fun _ => false) [missingRepoErr w repoPath] none
     | some (cd, r, wt?) =>
-      let blocked := pathOccupiedByRepo w wtOpts.path ||
-        match w.otherPaths.get? wtOpts.path with
-        | some .file | some .nonEmptyDir => true
-        | some .emptyDir | none => false
-      if blocked then
-        checkMut env opts exempt? w w' res (fun _ => false) (some .alreadyExists) (some wtOpts.path)
-      else
-        let next? : Except GitError RepoState :=
-          if wtOpts.detach then
-            match resolveRev r (wt?.map Prod.snd) (wtOpts.target?.getD "HEAD") with
-            | none => .error .notFound
-            | some cid =>
+      let srcWt? := (wt?.map Prod.snd) <|> r.worktrees.get? r.mainPath
+      let fileBlocked := w.otherPaths.get? wtOpts.path == some .file ||
+        isWorktreeFile w wtOpts.path || hasFileAncestor w wtOpts.path
+      let pathBlocked := pathOccupiedByRepo w wtOpts.path || fileBlocked ||
+        w.otherPaths.get? wtOpts.path == some .nonEmptyDir
+      let exemptPath? := if fileBlocked then none else some wtOpts.path
+      let pathErrs : List GitError := if pathBlocked then [.alreadyExists] else []
+      let (errs, repo'?) : List GitError × Option RepoState :=
+        if wtOpts.detach then
+          match resolveRev r srcWt? (wtOpts.target?.getD "HEAD") with
+          | none => (pushIf true .notFound pathErrs, none)
+          | some cid =>
+            let t := commitTree r cid
+            let nw : WorktreeState := { head := .detached cid, index := t, files := t }
+            (pathErrs, some { r with worktrees := r.worktrees.insert wtOpts.path nw })
+        else if let some br := wtOpts.newBranch? then
+          let nameTaken := r.branches.contains br || branchCollides r.branches br
+          match wtOpts.target? with
+          | some sp =>
+            let resolved? := resolveRev r srcWt? sp
+            let es := pathErrs |> pushIf nameTaken .alreadyExists |> pushIf resolved?.isNone .notFound
+            let next? := resolved?.map fun cid =>
               let t := commitTree r cid
-              let nw : WorktreeState := { head := .detached cid, index := t, files := t }
-              .ok { r with worktrees := r.worktrees.insert wtOpts.path nw }
-          else if let some br := wtOpts.newBranch? then
-            if r.branches.contains br then
-              .error .alreadyExists
-            else match wtOpts.target? with
-              | some sp =>
-                match resolveRev r (wt?.map Prod.snd) sp with
-                | none => .error .notFound
-                | some cid =>
-                  let t := commitTree r cid
-                  let r1 := updateBranchHeads r br cid
-                  let nw : WorktreeState := { head := .attached br (some cid), index := t, files := t }
-                  .ok { r1 with worktrees := r1.worktrees.insert wtOpts.path nw }
-              | none =>
-                match wt?.bind fun p => headCommit? p.2.head with
-                | some cid =>
-                  let t := commitTree r cid
-                  let r1 := updateBranchHeads r br cid
-                  let nw : WorktreeState := { head := .attached br (some cid), index := t, files := t }
-                  .ok { r1 with worktrees := r1.worktrees.insert wtOpts.path nw }
-                | none =>
-                  let nw : WorktreeState := { head := .attached br none }
-                  .ok { r with worktrees := r.worktrees.insert wtOpts.path nw }
-          else match wtOpts.target? with
-            | none => .error .invalidInput
-            | some sp =>
-              let br : RefName := { raw := sp }
-              match r.branches.get? br with
+              let r1 := updateBranchHeads r br cid
+              let nw : WorktreeState := { head := .attached br (some cid), index := t, files := t }
+              { r1 with worktrees := r1.worktrees.insert wtOpts.path nw }
+            (es, next?)
+          | none =>
+            match srcWt?.bind fun s => headCommit? s.head with
+            | some cid =>
+              let es := pushIf nameTaken .alreadyExists pathErrs
+              let t := commitTree r cid
+              let r1 := updateBranchHeads r br cid
+              let nw : WorktreeState := { head := .attached br (some cid), index := t, files := t }
+              (es, some { r1 with worktrees := r1.worktrees.insert wtOpts.path nw })
+            | none =>
+              if r.branches.isEmpty then
+                let nw : WorktreeState := { head := .attached br none }
+                (pathErrs, some { r with worktrees := r.worktrees.insert wtOpts.path nw })
+              else
+                let es := pathErrs |> pushIf nameTaken .alreadyExists |> pushIf true .notFound
+                (es, none)
+        else match wtOpts.target? with
+          | none => ([.invalidInput], none)
+          | some sp =>
+            let br : RefName := { raw := sp }
+            match r.branches.get? br with
+            | some cid =>
+              let es := pushIf (!wtOpts.force && branchCheckedOut r br) .branchInUse pathErrs
+              let t := commitTree r cid
+              let nw : WorktreeState := { head := .attached br (some cid), index := t, files := t }
+              (es, some { r with worktrees := r.worktrees.insert wtOpts.path nw })
+            | none =>
+              match resolveRev r srcWt? sp with
+              | none => (pushIf true .notFound pathErrs, none)
               | some cid =>
-                if !wtOpts.force && branchCheckedOut r br then
-                  .error .branchInUse
-                else
-                  let t := commitTree r cid
-                  let nw : WorktreeState := { head := .attached br (some cid), index := t, files := t }
-                  .ok { r with worktrees := r.worktrees.insert wtOpts.path nw }
-              | none =>
-                match resolveRev r (wt?.map Prod.snd) sp with
-                | none => .error .notFound
-                | some cid =>
-                  let t := commitTree r cid
-                  let nw : WorktreeState := { head := .detached cid, index := t, files := t }
-                  .ok { r with worktrees := r.worktrees.insert wtOpts.path nw }
-        match next? with
-        | .error e =>
-          checkMut env opts exempt? w w' res (fun _ => false) (some e) (some wtOpts.path)
-        | .ok r' =>
+                let t := commitTree r cid
+                let nw : WorktreeState := { head := .detached cid, index := t, files := t }
+                (pathErrs, some { r with worktrees := r.worktrees.insert wtOpts.path nw })
+      if !errs.isEmpty then
+        checkMut env opts exempt? w w' res (fun _ => false) errs exemptPath?
+      else match repo'? with
+        | none => false
+        | some r' =>
           let exp : WorldState := {
             repos := w.repos.insert cd r'
             otherPaths := w.otherPaths.erase wtOpts.path
           }
-          checkMut env opts exempt? w w' res (fun _ => worldEq exp w') none (some wtOpts.path)
+          checkMut env opts exempt? w w' res (fun _ => worldEq exp w') [] exemptPath?
 
 private def stepWorktreeRemoveCore (env : Env) (w w' : WorldState)
     (repoPath wtPath : ByteArray) (force : Bool) (opts : GitOptions)
@@ -812,18 +1014,18 @@ private def stepWorktreeRemoveCore (env : Env) (w w' : WorldState)
     let loc? := locateRepo w repoPath
     let exempt? := loc?.map Prod.fst
     match loc? with
-    | none => checkMut env opts none w w' res (fun _ => false) (some (missingRepoErr w repoPath))
+    | none => checkMut env opts none w w' res (fun _ => false) [missingRepoErr w repoPath]
     | some (cd, r, _) =>
       match r.worktrees.get? wtPath with
-      | none => checkMut env opts exempt? w w' res (fun _ => false) (some .notFound)
+      | none => checkMut env opts exempt? w w' res (fun _ => false) [.notFound]
       | some targetWt =>
         if wtPath == r.mainPath || targetWt.isLocked then
-          checkMut env opts exempt? w w' res (fun _ => false) (some .branchInUse)
-        else if !force && !(expectedStatus r targetWt).isEmpty then
-          checkMut env opts exempt? w w' res (fun _ => false) (some .dirtyWorktree)
+          checkMut env opts exempt? w w' res (fun _ => false) [.branchInUse]
+        else if !force && !targetWt.isPrunable && !(expectedStatus r targetWt).isEmpty then
+          checkMut env opts exempt? w w' res (fun _ => false) [.dirtyWorktree]
         else
           let exp := setRepo w cd { r with worktrees := r.worktrees.erase wtPath }
-          checkMut env opts exempt? w w' res (fun _ => worldEq exp w') none
+          checkMut env opts exempt? w w' res (fun _ => worldEq exp w') []
 
 private def allErrorVariants : List GitError :=
   [
@@ -840,19 +1042,84 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
     | .init path bare initialBranch? opts, .unit res =>
       if !validAbsPath path || !initialBranch?.all validRefName || !validGitOptions opts then
         isInvalidRes res && worldEq w w'
+      else if w.otherPaths.get? path == some .file || isWorktreeFile w path ||
+          hasFileAncestor w path then
+        checkMut env opts none w w' res (fun _ => false) [.alreadyExists] none
       else
-        match w.otherPaths.get? path with
-        | some .file =>
-          checkMut env opts none w w' res (fun _ => false) (some .alreadyExists) (some path)
-        | _ =>
-          match findInitRepo w path bare with
-          | some (cd, _) =>
-            checkMut env opts (some cd) w w' res (fun _ => worldEq w w') none (some path)
-          | none =>
-            let newCd? := w'.repos.fold (init := none) fun acc cd r' =>
-              match acc with
-              | some _ => acc
-              | none => if !w.repos.contains cd && r'.mainPath == path then some cd else none
+        let findNewCd : Option ByteArray :=
+          w'.repos.fold (init := none) fun acc cd r' =>
+            match acc with
+            | some _ => acc
+            | none => if !w.repos.contains cd && r'.mainPath == path then some cd else none
+        let validFreshRepo (cd : ByteArray) (allowInitialFiles : Bool) (r' : RepoState) : Bool :=
+          validAbsPath cd && !w.repos.contains cd && r'.mainPath == path &&
+            r'.commits.isEmpty && r'.branches.isEmpty && r'.worktrees.size == 1 &&
+            match r'.worktrees.get? path with
+            | some wt =>
+              match wt.head with
+              | .attached br none =>
+                validRefName br &&
+                  initialBranch?.all (· == br) &&
+                  wt.isBare == bare &&
+                  !wt.isLocked && wt.lockReason.isNone &&
+                  !wt.isPrunable && wt.pruneReason.isNone &&
+                  wt.index.isEmpty &&
+                  (if !bare && allowInitialFiles then true else wt.files.isEmpty && wt.emptyDirs.isEmpty)
+              | _ => false
+            | none => false
+        match findInitTarget w path bare with
+        | .reinit cd =>
+          checkMut env opts (some cd) w w' res (fun _ => worldEq w w') [] none
+        | .convertBare cd r =>
+          let okBody (_ : Unit) : Bool :=
+            match r.worktrees.get? r.mainPath with
+            | none => false
+            | some mainWt =>
+              let bareWt : WorktreeState :=
+                { mainWt with isBare := true, index := {}, files := {}, emptyDirs := {} }
+              worldEq (setWorktree w cd r r.mainPath bareWt) w'
+          checkMut env opts (some cd) w w' res okBody [] none
+        | .freshOnNonBare existCd existR =>
+          let newCd? := findNewCd
+          let singlePathOk := isSinglePathRepo path w' newCd?
+          if opts.timeoutMs == some 0 then
+            isTimedOutRes res && worldEq w w'
+          else match res with
+            | .error e =>
+              let faultAllowed := match e with
+                | .timedOut => env.timedOut && opts.timeoutMs.isSome
+                | .outputTooLarge => env.outputLimitHit && opts.maxOutputBytes.isSome
+                | .commandFailed => env.hostFailure
+                | .toolNotFound => !env.toolAvailable && worldEq w w'
+                | _ => false
+              faultAllowed && singlePathOk &&
+                otherReposPreserved2 newCd? (some existCd) w.repos w'.repos &&
+                mapEq (· == ·) w.otherPaths w'.otherPaths
+            | .ok () =>
+              env.toolAvailable && singlePathOk &&
+                otherReposPreserved2 newCd? (some existCd) w.repos w'.repos &&
+                mapEq (· == ·) w.otherPaths w'.otherPaths &&
+                match newCd? with
+                | none => false
+                | some cd =>
+                  (w'.repos.get? cd).any (validFreshRepo cd false) &&
+                    match existR.worktrees.get? path, w'.repos.get? existCd with
+                    | some oldWt, some existR' =>
+                      existR.mainPath == existR'.mainPath &&
+                        mapEq commitNodeEq existR.commits existR'.commits &&
+                        mapEq (· == ·) existR.branches existR'.branches &&
+                        otherMapPreserved worktreeEq (some path) existR.worktrees existR'.worktrees &&
+                        match existR'.worktrees.get? path with
+                        | none => false
+                        | some newWt =>
+                          oldWt.head == newWt.head && oldWt.isBare == newWt.isBare &&
+                            oldWt.isLocked == newWt.isLocked && oldWt.lockReason == newWt.lockReason &&
+                            oldWt.isPrunable == newWt.isPrunable && oldWt.pruneReason == newWt.pruneReason &&
+                            fileMapEq oldWt.index newWt.index && fileMapSubset oldWt.files newWt.files
+                    | _, _ => false
+        | .fresh allowInitialFiles =>
+          let newCd? := findNewCd
+          isSinglePathRepo path w' newCd? &&
             checkMut env opts newCd? w w' res (fun _ =>
               match newCd? with
               | none => false
@@ -860,25 +1127,9 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
                 match w'.repos.get? cd with
                 | none => false
                 | some r' =>
-                  validAbsPath cd && !w.repos.contains cd && r'.mainPath == path &&
-                    match r'.worktrees.get? path with
-                    | some wt =>
-                      match wt.head with
-                      | .attached br none =>
-                        validRefName br &&
-                          initialBranch?.all (· == br) &&
-                          let expRepo : RepoState := {
-                            mainPath := path
-                            worktrees := ({} : Std.HashMap ByteArray WorktreeState).insert path
-                              { head := .attached br none, isBare := bare }
-                          }
-                          let expWorld : WorldState := {
-                            repos := w.repos.insert cd expRepo
-                            otherPaths := w.otherPaths.erase path
-                          }
-                          worldEq expWorld w'
-                      | _ => false
-                    | none => false) none (some path)
+                  validFreshRepo cd allowInitialFiles r' &&
+                    otherMapPreserved repoEq (some cd) w.repos w'.repos &&
+                    mapEq (· == ·) (w.otherPaths.erase path) w'.otherPaths) [] (some path)
     | .isRepo repoPath opts, .bool res =>
       if !validAbsPath repoPath || !validGitOptions opts then
         isInvalidRes res && worldEq w w'
@@ -891,14 +1142,15 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
         | none => checkRead env opts w w' res (fun _ => false) (some (missingRepoErr w repoPath))
         | some (_, _, some (wtPath, wt)) =>
           if wt.isBare then checkRead env opts w w' res (fun _ => false) (some .notARepo)
-          else checkRead env opts w w' res (· == wtPath) none
+          else checkRead env opts w w' res (fun p => p == wtPath && opts.maxOutputBytes.all (p.size ≤ ·)) none
         | some (_, _, none) => checkRead env opts w w' res (fun _ => false) (some .notARepo)
     | .commonDir repoPath opts, .bytes res =>
       if !validAbsPath repoPath || !validGitOptions opts then
         isInvalidRes res && worldEq w w'
       else match locateRepo w repoPath with
         | none => checkRead env opts w w' res (fun _ => false) (some (missingRepoErr w repoPath))
-        | some (cd, _, _) => checkRead env opts w w' res (· == cd) none
+        | some (cd, _, _) =>
+          checkRead env opts w w' res (fun p => p == cd && opts.maxOutputBytes.all (p.size ≤ ·)) none
     | .headState repoPath opts, .head res =>
       if !validAbsPath repoPath || !validGitOptions opts then
         isInvalidRes res && worldEq w w'
@@ -918,7 +1170,8 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
           let target? := (wt?.map Prod.snd) <|> r.worktrees.get? r.mainPath
           match resolveRev r target? rev with
           | none => checkRead env opts w w' res (fun _ => false) (some .notFound)
-          | some cid => checkRead env opts w w' res (· == cid) none
+          | some cid =>
+            checkRead env opts w w' res (fun c => c == cid && opts.maxOutputBytes.all (c.hex.toUTF8.size ≤ ·)) none
     | .isAncestor repoPath ancestor descendant opts, .bool res =>
       if !validAbsPath repoPath || !validCommitId ancestor || !validCommitId descendant ||
           !validGitOptions opts then
@@ -995,162 +1248,206 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
           !validGitOptions opts then
         isInvalidRes res && worldEq w w'
       else match locateRepo w repoPath with
-        | none => checkMut env opts none w w' res (fun _ => false) (some (missingRepoErr w repoPath))
+        | none => checkMut env opts none w w' res (fun _ => false) [missingRepoErr w repoPath]
         | some (cd, r, some (wtPath, wt)) =>
           if wt.isBare then
-            checkMut env opts (some cd) w w' res (fun _ => false) (some .notARepo)
+            checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
           else
             let known := allKeys [wt.index, wt.files]
-            let allMatched := paths.all fun f => known.fold (init := false) fun ok k => ok || isPathUnder f k
-            if !paths.isEmpty && !allMatched then
-              checkMut env opts (some cd) w w' res (fun _ => false) (some .notFound)
+            let wtDirs := allWtDirs wt.files wt.emptyDirs
+            let dotGit := ".git".toUTF8
+            let definitelyMatches (f : ByteArray) : Bool :=
+              known.fold (init := false) (fun ok k => ok || isPathUnder f k) ||
+                wtDirs.contains f || f == dotGit
+            let isDotGitSub (f : ByteArray) : Bool :=
+              wtPath == r.mainPath && (relSuffix? dotGit f).isSome
+            let definitelyMissing := paths.any fun f => !definitelyMatches f && !isDotGitSub f
+            let maybeMissing := paths.any fun f => !definitelyMatches f && isDotGitSub f
+            let newIndex := known.fold (init := ({} : FileMap)) fun acc k =>
+              let src? := if matchesPathFilters paths k then wt.files.get? k else wt.index.get? k
+              match src? with
+              | some v => acc.insert k v
+              | none => acc
+            let exp := setWorktree w cd r wtPath { wt with index := newIndex }
+            if !paths.isEmpty && definitelyMissing then
+              checkMut env opts (some cd) w w' res (fun _ => false) [.notFound]
+            else if !paths.isEmpty && maybeMissing then
+              checkMut env opts (some cd) w w' res (fun _ => worldEq exp w') [] ||
+                checkMut env opts (some cd) w w' res (fun _ => false) [.notFound]
             else
-              let newIndex := known.fold (init := ({} : FileMap)) fun acc k =>
-                let src? := if matchesPathFilters paths k then wt.files.get? k else wt.index.get? k
-                match src? with
-                | some v => acc.insert k v
-                | none => acc
-              let exp := setWorktree w cd r wtPath { wt with index := newIndex }
-              checkMut env opts (some cd) w w' res (fun _ => worldEq exp w') none
+              checkMut env opts (some cd) w w' res (fun _ => worldEq exp w') []
         | some (cd, _, none) =>
-          checkMut env opts (some cd) w w' res (fun _ => false) (some .notARepo)
+          checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
     | .commit repoPath commitOpts opts, .commit res =>
       if !validAbsPath repoPath || !validCommitOptions commitOpts || !validGitOptions opts then
         isInvalidRes res && worldEq w w'
       else match locateRepo w repoPath with
-        | none => checkMut env opts none w w' res (fun _ => false) (some (missingRepoErr w repoPath))
+        | none => checkMut env opts none w w' res (fun _ => false) [missingRepoErr w repoPath]
         | some (cd, r, some (wtPath, wt)) =>
           if wt.isBare then
-            checkMut env opts (some cd) w w' res (fun _ => false) (some .notARepo)
-          else if !commitOpts.allowEmpty && fileMapEq wt.index (headTree r wt) then
-            checkMut env opts (some cd) w w' res (fun _ => false) (some .nothingToCommit)
+            checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
           else
-            checkMut env opts (some cd) w w' res (fun cid =>
-              let parents := (headCommit? wt.head).toList
-              let node : CommitNode := { parents, tree := wt.index }
-              let cidOk := validCommitId cid && match r.commits.get? cid with
-                | none => true
-                | some existing => commitNodeEq existing node
-              if !cidOk then false
-              else
-                let r1 := { r with commits := r.commits.insert cid node }
-                let r2 := match wt.head with
-                  | .attached br _ => updateBranchHeads r1 br cid
-                  | .detached _ =>
-                    { r1 with worktrees := r1.worktrees.insert wtPath { wt with head := .detached cid } }
-                worldEq (setRepo w cd r2) w') none
+            let nothing := !commitOpts.allowEmpty && fileMapEq wt.index (headTree r wt)
+            let refCollides := match wt.head with
+              | .attached br none => branchCollides r.branches br
+              | _ => false
+            let errs := [] |> pushIf nothing .nothingToCommit |> pushIf refCollides .alreadyExists
+            if !errs.isEmpty then
+              checkMut env opts (some cd) w w' res (fun _ => false) errs
+            else
+              checkMut env opts (some cd) w w' res (fun cid =>
+                let parents := (headCommit? wt.head).toList
+                let node : CommitNode := {
+                  parents
+                  tree := wt.index
+                  message := commitOpts.message
+                  authorName := commitOpts.authorName
+                  authorEmail := commitOpts.authorEmail
+                  committerName := commitOpts.committerName?.getD commitOpts.authorName
+                  committerEmail := commitOpts.committerEmail?.getD commitOpts.authorEmail
+                }
+                let cidOk := validCommitId cid && match r.commits.get? cid with
+                  | none => true
+                  | some existing => commitNodeEq existing node
+                if !cidOk then false
+                else
+                  let r1 := { r with commits := r.commits.insert cid node }
+                  let r2 := match wt.head with
+                    | .attached br _ => updateBranchHeads r1 br cid
+                    | .detached _ =>
+                      { r1 with worktrees := r1.worktrees.insert wtPath { wt with head := .detached cid } }
+                  worldEq (setRepo w cd r2) w') []
         | some (cd, _, none) =>
-          checkMut env opts (some cd) w w' res (fun _ => false) (some .notARepo)
+          checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
     | .createBranch repoPath branch startPoint? force opts, .unit res =>
       if !validAbsPath repoPath || !validRefName branch || !startPoint?.all validRev ||
           !validGitOptions opts then
         isInvalidRes res && worldEq w w'
       else match locateRepo w repoPath with
-        | none => checkMut env opts none w w' res (fun _ => false) (some (missingRepoErr w repoPath))
+        | none => checkMut env opts none w w' res (fun _ => false) [missingRepoErr w repoPath]
         | some (cd, r, wt?) =>
-          if r.branches.contains branch && !force then
-            checkMut env opts (some cd) w w' res (fun _ => false) (some .alreadyExists)
-          else if r.branches.contains branch && branchCheckedOut r branch then
-            checkMut env opts (some cd) w w' res (fun _ => false) (some .branchInUse)
-          else
-            let target? := (wt?.map Prod.snd) <|> r.worktrees.get? r.mainPath
-            match resolveRev r target? (startPoint?.getD "HEAD") with
-            | none => checkMut env opts (some cd) w w' res (fun _ => false) (some .notFound)
+          let target? := (wt?.map Prod.snd) <|> r.worktrees.get? r.mainPath
+          let resolved? := resolveRev r target? (startPoint?.getD "HEAD")
+          let existsBr := r.branches.contains branch
+          let collides := branchCollides r.branches branch
+          let errs := []
+            |> pushIf ((existsBr && !force) || collides) .alreadyExists
+            |> pushIf (existsBr && branchCheckedOut r branch) .branchInUse
+            |> pushIf resolved?.isNone .notFound
+          if !errs.isEmpty then
+            checkMut env opts (some cd) w w' res (fun _ => false) errs
+          else match resolved? with
+            | none => false
             | some cid =>
               let exp := setRepo w cd (updateBranchHeads r branch cid)
-              checkMut env opts (some cd) w w' res (fun _ => worldEq exp w') none
+              checkMut env opts (some cd) w w' res (fun _ => worldEq exp w') []
     | .deleteBranch repoPath branch force opts, .unit res =>
       if !validAbsPath repoPath || !validRefName branch || !validGitOptions opts then
         isInvalidRes res && worldEq w w'
       else match locateRepo w repoPath with
-        | none => checkMut env opts none w w' res (fun _ => false) (some (missingRepoErr w repoPath))
+        | none => checkMut env opts none w w' res (fun _ => false) [missingRepoErr w repoPath]
         | some (cd, r, wt?) =>
           if branchCheckedOut r branch then
-            checkMut env opts (some cd) w w' res (fun _ => false) (some .branchInUse)
+            checkMut env opts (some cd) w w' res (fun _ => false) [.branchInUse]
           else match r.branches.get? branch with
-            | none => checkMut env opts (some cd) w w' res (fun _ => false) (some .notFound)
+            | none => checkMut env opts (some cd) w w' res (fun _ => false) [.notFound]
             | some branchCid =>
               let target? := (wt?.map Prod.snd) <|> r.worktrees.get? r.mainPath
               let merged := match target?.bind fun wt => headCommit? wt.head with
                 | some headCid => isAncestorRel r branchCid headCid
                 | none => false
               if !force && !merged then
-                checkMut env opts (some cd) w w' res (fun _ => false) (some .dirtyWorktree)
+                checkMut env opts (some cd) w w' res (fun _ => false) [.dirtyWorktree]
               else
-                let exp := setRepo w cd { r with branches := r.branches.erase branch }
-                checkMut env opts (some cd) w w' res (fun _ => worldEq exp w') none
+                let exp := setRepo w cd (clearBareBranchHeads r branch)
+                checkMut env opts (some cd) w w' res (fun _ => worldEq exp w') []
     | .switch repoPath target force opts, .unit res =>
       if !validAbsPath repoPath || !validSwitchTarget target || !validGitOptions opts then
         isInvalidRes res && worldEq w w'
       else match locateRepo w repoPath with
-        | none => checkMut env opts none w w' res (fun _ => false) (some (missingRepoErr w repoPath))
+        | none => checkMut env opts none w w' res (fun _ => false) [missingRepoErr w repoPath]
         | some (cd, r, some (wtPath, wt)) =>
           if wt.isBare then
-            checkMut env opts (some cd) w w' res (fun _ => false) (some .notARepo)
+            checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
           else
             let curTree := headTree r wt
             let sameBranch (br : RefName) : Bool :=
               match wt.head with
               | .attached cur _ => cur == br
               | .detached _ => false
-            let plan? : Except GitError (RepoState × HeadState × FileMap) :=
+            let (planErrs, plan?) : List GitError × Option (RepoState × HeadState × FileMap) :=
               match target with
               | .branch br =>
                 match r.branches.get? br with
-                | none => .error .notFound
+                | none => ([.notFound], none)
                 | some cid =>
-                  if !sameBranch br && branchCheckedOut r br then .error .branchInUse
-                  else .ok (r, .attached br (some cid), commitTree r cid)
+                  if !sameBranch br && branchCheckedOut r br then ([.branchInUse], none)
+                  else ([], some (r, .attached br (some cid), commitTree r cid))
               | .create br startPoint? resetBranch =>
-                if r.branches.contains br && !resetBranch then
-                  .error .alreadyExists
-                else if resetBranch && !sameBranch br && branchCheckedOut r br then
-                  .error .branchInUse
-                else match startPoint? with
-                  | some sp =>
-                    match resolveRev r (some wt) sp with
-                    | none => .error .notFound
-                    | some cid =>
-                      let r' := updateBranchHeads r br cid
-                      .ok (r', .attached br (some cid), commitTree r cid)
+                let existing? := r.branches.get? br
+                let collides := branchCollides r.branches br
+                let inUse := existing?.isSome && !sameBranch br && branchCheckedOut r br
+                match startPoint? with
+                | some sp =>
+                  let resolved? := resolveRev r (some wt) sp
+                  let es := []
+                    |> pushIf ((existing?.isSome && !resetBranch) || collides) .alreadyExists
+                    |> pushIf inUse .branchInUse
+                    |> pushIf resolved?.isNone .notFound
+                  let p? := resolved?.map fun cid =>
+                    (updateBranchHeads r br cid, .attached br (some cid), commitTree r cid)
+                  (es, p?)
+                | none =>
+                  match headCommit? wt.head with
+                  | some cid =>
+                    let es := []
+                      |> pushIf ((existing?.isSome && !resetBranch) || collides) .alreadyExists
+                      |> pushIf inUse .branchInUse
+                    (es, some (updateBranchHeads r br cid, .attached br (some cid), commitTree r cid))
                   | none =>
-                    match headCommit? wt.head with
-                    | some cid =>
-                      let r' := updateBranchHeads r br cid
-                      .ok (r', .attached br (some cid), commitTree r cid)
-                    | none => .ok (r, .attached br none, {})
+                    -- Switching with `-c`/`-C` and no start point from an unborn HEAD leaves the index and worktree untouched.
+                    match existing? with
+                    | some existingCid =>
+                      let es := []
+                        |> pushIf (!resetBranch) .alreadyExists
+                        |> pushIf inUse .branchInUse
+                      (es, some (r, .attached br (some existingCid), curTree))
+                    | none => ([], some (r, .attached br none, curTree))
               | .detach rev =>
                 match resolveRev r (some wt) rev with
-                | none => .error .notFound
-                | some cid => .ok (r, .detached cid, commitTree r cid)
-            match plan? with
-            | .error e => checkMut env opts (some cd) w w' res (fun _ => false) (some e)
-            | .ok (r1, newHead, tgtTree) =>
-              if !force && switchWouldClobber curTree tgtTree wt then
-                checkMut env opts (some cd) w w' res (fun _ => false) (some .dirtyWorktree)
-              else
-                let resetWt := force && !(target matches .create _ none _)
-                let (newIndex, newFiles) := applySwitchTrees curTree tgtTree wt resetWt
-                let wt' := { wt with head := newHead, index := newIndex, files := newFiles }
-                let exp := setWorktree w cd r1 wtPath wt'
-                checkMut env opts (some cd) w w' res (fun _ => worldEq exp w') none
+                | none => ([.notFound], none)
+                | some cid => ([], some (r, .detached cid, commitTree r cid))
+            if !planErrs.isEmpty then
+              checkMut env opts (some cd) w w' res (fun _ => false) planErrs
+            else match plan? with
+              | none => false
+              | some (r1, newHead, tgtTree) =>
+                if !force && switchWouldClobber curTree tgtTree wt then
+                  checkMut env opts (some cd) w w' res (fun _ => false) [.dirtyWorktree]
+                else
+                  let resetWt := force && !(target matches .create _ none _)
+                  let (newIndex, newFiles) := applySwitchTrees curTree tgtTree wt resetWt
+                  let wtExp := { wt with head := newHead, index := newIndex, files := newFiles }
+                  checkMut env opts (some cd) w w' res
+                    (fun _ => worldEqWithFlexEmptyDirs w cd r1 wtPath wt wtExp w') []
         | some (cd, _, none) =>
-          checkMut env opts (some cd) w w' res (fun _ => false) (some .notARepo)
+          checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
     | .reset repoPath mode rev opts, .unit res =>
       if !validAbsPath repoPath || !validRev rev || !validGitOptions opts then
         isInvalidRes res && worldEq w w'
       else match locateRepo w repoPath with
-        | none => checkMut env opts none w w' res (fun _ => false) (some (missingRepoErr w repoPath))
+        | none => checkMut env opts none w w' res (fun _ => false) [missingRepoErr w repoPath]
         | some (cd, r, wt?) =>
           let target? := wt? <|> (r.worktrees.get? r.mainPath).map (r.mainPath, ·)
           match target? with
-          | none => checkMut env opts (some cd) w w' res (fun _ => false) (some .notARepo)
+          | none => checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
           | some (wtPath, wt) =>
             match resolveRev r (some wt) rev with
-            | none => checkMut env opts (some cd) w w' res (fun _ => false) (some .notFound)
+            | none => checkMut env opts (some cd) w w' res (fun _ => false) [.notFound]
             | some cid =>
-              if wt.isBare && mode != .soft then
-                checkMut env opts (some cd) w w' res (fun _ => false) (some .notARepo)
+              -- Bare repositories reject both `--mixed` and `--hard`; a non-bare commonDir allows `--mixed` and rejects `--hard`.
+              if (wt.isBare && mode != .soft) || (wt?.isNone && mode == .hard) then
+                checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
               else
                 let tgtTree := commitTree r cid
                 let r1 := match wt.head with
@@ -1158,12 +1455,16 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
                   | .detached _ =>
                     { r with worktrees := r.worktrees.insert wtPath { wt with head := .detached cid } }
                 let wt1 := (r1.worktrees.get? wtPath).getD wt
-                let wt2 := match mode with
-                  | .soft => wt1
-                  | .mixed => { wt1 with index := tgtTree }
-                  | .hard => { wt1 with index := tgtTree, files := applyHardResetFiles tgtTree wt1 }
-                let exp := setWorktree w cd r1 wtPath wt2
-                checkMut env opts (some cd) w w' res (fun _ => worldEq exp w') none
+                match mode with
+                | .soft =>
+                  checkMut env opts (some cd) w w' res (fun _ => worldEq (setWorktree w cd r1 wtPath wt1) w') []
+                | .mixed =>
+                  let wt2 := { wt1 with index := tgtTree }
+                  checkMut env opts (some cd) w w' res (fun _ => worldEq (setWorktree w cd r1 wtPath wt2) w') []
+                | .hard =>
+                  let wt2 := { wt1 with index := tgtTree, files := applyHardResetFiles tgtTree wt1 }
+                  checkMut env opts (some cd) w w' res
+                    (fun _ => worldEqWithFlexEmptyDirs w cd r1 wtPath wt1 wt2 w') []
     | .listWorktrees repoPath opts, .worktrees res =>
       if !validAbsPath repoPath || !validGitOptions opts then
         isInvalidRes res && worldEq w w'
@@ -1198,6 +1499,8 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
                 stepWorktreeRemoveCore cleanupEnv trace.post w' repoPath wtOpts.path true opts (.ok ())
             | some (.ok _), .err ce =>
               stepWorktreeRemoveCore cleanupEnv trace.post w' repoPath wtOpts.path true opts (.error ce)
+            | some (.ok _), .threw _ =>
+              cleanupEnv.hostFailure && otherStatePreserved exempt? none trace.post w'
             | some (.error expectedErr), .threw actualErr =>
               expectedErr == actualErr &&
                 (stepWorktreeRemoveCore cleanupEnv trace.post w' repoPath wtOpts.path true opts (.ok ()) ||
