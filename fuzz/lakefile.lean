@@ -110,6 +110,10 @@ target random_fuzz.o pkg : System.FilePath :=
 extern_lib libleanswe_fuzz_random pkg := do
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "leanswe_fuzz_random") #[← random_fuzz.o.fetch]
 
+@[default_target]
+lean_exe «leanswe-slotpool-probe» where
+  root := `Fuzz.SlotPool.Probe
+
 target stdio_fuzz.o pkg : System.FilePath :=
   buildCObj pkg "stdio_fuzz.o" (pkg.dir / "Fuzz" / "Stdio" / "stdio_fuzz.c")
 
@@ -129,4 +133,4 @@ lean_exe «leanswe-tempdir-probe» where
 lean_exe «leanswe-fuzz» where
   root := `Fuzz.Main
   moreLinkArgs := rlimitWrapLinkArgs ++ #["-Wl,--wrap=getrandom"]
-  needs := #[«leanswe-compress-probe», «leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-stdio-probe», «leanswe-fs-probe», «leanswe-tempdir-probe»]
+  needs := #[«leanswe-compress-probe», «leanswe-envvars-probe», «leanswe-process-probe», «leanswe-process-rlimit», «leanswe-slotpool-probe», «leanswe-stdio-probe», «leanswe-fs-probe», «leanswe-tempdir-probe»]
