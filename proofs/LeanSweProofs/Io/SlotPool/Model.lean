@@ -10,10 +10,33 @@ open LeanSwe.Io.Fs LeanSwe.Io.SlotPool LeanSweProofs.World LeanSweProofs.Io
 def validateAbsPath (p : ByteArray) : Bool :=
   Fs.Model.validateAbsPath p
 
+/-- Filesystem entry kind tracked for pool-owned artifacts. -/
+inductive EntryKind where
+  | file
+  | dir
+  | symlink
+  | other
+  deriving BEq, DecidableEq
+
+/-- Returns the filesystem entry kind present at `p`, if any. -/
+def entryKindAt (w : World) (m : Fs.Model.HostMeta) (p : AbsPath) : Option EntryKind :=
+  match w.fs.nodes.get? p with
+  | some (.file _ _) => some .file
+  | some (.dir _) => some .dir
+  | some (.symlink _) => some .symlink
+  | none => if m.others.contains p then some .other else none
+
+/-- Keeps entries of `artifacts` whose path still has the same `EntryKind` in `(w, m)`. -/
+def pruneArtifacts (artifacts : Std.HashMap AbsPath EntryKind) (w : World)
+    (m : Fs.Model.HostMeta) : Std.HashMap AbsPath EntryKind :=
+  artifacts.fold (init := {}) fun acc k kind =>
+    if entryKindAt w m k == some kind then acc.insert k kind else acc
+
 structure State where
   world : World := {}
   host : Fs.Model.HostMeta := {}
   held : Std.HashSet (ByteArray × Nat) := {}
+  poolArtifacts : Std.HashMap AbsPath EntryKind := {}
   deriving Inhabited
 
 structure ActionTrace (α ε : Type) where
@@ -96,8 +119,15 @@ private def hostBaseEq (a b : Fs.Model.HostMeta)
     setEq a.mounts b.mounts &&
     setEq expectedDeadCwds b.deadCwds
 
+private def mapAll {α : Type} (mp : Std.HashMap AbsPath α) (p : AbsPath → α → Bool) : Bool :=
+  mp.fold (init := true) fun acc k v => acc && p k v
+
+private def keysAll (w : World) (m : Fs.Model.HostMeta) (p : AbsPath → Bool) : Bool :=
+  mapAll w.fs.nodes (fun k _ => p k) && mapAll m.others (fun k _ => p k)
+
 private def stateValid (s : State) : Bool :=
-  s.world.isValid && s.host.isValid s.world
+  s.world.isValid && s.host.isValid s.world &&
+    mapAll s.poolArtifacts fun k kind => entryKindAt s.world s.host k == some kind
 
 private def stateEq (a b : State) : Bool :=
   mapEq a.world.fs.nodes b.world.fs.nodes &&
@@ -105,14 +135,62 @@ private def stateEq (a b : State) : Bool :=
     hostBaseEq a.host b.host &&
     mapEq a.host.owners b.host.owners &&
     mapEq a.host.others b.host.others &&
-    setEq a.held b.held
+    setEq a.held b.held &&
+    mapEq a.poolArtifacts b.poolArtifacts
 
 private def isStrictDesc (root p : AbsPath) : Bool :=
   root.segments.length < p.segments.length && root.segments.isPrefixOf p.segments
 
-private def expectedOwner (m : Fs.Model.HostMeta) (par : AbsPath) (parMode : UInt32) :
-    UInt32 × UInt32 :=
-  (m.euid, if (parMode &&& 0o2000) != 0 then (Fs.Model.ownerOf m par).2 else m.egid)
+/-- Projects `prev` pool-owned artifacts from `(wBefore, mBefore)` to `(wAfter, mAfter)` for strict
+descendants of `poolRoot?` outside `created`. -/
+def nextArtifacts (poolRoot? : Option AbsPath) (created : List AbsPath)
+    (prev : Std.HashMap AbsPath EntryKind) (wBefore : World) (mBefore : Fs.Model.HostMeta)
+    (wAfter : World) (mAfter : Fs.Model.HostMeta) : Std.HashMap AbsPath EntryKind :=
+  match poolRoot? with
+  | none => prev
+  | some root =>
+    let inScope (k : AbsPath) : Bool := isStrictDesc root k && !created.contains k
+    let kept := prev.fold (init := {}) fun acc k kind =>
+      if inScope k then
+        match entryKindAt wAfter mAfter k with
+        | some kind' => acc.insert k kind'
+        | none => acc
+      else
+        acc.insert k kind
+    let addNew (acc : Std.HashMap AbsPath EntryKind) (k : AbsPath) (kind : EntryKind) :=
+      if inScope k && !Fs.Model.existsAt wBefore mBefore k then acc.insert k kind else acc
+    let withNodes := wAfter.fs.nodes.fold (init := kept) fun acc k v =>
+      let kind := match v with
+        | .file _ _ => .file
+        | .dir _ => .dir
+        | .symlink _ => .symlink
+      addNew acc k kind
+    mAfter.others.fold (init := withNodes) fun acc k _ => addNew acc k .other
+
+private def inGroup (m : Fs.Model.HostMeta) (gid : UInt32) : Bool :=
+  gid == m.egid || m.groups.contains gid
+
+private def createdOwnerOk (mAfter : Fs.Model.HostMeta) (par : AbsPath) (ancGid : UInt32)
+    (k : AbsPath) : Bool :=
+  match mAfter.owners.get? k with
+  | none => false
+  | some (uid, gid) =>
+    Fs.Model.isPrivileged mAfter ||
+      (uid == mAfter.euid &&
+        (inGroup mAfter gid || gid == (Fs.Model.ownerOf mAfter par).2 || gid == ancGid))
+
+private def ownerChangeOk (mBefore mAfter : Fs.Model.HostMeta) (k : AbsPath) : Bool :=
+  match mBefore.owners.get? k, mAfter.owners.get? k with
+  | some (u0, g0), some (u1, g1) =>
+    (u0, g0) == (u1, g1) ||
+      Fs.Model.isPrivileged mBefore ||
+      (u0 == mBefore.euid && u1 == mBefore.euid && inGroup mBefore g1)
+  | _, _ => false
+
+private def sameEntryAt (a b : State) (k : AbsPath) : Bool :=
+  a.world.fs.nodes.get? k == b.world.fs.nodes.get? k &&
+    a.host.others.get? k == b.host.others.get? k &&
+    a.host.owners.get? k == b.host.owners.get? k
 
 private def pathSearchableFrom (w : World) (m : Fs.Model.HostMeta) (root p : AbsPath) : Bool :=
   go root.segments (p.segments.drop root.segments.length)
@@ -126,108 +204,148 @@ where
       | some (.dir mode) => !Fs.Model.permDenied m next mode 1 && go nextSegs rest
       | _ => false
 
-private def writableParent? (root : AbsPath) (w : World) (m : Fs.Model.HostMeta)
-    (k : AbsPath) : Option (AbsPath × UInt32) := do
-  guard (isStrictDesc root k)
-  let some (.dir rootMode) := w.fs.nodes.get? root | none
-  guard (!Fs.Model.permDenied m root rootMode 1 && pathSearchableFrom w m root k)
-  let par ← k.parent?
-  let some (.dir parMode) := w.fs.nodes.get? par | none
-  guard (!Fs.Model.permDenied m par parMode 3)
-  return (par, parMode)
+private def parentRemovable (root : AbsPath) (w : World) (m : Fs.Model.HostMeta)
+    (k : AbsPath) : Bool :=
+  isStrictDesc root k &&
+    match k.parent? with
+    | none => false
+    | some par =>
+      match w.fs.nodes.get? par with
+      | some (.dir parMode) =>
+        !Fs.Model.permDenied m par parMode 3 &&
+          !m.mounts.contains k &&
+          (Fs.Model.isPrivileged m ||
+            (parMode &&& 0o1000) == 0 ||
+            Fs.Model.isOwned m par ||
+            Fs.Model.isOwned m k)
+      | _ => false
 
-private def validNewPoolNode (root : AbsPath) (w : World) (m : Fs.Model.HostMeta) (k : AbsPath)
-    (v : Node) : Bool :=
-  match writableParent? root w m k with
-  | none => false
-  | some (par, parMode) =>
-    m.owners.get? k == some (expectedOwner m par parMode) &&
-      match v with
-      | .file data mode =>
-        data.isEmpty && (mode &&& 0o7000) == 0 && (mode &&& m.umask) == 0
-      | .dir mode =>
-        (mode &&& 0o5000) == 0 &&
-          (mode &&& 0o2000) == (parMode &&& 0o2000) &&
-          (mode &&& m.umask) == 0
-      | .symlink _ => false
+private def dirEmptyable (root : AbsPath) (s : State) (dir : AbsPath) : Bool :=
+  keysAll s.world s.host fun c =>
+    !isStrictDesc dir c || (s.poolArtifacts.contains c && parentRemovable root s.world s.host c)
+
+private def validNewPoolEntry (root : AbsPath) (created : List AbsPath) (wSim : World)
+    (mSim : Fs.Model.HostMeta) (before after : State) (k : AbsPath) : Bool :=
+  isStrictDesc root k &&
+    match k.parent?, wSim.fs.nodes.get? root with
+    | some par, some (.dir rootMode) =>
+      !Fs.Model.permDenied mSim root rootMode 1 &&
+        let rec goInter (cur : List ByteArray) : List ByteArray → Bool
+          | [] | [_] => true
+          | seg :: more =>
+            let nextSegs := cur ++ [seg]
+            let mid : AbsPath := ⟨nextSegs⟩
+            let midOk :=
+              !Fs.Model.existsAt before.world before.host mid ||
+                (before.poolArtifacts.get? mid).any (· != .dir)
+            midOk && (after.world.fs.nodes.get? mid matches some (.dir _)) &&
+              goInter nextSegs more
+        let rec checkAnc (ancSegs : List ByteArray) : List ByteArray → Bool
+          | [] => false
+          | last :: rest =>
+            let anc : AbsPath := ⟨ancSegs⟩
+            let segs := last :: rest
+            let hereOk :=
+              (Fs.Model.existsAt before.world before.host anc || created.contains anc) &&
+                (after.world.fs.nodes.get? anc matches some (.dir _)) &&
+                (match wSim.fs.nodes.get? anc with
+                  | some (.dir ancMode) => !Fs.Model.permDenied mSim anc ancMode 3
+                  | _ => false) &&
+                pathSearchableFrom wSim mSim root anc &&
+                goInter ancSegs segs &&
+                segs.all (·.size <= 255) &&
+                createdOwnerOk after.host par (Fs.Model.ownerOf mSim anc).2 k
+            hereOk ||
+              match rest with
+              | [] => false
+              | _ => checkAnc (ancSegs ++ [last]) rest
+        checkAnc root.segments (k.segments.drop root.segments.length)
+    | _, _ => false
+
+private def validReleaseReplace (beforeRel after : State) (k : AbsPath) : Bool :=
+  match k.parent?, k.segments.getLast? with
+  | some par, some base =>
+    base.size <= 255 && createdOwnerOk after.host par (Fs.Model.ownerOf beforeRel.host par).2 k
+  | _, _ => false
+
+private def artifactTransitionOk (root : AbsPath) (validCreate : AbsPath → Bool)
+    (before after : State) (k : AbsPath) (kBefore : EntryKind) : Bool :=
+  sameEntryAt before after k ||
+    let replaceOk :=
+      parentRemovable root before.world before.host k &&
+        (kBefore != .dir || dirEmptyable root before k) &&
+        validCreate k
+    match entryKindAt after.world after.host k with
+    | none => parentRemovable root before.world before.host k
+    | some kAfter =>
+      if kAfter == kBefore then
+        let contentOk := match kBefore with
+          | .symlink => before.world.fs.nodes.get? k == after.world.fs.nodes.get? k
+          | _ => true
+        (contentOk && ownerChangeOk before.host after.host k) || replaceOk
+      else
+        replaceOk
+
+private def expectedDeadCwds (before after : State) : Std.HashSet Pid :=
+  before.world.procs.table.fold (init := before.host.deadCwds) fun dc pid p =>
+    if (before.world.fs.nodes.get? p.cwd matches some (.dir _)) &&
+        (!(after.world.fs.nodes.get? p.cwd matches some (.dir _)) ||
+          !ownerChangeOk before.host after.host p.cwd) then
+      dc.insert pid
+    else dc
+
+private def framedWorld (poolRoot? : Option AbsPath) (created : List AbsPath)
+    (wSim : World) (mSim : Fs.Model.HostMeta) (allowNew : Bool)
+    (validCreate : AbsPath → Bool) (before after : State) : Bool :=
+  let inScope (k : AbsPath) : Bool :=
+    poolRoot?.any fun root => isStrictDesc root k && !created.contains k
+  let beforeOk (k : AbsPath) : Bool :=
+    match poolRoot? with
+    | some root =>
+      if isStrictDesc root k && !created.contains k then
+        match before.poolArtifacts.get? k with
+        | some kBefore => artifactTransitionOk root validCreate before after k kBefore
+        | none => sameEntryAt before after k
+      else sameEntryAt before after k
+    | none => sameEntryAt before after k
+  let afterOk (k : AbsPath) : Bool :=
+    Fs.Model.existsAt before.world before.host k ||
+      (created.contains k &&
+        after.world.fs.nodes.get? k == wSim.fs.nodes.get? k &&
+        after.host.others.get? k == mSim.others.get? k &&
+        after.host.owners.get? k == mSim.owners.get? k) ||
+      (allowNew && inScope k && validCreate k)
+  procsEq before.world.procs after.world.procs &&
+    hostBaseEq before.host after.host (expectedDeadCwds before after) &&
+    keysAll before.world before.host beforeOk &&
+    keysAll after.world after.host afterOk &&
+    mapEq after.poolArtifacts
+      (nextArtifacts poolRoot? created before.poolArtifacts before.world before.host
+        after.world after.host)
 
 private def fsFramed (poolRoot? : Option AbsPath) (created : List AbsPath)
     (wSim : World) (mSim : Fs.Model.HostMeta) (before after : State) : Bool :=
-  let validPoolNew (k : AbsPath) : Bool :=
-    poolRoot?.any fun root =>
-      match after.world.fs.nodes.get? k with
-      | some v => validNewPoolNode root after.world after.host k v
-      | none => false
-  procsEq before.world.procs after.world.procs &&
-    hostBaseEq before.host after.host &&
-    before.world.fs.nodes.fold (init := true) (fun acc k v =>
-      acc && after.world.fs.nodes.get? k == some v) &&
-    after.world.fs.nodes.fold (init := true) (fun acc k v =>
-      acc && (before.world.fs.nodes.contains k ||
-        (created.contains k && wSim.fs.nodes.get? k == some v) ||
-        validPoolNew k)) &&
-    mapEq before.host.others after.host.others &&
-    before.host.owners.fold (init := true) (fun acc k v =>
-      acc && after.host.owners.get? k == some v) &&
-    after.host.owners.fold (init := true) fun acc k v =>
-      acc && (before.host.owners.contains k ||
-        (created.contains k && mSim.owners.get? k == some v) ||
-        validPoolNew k)
+  let validCreate (k : AbsPath) : Bool :=
+    poolRoot?.any fun root => validNewPoolEntry root created wSim mSim before after k
+  framedWorld poolRoot? created wSim mSim true validCreate before after
 
-private def resolvesToDir (s : State) (poolPath resolvedDir : AbsPath) : Bool :=
-  match Fs.Model.resolvePath s.world s.host poolPath .followFinal with
-  | .found dir _ _ => dir == resolvedDir
-  | _ => false
-
-private def acquireWorldFramed (poolPath resolvedDir : AbsPath) (created : List AbsPath)
+private def acquireWorldFramed (resolvedDir : AbsPath) (created : List AbsPath)
     (wSim : World) (mSim : Fs.Model.HostMeta) (before after : State) : Bool :=
   fsFramed (some resolvedDir) created wSim mSim before after &&
-    resolvesToDir after poolPath resolvedDir &&
     (after.world.fs.nodes.get? resolvedDir matches some (.dir _)) &&
     created.all fun k => after.world.fs.nodes.get? k matches some (.dir _)
 
-private def releaseRemovable (root : AbsPath) (beforeAcq preAcq beforeRel : State)
-    (k : AbsPath) : Bool :=
-  !beforeAcq.world.fs.nodes.contains k &&
-    preAcq.world.fs.nodes.contains k &&
-    preAcq.world.fs.nodes.get? k == beforeRel.world.fs.nodes.get? k &&
-    preAcq.host.owners.get? k == beforeRel.host.owners.get? k &&
-    match writableParent? root beforeRel.world beforeRel.host k with
-    | none => false
-    | some (par, parMode) =>
-      !beforeRel.host.mounts.contains k &&
-        (Fs.Model.isPrivileged beforeRel.host ||
-          (parMode &&& 0o1000) == 0 ||
-          Fs.Model.isOwned beforeRel.host par ||
-          Fs.Model.isOwned beforeRel.host k)
+private def releaseWorldFramed (resolvedDir : AbsPath) (beforeRel after : State) : Bool :=
+  framedWorld (some resolvedDir) [] beforeRel.world beforeRel.host false
+    (validReleaseReplace beforeRel after) beforeRel after
 
-private def releaseWorldFramed (poolPath resolvedDir : AbsPath)
-    (beforeAcq preAcq beforeRel after : State) : Bool :=
-  let removable (k : AbsPath) : Bool :=
-    releaseRemovable resolvedDir beforeAcq preAcq beforeRel k
-  let expectedDeadCwds := beforeRel.world.procs.table.fold (init := beforeRel.host.deadCwds)
-    fun dc pid p =>
-      if (beforeRel.world.fs.nodes.get? p.cwd matches some (.dir _)) &&
-          !after.world.fs.nodes.contains p.cwd then
-        dc.insert pid
-      else dc
-  procsEq beforeRel.world.procs after.world.procs &&
-    hostBaseEq beforeRel.host after.host expectedDeadCwds &&
-    beforeRel.world.fs.nodes.fold (init := true) (fun acc k v =>
-      acc && match after.world.fs.nodes.get? k with
-        | some va => va == v
-        | none => removable k) &&
-    after.world.fs.nodes.fold (init := true) (fun acc k v =>
-      acc && beforeRel.world.fs.nodes.get? k == some v) &&
-    mapEq beforeRel.host.others after.host.others &&
-    beforeRel.host.owners.fold (init := true) (fun acc k v =>
-      acc && match after.host.owners.get? k with
-        | some va => va == v
-        | none => removable k) &&
-    after.host.owners.fold (init := true) (fun acc k v =>
-      acc && beforeRel.host.owners.get? k == some v) &&
-    (!resolvesToDir beforeRel poolPath resolvedDir ||
-      resolvesToDir after poolPath resolvedDir)
+private def actionArtifactsOk (pre tracePost : State) : Bool :=
+  mapAll pre.poolArtifacts (fun k kind =>
+    match tracePost.poolArtifacts.get? k with
+    | some kind' => kind' == kind
+    | none => true) &&
+    mapAll tracePost.poolArtifacts fun k _ =>
+      pre.poolArtifacts.contains k || !sameEntryAt pre tracePost k
 
 private inductive PoolPrep where
   | ready (resolved : AbsPath) (dirMode : UInt32) (wAfter : World) (mAfter : Fs.Model.HostMeta)
@@ -280,6 +398,17 @@ private def preparePool (w : World) (m : Fs.Model.HostMeta) (poolPath : AbsPath)
     if errs.contains .notFound then simMkdirP poolPath w m may
     else .failed (mapFsErrs errs) may w m []
 
+/-- Returns the `(resolvedPoolDir?, createdDirs)` scope used by `nextArtifacts` for `cfg`. -/
+def poolArtifactScope (cfg : PoolConfig) (w : World) (m : Fs.Model.HostMeta) :
+    Option AbsPath × List AbsPath :=
+  if mustRejectConfig cfg then (none, [])
+  else match Fs.Model.parseCanonical? cfg.poolDir with
+    | none => (none, [])
+    | some poolPath =>
+      match preparePool w m poolPath with
+      | .ready resolvedDir _ _ _ created _ => (some resolvedDir, created)
+      | .failed .. => (none, [])
+
 private def stickyRegDenied (m : Fs.Model.HostMeta) (dir : AbsPath) (dirMode : UInt32)
     (entry : AbsPath) : Bool :=
   let uid := (Fs.Model.ownerOf m entry).1
@@ -313,7 +442,9 @@ private def slotErrors (env : Env) (w : World) (m : Fs.Model.HostMeta) (dir : Ab
             let unwritable := Fs.Model.permDenied m k fMode 6 || sticky
             (ut || usable, uw || unwritable, nr)
           | .dir subMode =>
-            (ut || !Fs.Model.permDenied m k subMode 3, uw, nr || isDirect)
+            let usable :=
+              !Fs.Model.permDenied m k subMode 3 || !Fs.Model.permDenied m k subMode 4
+            (ut || usable, uw || Fs.Model.permDenied m k subMode 3, nr || isDirect)
           | .symlink _ => (ut, uw, nr || isDirect)
         else (ut, uw, nr)
     let hasNonReg := m.others.fold (init := hasNonReg0) fun nr k _ =>
@@ -401,8 +532,10 @@ targeting the same directory share one lease set and distinct directories do not
 resolved pool's held set must be disjoint from `env.alwaysBusy`. Configurations satisfying
 `mustRejectConfig` must return `.err .invalidInput`; configurations satisfying `mayRejectConfig`
 (`totalSlots >= UInt64.size`) may either return `.err .invalidInput` or proceed against the
-filesystem state. Rejected configurations leave `world`, `host`, and `held` unchanged and satisfy
-`maxWorkNs + timeoutSlackNs`.
+filesystem state. Rejected configurations leave `world`, `host`, `held`, and `poolArtifacts`
+unchanged and satisfy `maxWorkNs + timeoutSlackNs`. `State.poolArtifacts` tracks ghost ownership of
+pool-created entries by mapping each artifact path to its `EntryKind`, and every state checked by
+`step` requires each tracked pair to match `entryKindAt`.
 
 For accepted configurations, pool resolution follows symbolic links via `Fs.Model.resolvePath` and
 simulates top-down creation of missing prefixes via `Fs.Model.step` `.mkdir` only on `.notFound`.
@@ -410,22 +543,39 @@ Slot-level checks inspect `resolvedDir` permissions and reachable descendants wi
 internal lock file names. On a searchable, non-writable `resolvedDir`, any reachable regular file
 granting read or write access (regardless of `fs.protected_regular`, which is evaluated against
 each file's parent directory without a privilege exemption and kept in the optional error set
-alongside missing read-write access) or any reachable searchable writable subdirectory allows
-acquisition or `.noSlot` instead of forcing failure. Setting `env.lockingSupported = false`
-requires `.err .unsupported` (or an applicable slot-level error, including when `resolvedDir` is
-not searchable), and a clean ready directory with `env.lockingSupported = true` forbids every
-`.err` outcome. Every pre-existing node, special file, and owner remains unchanged across
-acquisition, error, and `.noSlot` transitions, including strict descendants of `resolvedDir` and
-every intermediate entry along `cfg.poolDir`. Newly created directories in the simulated missing
-prefix chain must match the mode and ownership produced by `Fs.Model.step` `.mkdir`. When
-`resolvedDir` is searchable, acquisition, `.noSlot`, and error transitions may also add only new
-empty regular files or directories beneath `resolvedDir` inside reachable searchable writable
-parents with matching creation ownership, `umask`-cleared permissions, and directory setgid
-inheritance. Release leaves other nodes, special files, and owners unchanged, adds no entries, may
-remove only strict descendants of `resolvedDir` created during acquisition that stayed unchanged
-across `action` in reachable removable parents, records in `host.deadCwds` every process whose
-directory `cwd` release removes, and preserves `cfg.poolDir` resolution when it resolved to
-`resolvedDir` after `action`.
+alongside missing read-write access) or any reachable subdirectory granting read access or both
+write and search access allows acquisition or `.noSlot` instead of forcing failure. Any reachable
+subdirectory lacking write or search access adds `.permissionDenied` to the optional error set.
+Setting `env.lockingSupported = false` requires `.err .unsupported` (or an applicable slot-level
+error, including when `resolvedDir` is not searchable), and a clean ready directory with
+`env.lockingSupported = true` forbids every `.err` outcome. Every pre-existing non-artifact node,
+special file, and owner remains unchanged everywhere across acquisition, error, and `.noSlot`
+transitions, including strict descendants of `resolvedDir` and intermediate entries along
+`cfg.poolDir`. Newly created directories in the simulated missing prefix chain stay outside
+`poolArtifacts` and must match the mode and ownership produced by `Fs.Model.step` `.mkdir`. When
+`resolvedDir` is searchable, acquisition, `.noSlot`, and ready error transitions may add new
+`.file` (arbitrary bytes), `.dir`, `.symlink`, or `host.others` entries strictly beneath
+`resolvedDir` below a pre-existing or simulated-created ancestor that is reachable, searchable, and
+writable in the simulated post-`mkdir` state, with each intermediate path absent beforehand (or a
+non-directory pool artifact replaced by a directory) and a directory afterward, each newly added
+path segment at most 255 bytes, and creation ownership either privileged or having `uid = euid` and
+`gid` equal to `egid`, a supplementary group, the immediate parent's post-transition `gid`, or that
+ancestor's simulated `gid`. Tracked `poolArtifacts` strictly beneath `resolvedDir` outside the
+simulated missing prefix chain may be kept unchanged, updated in place with the same `EntryKind`
+(obeying POSIX `chown` owner-change rules, with symlink targets immutable unless replaced),
+removed when the immediate parent in the pre-transition world is a searchable writable directory
+satisfying mount and sticky-directory removal rules, or replaced when both that removal check (plus
+emptiability for same-kind directory replacement) and creation constraints hold. Release adds no
+entries outside `trace.post.poolArtifacts`, preserves all non-artifact entries (including caller
+entries created by `action`), and permits the same keep, in-place update, removal, and replacement
+transitions on tracked strict descendants of `resolvedDir`, validating replacement basename length
+(`<= 255` bytes) and creation ownership against the immediate parent without requiring ancestors
+above that parent to stay searchable. Both acquisition-side and release transitions update
+`host.deadCwds` for every process whose pre-transition directory `cwd` stops being a directory or
+changes owner outside in-place `chown` rules, and project `poolArtifacts` deterministically via
+`nextArtifacts`. Across `action`, `trace.post` must remain valid, keep any retained
+`pre.poolArtifacts` path at its prior `EntryKind`, and not add entries that were absent from
+`pre.poolArtifacts` and unchanged in `nodes`, `others`, and `owners`.
 
 `acquireElapsedNs` is the monotonic duration in nanoseconds spent inside `withSlot` prior to
 entering `action` (for `.leased` and `.threw`) or prior to returning (for `.noSlot` and `.err`).
@@ -473,7 +623,7 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (s : State) (acquireElapse
     let hasEventuallyFree := !allSlotsPossiblyBusy cfg.totalSlots poolHeld env.alwaysBusy {}
     guard (disjoint poolHeld env.alwaysBusy && (env.freeAtNs.isNone || hasEventuallyFree))
     let (must, may) := slotErrors env wDir mDir resolvedDir dirMode baseMay
-    let acqFramed := acquireWorldFramed poolPath resolvedDir created wDir mDir s
+    let acqFramed := acquireWorldFramed resolvedDir created wDir mDir s
     let possiblyFull :=
       allSlotsPossiblyBusy cfg.totalSlots poolHeld env.alwaysBusy env.sometimesBusy
     let checkAcquired (slot : Nat) (expected : Except ε α) : Option State := do
@@ -484,16 +634,15 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (s : State) (acquireElapse
       guard (acquireTimingOk possiblyFull policy cfg.pollIntervalMs acquireElapsedNs
         env.timeoutSlackNs env.maxWorkNs env.freeAtNs)
       guard (trace.calls == 1 && trace.slot? == some slot)
-      guard (stateValid pre && stateValid trace.post)
+      guard (stateValid pre && stateValid trace.post && actionArtifactsOk pre trace.post)
       guard (acqFramed pre && setEq pre.held expectedHeld)
       guard (setEq trace.post.held expectedHeld && exceptOptEq trace.result? expected)
-      guard (releaseWorldFramed poolPath resolvedDir s pre trace.post post && setEq post.held s.held)
+      guard (releaseWorldFramed resolvedDir trace.post post && setEq post.held s.held)
       return post
     match out with
     | .err actual =>
       guard ((must.contains actual || may.contains actual) && cleanTrace && workOk &&
         fsFramed (some resolvedDir) created wDir mDir s post &&
-        (!resolvesToDir s poolPath resolvedDir || resolvesToDir post poolPath resolvedDir) &&
         setEq post.held s.held)
       return post
     | .noSlot =>
