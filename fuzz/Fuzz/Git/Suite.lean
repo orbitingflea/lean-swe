@@ -1529,11 +1529,89 @@ private def runDirectedAmbiguousHeadDefaults (root : ByteArray) (mainBr : RefNam
   check ((← headState wtTag) == .ok (.attached ⟨"wt-head-tag"⟩ (some h1)))
     "worktreeAdd -b explicit target headState with refs/tags/HEAD"
 
+private def identCrudBytes : Array UInt8 :=
+  (Array.range 32).map (fun n => UInt8.ofNat (n + 1)) ++
+    #[0x22, 0x27, 0x2C, 0x3A, 0x3B, 0x3C, 0x3E, 0x5C]
+
+private def runDirectedIdentValidation (root : ByteArray) (mainBr : RefName) : IO Unit := do
+  let repo := joinStr root "ident-validation"
+  let cd := defaultCd repo false
+  expectOk "init ident repo" (← init repo false (some mainBr))
+  let mut w ← snapshotWorld #[cd] #[]
+  let mkSlotOpts (slot : Nat) (idStr : String) : String × CommitOptions :=
+    match slot with
+    | 0 => ("authorName", { message := "ok", authorName := idStr, authorEmail := "a@b", allowEmpty := true })
+    | 1 => ("authorEmail", { message := "ok", authorName := "a", authorEmail := idStr, allowEmpty := true })
+    | 2 => ("committerName", { message := "ok", authorName := "a", authorEmail := "a@b", committerName? := some idStr, allowEmpty := true })
+    | _ => ("committerEmail", { message := "ok", authorName := "a", authorEmail := "a@b", committerEmail? := some idStr, allowEmpty := true })
+  for sample in #[" Alice ", ",Alice,", "Alice\nBob", "A<B>"] do
+    for slot in [:4] do
+      let (label, co) := mkSlotOpts slot sample
+      let (res, _) ← stepObserved s!"ident sample reject {label} {repr sample}" #[cd] #[] w
+        (commit repo co) (.commit repo co {}) Outcome.commit
+      expectErr s!"ident sample reject {label} {repr sample}" .invalidInput res
+  let mut rejected : Array String := #[""]
+  for b in identCrudBytes do
+    let ch := String.ofList [Char.ofNat b.toNat]
+    rejected := rejected.push ch |>.push (ch ++ "A") |>.push ("A" ++ ch)
+  for b in (#[0x00, 0x0A, 0x3C, 0x3E] : Array UInt8) do
+    let ch := String.ofList [Char.ofNat b.toNat]
+    rejected := rejected.push ("A" ++ ch ++ "B")
+  for bad in rejected do
+    for slot in [:4] do
+      let (label, co) := mkSlotOpts slot bad
+      let res ← commit repo co
+      expectErr s!"ident byte reject {label} {repr bad}" .invalidInput res
+      checkStep s!"ident byte reject {label} {repr bad}" w w (.commit repo co {}) (.commit res)
+  let wAfterReject ← snapshotWorld #[cd] #[]
+  let (_, sampleCo) := mkSlotOpts 0 " Alice "
+  checkStep "ident rejections leave repo unchanged" w wAfterReject
+    (.commit repo sampleCo {}) (.commit (.error .invalidInput))
+  let mut allInteriorChars : List Char := []
+  let mut accepted : Array String := #[
+    "Alice Smith", "O'Brien", "Doe, Jane", "Dr. A. B.", "a.b@example.org",
+    ".", ".lead", "trail.", "A:B;C\"D\\E'F,G.H", "A  B",
+    "\x7f", "\x7fA", "A\x7f", "A\x7fB", "A\tB", "A\rB", "A\x01B", "A\x1fB",
+    "é", "José García", "田中太郎", "🚀"
+  ]
+  for n in [:127] do
+    let b := UInt8.ofNat (n + 1)
+    let c := Char.ofNat b.toNat
+    if !identCrudBytes.contains b then
+      accepted := accepted.push (String.ofList [c])
+    if b != 0x0A && b != 0x3C && b != 0x3E then
+      allInteriorChars := allInteriorChars ++ [c]
+  accepted := accepted.push ("A" ++ String.ofList allInteriorChars ++ "B")
+  for h : i in [:accepted.size] do
+    let s := accepted[i]
+    let co : CommitOptions := {
+      message := s!"ident-{i}"
+      authorName := s
+      authorEmail := s
+      committerName? := some s
+      committerEmail? := some s
+      allowEmpty := true
+    }
+    let (res, w') ← stepObserved s!"ident accept {repr s}" #[cd] #[] w
+      (commit repo co) (.commit repo co {}) Outcome.commit
+    discard <| expectOk s!"ident accept {repr s}" res
+    w := w'
+  let fallbackCo : CommitOptions := {
+    message := "ident-fallback"
+    authorName := "Dr. José O'Brien, Jr."
+    authorEmail := "jose.obrien@example.org"
+    allowEmpty := true
+  }
+  let (resFb, _) ← stepObserved "ident accept fallback" #[cd] #[] w
+    (commit repo fallbackCo) (.commit repo fallbackCo {}) Outcome.commit
+  discard <| expectOk "ident accept fallback" resFb
+
 private def runDirectedRuntimeGuardRegressions (root : ByteArray) (mainBr : RefName) : IO Unit := do
   runDirectedBlockedWorktreeNewBranch root mainBr
   runDirectedUncappedUnitMutations root mainBr
   runDirectedRevPrecedence root mainBr
   runDirectedAmbiguousHeadDefaults root mainBr
+  runDirectedIdentValidation root mainBr
 
 private def runDirectedRegressions (root : ByteArray) (mainBr : RefName) : IO Unit := do
   let unbPeer := joinStr root "unborn-peer"
