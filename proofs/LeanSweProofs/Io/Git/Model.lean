@@ -579,26 +579,44 @@ private def applyRevSuffixes (r : RepoState) : Nat → CommitId → List Char �
     next?.bind (applyRevSuffixes r fuel · rem)
   | _, _, _ => none
 
+private def isAsciiHex (b : UInt8) : Bool :=
+  isLowerHex b || (0x41 ≤ b && b ≤ 0x46)
+
+private def toLowerAsciiHexChar (c : Char) : Char :=
+  if 'A' ≤ c && c ≤ 'F' then Char.ofNat (c.toNat + 0x20) else c
+
+private def hasCommitHexLen (r : RepoState) (len : Nat) : Bool :=
+  r.commits.fold (init := false) fun acc cid _ => acc || cid.hex.utf8ByteSize == len
+
 private def resolveBaseRev (r : RepoState) (wt? : Option WorktreeState) (base : String) :
     Option CommitId :=
   if base == "HEAD" || base == "@" then
     wt?.bind fun wt => headCommit? wt.head
-  else if let some cid := r.branches.get? { raw := base } then
-    some cid
-  else if let some short := base.dropPrefix? "refs/heads/" then
-    r.branches.get? { raw := short.toString }
-  else if validCommitId { hex := base } && r.commits.contains { hex := base } then
-    some { hex := base }
   else
     let bs := base.toUTF8
-    if bs.size ≥ 4 && allBytes bs isLowerHex then
-      let matches_ := r.commits.fold (init := #[]) fun acc cid _ =>
-        if cid.hex.startsWith base then acc.push cid else acc
-      if h : matches_.size = 1 then some matches_[0] else none
+    let lower := base.map toLowerAsciiHexChar
+    let allHex := allBytes bs isAsciiHex
+    if (bs.size == 40 || bs.size == 64) && allHex && hasCommitHexLen r bs.size then
+      let cid : CommitId := { hex := lower }
+      if r.commits.contains cid then some cid else none
     else
-      none
+      let byRef :=
+        ((base.dropPrefix? "refs/heads/").bind fun short =>
+          r.branches.get? { raw := short.toString }) <|>
+        ((base.dropPrefix? "heads/").bind fun short =>
+          r.branches.get? { raw := short.toString }) <|>
+        r.branches.get? { raw := base }
+      match byRef with
+      | some cid => some cid
+      | none =>
+        if bs.size ≥ 4 && allHex then
+          let matches_ := r.commits.fold (init := #[]) fun acc cid _ =>
+            if cid.hex.startsWith lower then acc.push cid else acc
+          if h : matches_.size = 1 then some matches_[0] else none
+        else
+          none
 
-/-- Resolve a local revision expression (`HEAD`, `@`, branch name, `refs/heads/...`, full or unique hex prefix, and `~`/`^` ancestry suffixes). -/
+/-- Resolve a local revision expression (`HEAD`, `@`, full ASCII hex commit ID matching the repository hash length, `refs/heads/...`, `heads/...`, branch name, or unique ASCII hex prefix of length at least 4, followed by `~`/`^` ancestry suffixes). -/
 def resolveRev (r : RepoState) (wt? : Option WorktreeState) (rev : String) : Option CommitId :=
   let chars := rev.toList
   let baseChars := chars.takeWhile fun c => c != '~' && c != '^'

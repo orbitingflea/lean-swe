@@ -735,6 +735,9 @@ private def dropPreludeLines (bs : ByteArray) : ByteArray :=
           bs.extract pos bs.size
   go bs.size 0
 
+def isOnlyPrelude (bs : ByteArray) : Bool :=
+  (dropPreludeLines bs).isEmpty
+
 private def leadingDiagBody? (stderr : ByteArray) : Option ByteArray :=
   stripDiagPrefix? (stripTrailingAsciiWs (dropPreludeLines stderr))
 
@@ -941,6 +944,7 @@ private def classifyDiag (msg : ByteArray) : Option GitError :=
         | none => false) ||
       (startsWithAsciiLower msg "ambiguous argument '".toUTF8 &&
         containsAsciiLower msg ": unknown revision or path not in the working tree".toUTF8) ||
+      hasRefBetween line0NoDot "ambiguous object name: '".toUTF8 "'".toUTF8 ||
       hasRefBetween line0NoDot "your current branch '".toUTF8 "' does not have any commits yet".toUTF8 ||
       hasRefBetween line0NoDot "branch '".toUTF8 "' not found".toUTF8 then
     some .notFound
@@ -967,10 +971,12 @@ private def splitLines (bs : ByteArray) : Array ByteArray :=
 private def strictRefPrefix (a b : ByteArray) : Bool :=
   a.size < b.size && startsWithBytes b a && b[a.size]? == some 0x2F
 
-def hasBranchPrefixCollision (forEachRefOut : ByteArray) (branch : RefName) : Bool :=
+def hasBranchPrefixCollision (forEachRefOut : ByteArray) (branch : RefName)
+    (includeExact : Bool := false) : Bool :=
   let want := headsPrefix ++ branch.raw.toUTF8
   (splitLines forEachRefOut).any fun line =>
-    startsWithBytes line headsPrefix && (strictRefPrefix line want || strictRefPrefix want line)
+    startsWithBytes line headsPrefix &&
+      ((includeExact && line == want) || strictRefPrefix line want || strictRefPrefix want line)
 
 private def classifyStdout (stdout : ByteArray) : Option GitError :=
   let lines := (splitLines stdout).filter fun ln =>

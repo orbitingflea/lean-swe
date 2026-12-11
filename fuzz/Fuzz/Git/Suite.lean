@@ -1805,7 +1805,6 @@ private def runDirectedTail (root repo mainCd nonEmptyDir binRel : ByteArray) (m
     .ok #[{ kind := .modified, path := "lit*.txt".toUTF8 }])
     "diff two revs from subdir uses root-relative path"
   expectOk "reset hard cleanup subdir check" (← reset repo .hard c2.hex)
-  -- Tight output cap applies to direct payload commands and blob fetch, not internal helper calls or reset.
   let tight : GitOptions := { maxOutputBytes := some 4 }
   w ← snapshotWorld cds others
   let (resCapRoot, _) ← stepObserved "tight cap repoRoot" cds others w
@@ -1877,7 +1876,7 @@ private def runDirectedBranches (root repo mainCd emptyDir nonEmptyDir regFile l
   let (resDupMiss, _) ← stepObserved "createBranch dup missing startPoint" cds others w
     (createBranch repo featBr (some "no-such-start") false)
     (.createBranch repo featBr (some "no-such-start") false {}) Outcome.unit
-  expectErr "createBranch dup missing startPoint" .alreadyExists resDupMiss
+  expectErr "createBranch dup missing startPoint" .notFound resDupMiss
   expectErr "createBranch force checked-out" .branchInUse (← createBranch repo mainBr (some c1.hex) true)
   let (resCbForce, wNext) ← stepObserved "createBranch force" cds others w
     (createBranch repo featBr (some c2.hex) true)
