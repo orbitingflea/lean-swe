@@ -49,7 +49,8 @@ from a missing `/usr/bin/git` executable), and uses a sanitized environment buil
 `core.quotePath=false`, `core.hooksPath=/dev/null`, `core.excludesFile=/dev/null`,
 `core.attributesFile=/dev/null`, `core.fsmonitor=false`, and `commit.gpgsign=false`) are injected.
 Multi-subprocess operations share a single monotonic deadline computed via `LeanSwe.Io.Clock.nowMono`,
-except `withWorktree`, which gives `worktreeAdd` and cleanup `worktreeRemove` separate budgets.
+except `withWorktree` (which gives `worktreeAdd` and cleanup `worktreeRemove` separate budgets) and
+`worktreeAdd`'s rollback `worktreeRemove` when attaching `newBranch?` fails.
 -/
 
 namespace LeanSwe.Io.Git
@@ -124,6 +125,23 @@ private def revParseCommitWithDeadline (repoPath : ByteArray) (rev : String) (op
     | _ =>
       if res.status == .exited 1 && res.stdout.isEmpty && isOnlyPrelude res.stderr then
         return .error .notFound
+      else
+        return .error (classifyGitFailure res)
+
+private def resolveHeadRefWithDeadline (repoPath : ByteArray) (opts : GitOptions)
+    (deadlineNs? : Option Nat) : IO (Except GitError (Option CommitId)) := do
+  let args := (#["show-ref", "--verify", "--hash", "--", "HEAD"]).map String.toUTF8
+  match ← runRepo repoPath args #[] ByteArray.empty opts deadlineNs? with
+  | .error e => return .error e
+  | .ok res =>
+    match res.status with
+    | .exited 0 =>
+      match parseCommitIdLine res.stdout with
+      | some cid => return .ok (some cid)
+      | none => return .error .commandFailed
+    | _ =>
+      if isMissingHeadRef res then
+        return .ok none
       else
         return .error (classifyGitFailure res)
 
@@ -443,13 +461,17 @@ def createBranch (repoPath : ByteArray) (branch : RefName) (startPoint? : Option
     return .error .invalidInput
   let deadlineNs? ← startDeadline opts.timeoutMs
   let helperOpts := uncappedOpts opts
-  let resolvedStart? ← match startPoint? with
-    | none => pure none
+  let resolvedStart ← match startPoint? with
+    | none =>
+      match ← resolveHeadRefWithDeadline repoPath helperOpts deadlineNs? with
+      | .error e => return .error e
+      | .ok (some cid) => pure (commitRevSpec cid.hex)
+      | .ok none => return .error .notFound
     | some sp =>
       match ← revParseCommitWithDeadline repoPath sp helperOpts deadlineNs? with
       | .error e => return .error e
-      | .ok cid => pure (some (commitRevSpec cid.hex))
-  let args := createBranchArgs branch resolvedStart? force
+      | .ok cid => pure (commitRevSpec cid.hex)
+  let args := createBranchArgs branch (some resolvedStart) force
   match ← runRepo repoPath args #[] ByteArray.empty helperOpts deadlineNs? with
   | .error e => return .error e
   | .ok res => return expectUnit res
@@ -465,14 +487,14 @@ def deleteBranch (repoPath : ByteArray) (branch : RefName) (force : Bool := fals
   | .error e => return .error e
   | .ok res => return expectUnit res
 
-/-- Switch the working tree at `repoPath` to an existing branch, newly created/reset branch (with explicit `startPoint?` pre-resolved to a peeled commit spec), or detached pre-resolved revision. Creating a branch from an explicit start point fails with `.error .alreadyExists` before invoking Git when it collides with an existing local branch prefix so the index and working tree remain unchanged. -/
+/-- Switch the working tree at `repoPath` to an existing branch, newly created/reset branch (with explicit `startPoint?`, or born `HEAD` when omitted, pre-resolved to a peeled commit spec), or detached pre-resolved revision. Creating a branch from an explicit start point fails with `.error .alreadyExists` before invoking Git when it collides with an existing local branch prefix so the index and working tree remain unchanged. -/
 def switch (repoPath : ByteArray) (target : SwitchTarget) (force : Bool := false)
     (opts : GitOptions := {}) : IO (Except GitError Unit) := do
   if !validAbsPath repoPath || !validSwitchTarget target || !validGitOptions opts then
     return .error .invalidInput
   let deadlineNs? ← startDeadline opts.timeoutMs
   let helperOpts := uncappedOpts opts
-  let resolvedTarget ← match target with
+  let (resolvedTarget, effectiveForce) ← match target with
     | .create br (some sp) resetBranch =>
       if let .error e ← repoRootWithDeadline repoPath helperOpts deadlineNs? then
         return .error e
@@ -482,15 +504,23 @@ def switch (repoPath : ByteArray) (target : SwitchTarget) (force : Bool := false
       | .ok false => pure ()
       match ← revParseCommitWithDeadline repoPath sp helperOpts deadlineNs? with
       | .error e => return .error e
-      | .ok cid => pure (.create br (some (commitRevSpec cid.hex)) resetBranch)
+      | .ok cid => pure (.create br (some (commitRevSpec cid.hex)) resetBranch, force)
+    | .create br none resetBranch =>
+      if let .error e ← repoRootWithDeadline repoPath helperOpts deadlineNs? then
+        return .error e
+      match ← resolveHeadRefWithDeadline repoPath helperOpts deadlineNs? with
+      | .error e => return .error e
+      -- Omit --force when starting from born HEAD so Git preserves local modifications.
+      | .ok (some cid) => pure (.create br (some (commitRevSpec cid.hex)) resetBranch, false)
+      | .ok none => pure (target, force)
     | .detach rev =>
       if let .error e ← repoRootWithDeadline repoPath helperOpts deadlineNs? then
         return .error e
       match ← revParseCommitWithDeadline repoPath rev helperOpts deadlineNs? with
       | .error e => return .error e
-      | .ok cid => pure (.detach (commitRevSpec cid.hex))
-    | _ => pure target
-  let args := switchArgs resolvedTarget force
+      | .ok cid => pure (.detach (commitRevSpec cid.hex), force)
+    | .branch _ => pure (target, force)
+  let args := switchArgs resolvedTarget effectiveForce
   match ← runRepo repoPath args #[] ByteArray.empty helperOpts deadlineNs? with
   | .error e => return .error e
   | .ok res => return expectUnit res
@@ -548,7 +578,7 @@ def listWorktrees (repoPath : ByteArray) (opts : GitOptions := {}) :
   let deadlineNs? ← startDeadline opts.timeoutMs
   listWorktreesWithDeadline repoPath opts deadlineNs?
 
-/-- Register and check out a linked worktree described by `wtOpts`. When `newBranch?` starts from a resolved commit, blocked target paths fail without creating `refs/heads/<branch>` or materializing a peer worktree's unborn `HEAD`, and existing or prefix-colliding branch names fail before touching `wtOpts.path`. When `newBranch?` is `some br` and `force = false`, `br` attached as an unborn `HEAD` in a non-bare worktree returns `.error .branchInUse`, and an already registered `wtOpts.path` returns `.error .alreadyExists`. -/
+/-- Register and check out a linked worktree described by `wtOpts`. When `newBranch?` starts from a resolved commit, blocked target paths fail without creating `refs/heads/<branch>` or materializing a peer worktree's unborn `HEAD`, and existing or prefix-colliding branch names fail before touching `wtOpts.path`. When `newBranch?` is `some br` and `force = false`, `br` attached as an unborn `HEAD` in a non-bare worktree returns `.error .branchInUse`, and a `wtOpts.path` matching a registered worktree's reported physical path returns `.error .alreadyExists`. -/
 def worktreeAdd (repoPath : ByteArray) (wtOpts : WorktreeAddOptions) (opts : GitOptions := {}) :
     IO (Except GitError Unit) := do
   if !validAbsPath repoPath || !validWorktreeAddOptions wtOpts || !validGitOptions opts then
@@ -562,9 +592,8 @@ def worktreeAdd (repoPath : ByteArray) (wtOpts : WorktreeAddOptions) (opts : Git
         | .ok cid => pure (some cid)
         | .error e => return .error e
       | none =>
-        match ← revParseCommitWithDeadline repoPath "HEAD" helperOpts deadlineNs? with
-        | .ok cid => pure (some cid)
-        | .error .notFound => pure none
+        match ← resolveHeadRefWithDeadline repoPath helperOpts deadlineNs? with
+        | .ok cid? => pure cid?
         | .error e => return .error e
     if !wtOpts.force then
       match ← listWorktreesWithDeadline repoPath helperOpts deadlineNs? with
@@ -590,13 +619,14 @@ def worktreeAdd (repoPath : ByteArray) (wtOpts : WorktreeAddOptions) (opts : Git
       | .ok res =>
         if let .error e := expectUnit res then
           return .error e
-      let swRes ← runRepo wtOpts.path (switchArgs (.create br none false) false) #[] ByteArray.empty
-        helperOpts deadlineNs?
+      let swRes ← runRepo wtOpts.path (switchArgs (.create br (some (commitRevSpec cid.hex)) false) false)
+        #[] ByteArray.empty helperOpts deadlineNs?
       match swRes.bind expectUnit with
       | .ok () => return .ok ()
       | .error e =>
+        let rollbackDeadlineNs? ← startDeadline opts.timeoutMs
         discard (runRepo repoPath (worktreeRemoveArgs wtOpts.path true) #[] ByteArray.empty
-          helperOpts deadlineNs?)
+          helperOpts rollbackDeadlineNs?)
         return .error e
   let effectiveOpts ← if wtOpts.detach then
       match wtOpts.target? with

@@ -20,7 +20,9 @@ lowest-common-ancestor tie breaking (`mergeBase?`), and output traversal order (
 contracts. Operational faults (`.toolNotFound`, `.outputTooLarge`, `.timedOut`, and
 `.commandFailed`) are gated strictly behind the explicit boolean flags in `Env`, except that
 `opts.timeoutMs = some 0` yields `.error .timedOut` with unchanged state immediately after input
-validation. Executable file modes, symlinks, submodules/gitlinks, ignore rules, configured branch
+validation, and the `Unit`-returning mutating operations (`init`, `add`, `createBranch`,
+`deleteBranch`, `switch`, `reset`, `worktreeAdd`, `worktreeRemove`, and transitively
+`withWorktree`) never allow `.outputTooLarge`. Executable file modes, symlinks, submodules/gitlinks, ignore rules, configured branch
 upstreams, unmerged index stages, extended revision syntax such as peels/reflogs/tags, and host
 process, environment, or stdio state stay outside this logical model.
 -/
@@ -892,7 +894,8 @@ private def isTimedOutRes {β : Type} : Except GitError β → Bool
   | _ => false
 
 private def checkFault (env : Env) (opts : GitOptions) (mutating : Bool)
-    (exemptCd? exemptPath? : Option ByteArray) (w w' : WorldState) (err : GitError) :
+    (exemptCd? exemptPath? : Option ByteArray) (w w' : WorldState) (err : GitError)
+    (allowOutputTooLarge : Bool := true) :
     Option Bool :=
   match err with
   | .timedOut =>
@@ -901,7 +904,7 @@ private def checkFault (env : Env) (opts : GitOptions) (mutating : Bool)
     else
       some false
   | .outputTooLarge =>
-    if env.outputLimitHit && opts.maxOutputBytes.isSome then
+    if allowOutputTooLarge && env.outputLimitHit && opts.maxOutputBytes.isSome then
       some (if mutating then otherStatePreserved exemptCd? exemptPath? w w' else worldEq w w')
     else
       some false
@@ -929,12 +932,13 @@ private def checkRead {β : Type} (env : Env) (opts : GitOptions) (w w' : WorldS
 
 private def checkMut {β : Type} (env : Env) (opts : GitOptions) (exemptCd? : Option ByteArray)
     (w w' : WorldState) (res : Except GitError β) (body : β → Bool)
-    (allowedErrs : List GitError) (exemptPath? : Option ByteArray := none) : Bool :=
+    (allowedErrs : List GitError) (exemptPath? : Option ByteArray := none)
+    (allowOutputTooLarge : Bool := false) : Bool :=
   if opts.timeoutMs == some 0 then
     isTimedOutRes res && worldEq w w'
   else match res with
     | .error e =>
-      match checkFault env opts true exemptCd? exemptPath? w w' e with
+      match checkFault env opts true exemptCd? exemptPath? w w' e allowOutputTooLarge with
       | some ok => ok
       | none => worldEq w w' && allowedErrs.contains e
     | .ok v =>
@@ -1112,7 +1116,6 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
             | .error e =>
               let faultAllowed := match e with
                 | .timedOut => env.timedOut && opts.timeoutMs.isSome
-                | .outputTooLarge => env.outputLimitHit && opts.maxOutputBytes.isSome
                 | .commandFailed => env.hostFailure
                 | .toolNotFound => !env.toolAvailable && worldEq w w'
                 | _ => false
@@ -1306,10 +1309,13 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
       if !validAbsPath repoPath || !validCommitOptions commitOpts || !validGitOptions opts then
         isInvalidRes res && worldEq w w'
       else match locateRepo w repoPath with
-        | none => checkMut env opts none w w' res (fun _ => false) [missingRepoErr w repoPath]
+        | none =>
+          checkMut env opts none w w' res (fun _ => false) [missingRepoErr w repoPath]
+            (allowOutputTooLarge := true)
         | some (cd, r, some (wtPath, wt)) =>
           if wt.isBare then
             checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
+              (allowOutputTooLarge := true)
           else
             let nothing := !commitOpts.allowEmpty && fileMapEq wt.index (headTree r wt)
             let refCollides := match wt.head with
@@ -1318,6 +1324,7 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
             let errs := [] |> pushIf nothing .nothingToCommit |> pushIf refCollides .alreadyExists
             if !errs.isEmpty then
               checkMut env opts (some cd) w w' res (fun _ => false) errs
+                (allowOutputTooLarge := true)
             else
               checkMut env opts (some cd) w w' res (fun cid =>
                 let parents := (headCommit? wt.head).toList
@@ -1340,9 +1347,10 @@ def step {α ε : Type} [BEq α] [BEq ε] (env : Env) (w w' : WorldState) (op : 
                     | .attached br _ => updateBranchHeads r1 br cid
                     | .detached _ =>
                       { r1 with worktrees := r1.worktrees.insert wtPath { wt with head := .detached cid } }
-                  worldEq (setRepo w cd r2) w') []
+                  worldEq (setRepo w cd r2) w') [] (allowOutputTooLarge := true)
         | some (cd, _, none) =>
           checkMut env opts (some cd) w w' res (fun _ => false) [.notARepo]
+            (allowOutputTooLarge := true)
     | .createBranch repoPath branch startPoint? force opts, .unit res =>
       if !validAbsPath repoPath || !validRefName branch || !startPoint?.all validRev ||
           !validGitOptions opts then

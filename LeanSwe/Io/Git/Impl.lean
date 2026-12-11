@@ -1010,6 +1010,13 @@ def isMissingTreePath (res : RunResult) : Bool :=
       (leadingDiagBody? res.stderr).any isMissingTreeDiag
   | .signaled _ => false
 
+def isMissingHeadRef (res : RunResult) : Bool :=
+  match res.status with
+  | .exited _ =>
+    !startsWithCannotChange res.stderr &&
+      (leadingDiagBody? res.stderr).any (equalsAsciiLower · "'head' - not a valid ref".toUTF8)
+  | .signaled _ => false
+
 def mapProcessError : ProcessError → GitError
   | .notFound | .permissionDenied | .notDir | .notExecutable | .symlinkLoop => .toolNotFound
   | .outputTooLarge => .outputTooLarge
