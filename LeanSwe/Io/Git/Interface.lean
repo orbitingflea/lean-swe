@@ -17,10 +17,12 @@ non-empty, NUL-free, slash-delimited paths without leading or trailing `'/'`, `"
 `".."` segments. `CommitId` requires 40 or 64 lowercase ASCII hex digits. `RefName` enforces
 single-branch `git-check-ref-format(1)` rules and rejects leading `'-'`, `"HEAD"`, and `"@"`.
 Revisions require non-empty printable ASCII without whitespace, leading `'-'` or `'^'`, `':'`, or
-`".."`. `CommitOptions` requires a non-empty NUL-free message and NUL-free identities each
-containing at least one printable ASCII non-whitespace byte outside `'"'`, `'\''`, `','`, `':'`,
-`';'`, `'<'`, `'>'`, and `'\\'`; `committerName?` and `committerEmail?` fall back independently to
-`authorName` and `authorEmail`. `WorktreeAddOptions` requires a canonical path, forbids combining
+`".."`. `CommitOptions` requires a non-empty NUL-free message and non-empty identities that contain
+no NUL (`0x00`), `'\n'` (`0x0A`), `'<'`, `'>'`, or Unicode noncharacters (`U+FDD0`..`U+FDEF`, plus
+`U+nFFFE` and `U+nFFFF` for planes `0x00`..`0x10`), and whose UTF-8 bytes neither start nor end with
+a byte `≤ 0x20`, `'"'`, `'\''`, `','`, `':'`, `';'`, or `'\\'`. `committerName?` and
+`committerEmail?` fall back independently to `authorName` and `authorEmail`. `WorktreeAddOptions`
+requires a canonical path, forbids combining
 `detach` with `newBranch?`, and requires at least one of `target?`, `newBranch?`, or `detach`.
 `GitOptions` rejects `maxOutputBytes = some 0`; `maxOutputBytes` bounds exit-0 `stdout` of the
 primary command with a `4096`-byte subprocess combined-pipe slack (saturated to `UInt64.size - 1`),
