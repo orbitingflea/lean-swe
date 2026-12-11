@@ -348,7 +348,7 @@ private def probeBwrapDirect : IO Bool := do
   let args := (← osRootArgs) ++ #[
     "--proc", "/proc", "--dev", "/dev",
     "--perms", "1777", "--tmpfs", "/tmp",
-    "--remount-ro", "/", "--unshare-all", "--cap-drop", "ALL",
+    "--remount-ro", "/", "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
     "--die-with-parent", "--new-session", "--clearenv",
     "--setenv", "PATH", "/usr/bin:/bin",
     "--chdir", "/tmp", "--", "true"
@@ -1095,6 +1095,63 @@ private def checkDeepNestedPinning (root : ByteArray) (origin : HostMountOrigin)
     (!step { available := true } w2 (.run spec2)
       (.runResult (.ok { outcome := .exited 0, stdout := .empty, stderr := .empty }) (some scPinObs))
       w2)
+
+  let c4 := join root (b "pin_case4")
+  let rw4 := join c4 (b "rw")
+  let roLeaf4 := join rw4 (b "a/b/mnt")
+  mkDirs [roLeaf4]
+  mustFs "pin4 ro secret" (writeFile (join roLeaf4 (b "secret.txt")) (b "ro-secret"))
+  let script4 :=
+    "import ctypes, errno, os\n" ++
+    "CLONE_NEWNS = 0x00020000\n" ++
+    "CLONE_NEWUSER = 0x10000000\n" ++
+    "MNT_DETACH = 2\n" ++
+    "SYS_PIVOT_ROOT = 155 if os.uname().machine == 'x86_64' else 41\n" ++
+    "libc = ctypes.CDLL(None, use_errno=True)\n" ++
+    "libc.unshare.argtypes = [ctypes.c_int]\n" ++
+    "libc.unshare.restype = ctypes.c_int\n" ++
+    "libc.syscall.argtypes = [ctypes.c_long, ctypes.c_char_p, ctypes.c_char_p]\n" ++
+    "libc.syscall.restype = ctypes.c_long\n" ++
+    "libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]\n" ++
+    "libc.mount.restype = ctypes.c_int\n" ++
+    "libc.umount2.argtypes = [ctypes.c_char_p, ctypes.c_int]\n" ++
+    "libc.umount2.restype = ctypes.c_int\n" ++
+    "rw_fd = os.open('/rw', os.O_RDONLY | os.O_DIRECTORY)\n" ++
+    "try:\n" ++
+    "    os.rename('a', 'a_direct', src_dir_fd=rw_fd, dst_dir_fd=rw_fd)\n" ++
+    "    raise AssertionError('direct rename succeeded')\n" ++
+    "except OSError as e:\n" ++
+    "    assert e.errno == errno.EBUSY, e.errno\n" ++
+    "os.mkdir('/tmp/newroot')\n" ++
+    "if libc.unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0:\n" ++
+    "    assert libc.mount(b'tmpfs', b'/tmp/newroot', b'tmpfs', 0, None) == 0, ctypes.get_errno()\n" ++
+    "    os.chdir('/tmp/newroot')\n" ++
+    "    assert libc.syscall(SYS_PIVOT_ROOT, b'.', b'.') == 0, ctypes.get_errno()\n" ++
+    "    assert libc.umount2(b'.', MNT_DETACH) == 0, ctypes.get_errno()\n" ++
+    "    os.rename('a', 'a_moved', src_dir_fd=rw_fd, dst_dir_fd=rw_fd)\n" ++
+    "    raise AssertionError('nested mount namespace detached ancestor pin')\n" ++
+    "both_err = ctypes.get_errno()\n" ++
+    "assert both_err in (errno.ENOSPC, errno.EPERM), both_err\n" ++
+    "assert libc.unshare(CLONE_NEWUSER) == -1 and ctypes.get_errno() in (errno.ENOSPC, errno.EPERM)\n" ++
+    "assert libc.unshare(CLONE_NEWNS) == -1 and ctypes.get_errno() == errno.EPERM\n"
+  let res4 ← runChecked "nested-userns-pin-detach" c4 { available := true } {
+    program := b "/usr/bin/python3"
+    args := #[b "-c", b script4]
+    env := #[(b "PYTHONCOERCECLOCALE", b "0")]
+    mounts := #[
+      .readWrite rw4 (b "/rw"),
+      .readOnly roLeaf4 (b "/rw/a/b/mnt")
+    ]
+  }
+  match res4 with
+  | .ok r =>
+    assertTrue s!"nested-userns-pin-detach-exit: {repr r.outcome} {String.fromUTF8! r.stderr}"
+      (r.outcome == .exited 0 && r.stderr.isEmpty)
+  | .error e => fail s!"nested-userns-pin-detach unexpected error: {repr e}"
+  assertTrue "pin4-ro-preserved"
+    ((← mustFs "read pin4 ro" (readFile (join roLeaf4 (b "secret.txt")))) == b "ro-secret")
+  assertTrue "pin4-not-moved"
+    (exceptEq (← lstat (join rw4 (b "a_moved"))) (.error .notFound))
 
 private def checkStreamsExitAndLimits (root : ByteArray) : IO Unit := do
   for code in ([0, 42, 97, 98, 125, 126, 127] : List UInt8) do

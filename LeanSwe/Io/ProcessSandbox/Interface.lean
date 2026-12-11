@@ -60,7 +60,10 @@ Execution defaults and environment semantics:
   not pass extra file descriptors for `--ro-bind-data` and this package avoids creating host
   temporary files.
 - Isolation flags always include `--proc /proc`, `--dev /dev`, `--remount-ro /`, `--unshare-all`,
-  `--cap-drop ALL`, `--die-with-parent`, and `--new-session` (without `--as-pid-1`). The guest runs as PID `2` under
+  `--unshare-user`, `--disable-userns`, `--cap-drop ALL`, `--die-with-parent`, and `--new-session`
+  (without `--as-pid-1`). Together with `--cap-drop ALL`, `--unshare-user` and `--disable-userns`
+  prevent the guest from creating nested user or mount namespaces that could detach ancestor
+  self-bind pins. The guest runs as PID `2` under
   `bwrap`'s built-in PID-1 monitor, which reaps descendants on exit and lets unhandled fatal signals
   such as `SIGTERM`, `SIGKILL`, and `SIGABRT` terminate the guest normally. `bwrap` encodes guest
   signal termination as exit status `128 + sig`; `SandboxOutcome.signaled` occurs only when `bwrap`
@@ -111,7 +114,11 @@ Out of scope: Landlock, seccomp filters, cgroup resource limits, port forwarding
 `--setenv` arguments, inherited non-`FD_CLOEXEC` file descriptors `>= 3`, pre-existing nested host
 submounts under `.readOnly` bind mounts, inherited signal masks and `SIG_IGN` dispositions,
 setuid-root `bwrap` installations, concurrent host filesystem or availability TOCTOU races, and
-pre-existing hard-link aliases spanning mounted trees. Because the availability probe sets a
+pre-existing hard-link aliases spanning mounted trees. Sandbox availability requires non-setuid
+`bwrap` `0.8.0+` and headroom to create two nested user namespaces, because `--unshare-user` with
+`--disable-userns` writes `user.max_user_namespaces = 1` in a new user namespace and enters a child
+user namespace. When that support or headroom is absent, the availability probe fails, `isAvailable`
+returns `false`, and `run` returns `.error .unavailable`. Because the availability probe sets a
 `5000` ms timeout, both `isAvailable` and `run` (even when `spec.timeoutMs = none`) require Linux
 `5.3+` (`pidfd_open`) support from `LeanSwe.Io.Process` and throw `IO.Error` on fatal host syscall
 failures.
