@@ -1134,6 +1134,258 @@ private def runDirectedUnbornCollisions (root : ByteArray) (mainBr : RefName) : 
     (.commit packBare (mkIdent "bare unborn" true) {}) Outcome.commit
   expectErr "bare commit unborn pp" .notARepo resBareCommit
 
+private def toUpperAsciiHex (s : String) : String :=
+  s.map fun c => if 'a' ≤ c && c ≤ 'f' then Char.ofNat (c.toNat - 0x20) else c
+
+private def runDirectedBlockedWorktreeNewBranch (root : ByteArray) (mainBr : RefName) : IO Unit := do
+  let repo := joinStr root "wt-blk-repo"
+  let repoCd := defaultCd repo false
+  let otherNonBare := joinStr root "wt-blk-nonbare"
+  let otherBare := joinStr root "wt-blk-bare"
+  let blkFile := joinStr root "wt-blk-file"
+  let blkUnderFile := joinStr blkFile "sub"
+  let blkNonEmpty := joinStr root "wt-blk-nonempty"
+  let blkEmpty := joinStr root "wt-blk-empty"
+  let blkLive := joinStr root "wt-blk-live"
+  let blkMissing := joinStr root "wt-blk-missing"
+  expectOk "init blocked worktree repo" (← init repo false (some mainBr))
+  discard <| expectOk "commit blocked worktree base" (← commit repo (mkIdent "base" true))
+  expectOk "init sibling non-bare repo" (← init otherNonBare false (some mainBr))
+  expectOk "init sibling bare repo" (← init otherBare true (some mainBr))
+  writeBytes blkFile "x".toUTF8
+  makeDir blkNonEmpty
+  writeBytes (joinStr blkNonEmpty "keep") "x".toUTF8
+  makeDir blkEmpty
+  expectOk "add live blocker worktree" (← worktreeAdd repo { path := blkLive, detach := true })
+  expectOk "add missing blocker worktree" (← worktreeAdd repo { path := blkMissing, detach := true })
+  IO.FS.removeDirAll (← toPathStr blkMissing)
+  let cds := #[repoCd, defaultCd otherNonBare false, otherBare]
+  let others := #[blkFile, blkNonEmpty, blkEmpty]
+  let w ← snapshotWorld cds others
+  for (lbl, path, br) in #[
+      ("regular file", blkFile, "blk-br-file"),
+      ("path under regular file", blkUnderFile, "blk-br-under"),
+      ("non-empty dir", blkNonEmpty, "blk-br-nonempty"),
+      ("live worktree", blkLive, "blk-br-live"),
+      ("non-bare repo", otherNonBare, "blk-br-nonbare"),
+      ("bare repo", otherBare, "blk-br-bare"),
+      ("missing registered worktree", blkMissing, "blk-br-missing")] do
+    let wtOpts : WorktreeAddOptions := { path, newBranch? := some ⟨br⟩ }
+    let (res, _) ← stepObserved s!"worktreeAdd -b blocked by {lbl}" cds others w
+      (worktreeAdd repo wtOpts) (.worktreeAdd repo wtOpts {}) Outcome.unit
+    expectErr s!"worktreeAdd -b blocked by {lbl}" .alreadyExists res
+  let existingOnEmpty : WorktreeAddOptions := { path := blkEmpty, newBranch? := some mainBr }
+  let (resExistEmpty, _) ← stepObserved "worktreeAdd -b existing branch preserves empty dir"
+    cds others w (worktreeAdd repo existingOnEmpty)
+    (.worktreeAdd repo existingOnEmpty {}) Outcome.unit
+  expectErr "worktreeAdd -b existing branch preserves empty dir" .alreadyExists resExistEmpty
+  check (← isDirOnDisk blkEmpty) "empty target directory remains on existing-branch rejection"
+  let unbMain := joinStr root "wt-blk-unb-main"
+  let unbCd := defaultCd unbMain false
+  let unbSide := joinStr root "wt-blk-unb-side"
+  let unbFree := joinStr root "wt-blk-unb-free"
+  expectOk "init blocked unborn peer repo" (← init unbMain false (some mainBr))
+  expectOk "add side worktree on unborn peer repo"
+    (← worktreeAdd unbMain { path := unbSide, newBranch? := some ⟨"side"⟩ })
+  let sideCid ← expectOk "commit side worktree" (← commit unbSide (mkIdent "side" true))
+  let wUnb ← snapshotWorld #[unbCd] #[blkFile, unbFree]
+  let blockedForce : WorktreeAddOptions := { path := blkFile, newBranch? := some mainBr, force := true }
+  let (resForceBlk, _) ← stepObserved "worktreeAdd --force -b unborn peer blocked by file"
+    #[unbCd] #[blkFile, unbFree] wUnb
+    (worktreeAdd unbSide blockedForce) (.worktreeAdd unbSide blockedForce {}) Outcome.unit
+  expectErr "worktreeAdd --force -b unborn peer blocked by file" .alreadyExists resForceBlk
+  check ((← headState unbMain) == .ok (.attached mainBr none))
+    "peer HEAD stays unborn when forced worktreeAdd -b hits blocked path"
+  let freeForce : WorktreeAddOptions := { path := unbFree, newBranch? := some mainBr, force := true }
+  let (resForceOk, _) ← stepObserved "worktreeAdd --force -b unborn peer on free path"
+    #[unbCd] #[blkFile, unbFree] wUnb
+    (worktreeAdd unbSide freeForce) (.worktreeAdd unbSide freeForce {}) Outcome.unit
+  expectOk "worktreeAdd --force -b unborn peer on free path" resForceOk
+  check ((← headState unbMain) == .ok (.attached mainBr (some sideCid)))
+    "peer HEAD materializes when forced worktreeAdd -b succeeds"
+
+private def runDirectedUncappedUnitMutations (root : ByteArray) (mainBr : RefName) : IO Unit := do
+  let tight : GitOptions := { maxOutputBytes := some 4 }
+  let repo := joinStr root "tight-unit-repo"
+  let repoCd := defaultCd repo false
+  let wtPath := joinStr root "tight-unit-wt"
+  let scopedPath := joinStr root "tight-unit-scoped"
+  let br : RefName := ⟨"tight-br"⟩
+  let tracked := "note.txt".toUTF8
+  let cds := #[repoCd]
+  let others := #[repo, wtPath, scopedPath]
+  let w0 ← snapshotWorld cds others
+  let (resInit, _) ← stepObserved "tight cap init" cds others w0
+    (init repo false (some mainBr) tight) (.init repo false (some mainBr) tight) Outcome.unit
+  expectOk "tight cap init" resInit
+  writeBytes (joinBytes repo tracked) "v1".toUTF8
+  let w2 ← snapshotWorld cds others
+  let (resAddAll, w3) ← stepObserved "tight cap add all" cds others w2
+    (add repo #[] true tight) (.add repo #[] true tight) Outcome.unit
+  expectOk "tight cap add all" resAddAll
+  let (resCommit, w4) ← stepObserved "tight cap unit commit" cds others w3
+    (commit repo (mkIdent "base") tight) (.commit repo (mkIdent "base") tight) Outcome.commit
+  let baseCid ← expectOk "tight cap unit commit" resCommit
+  let (resCb, _) ← stepObserved "tight cap createBranch" cds others w4
+    (createBranch repo br none false tight)
+    (.createBranch repo br none false tight) Outcome.unit
+  expectOk "tight cap createBranch" resCb
+  writeBytes (joinBytes repo tracked) "v2".toUTF8
+  let w6 ← snapshotWorld cds others
+  let (resSwCarry, w7) ← stepObserved "tight cap switch carry-over" cds others w6
+    (switch repo (.branch br) false tight) (.switch repo (.branch br) false tight) Outcome.unit
+  expectOk "tight cap switch carry-over" resSwCarry
+  let (resSwDet, w8) ← stepObserved "tight cap switch detach" cds others w7
+    (switch repo (.detach baseCid.hex) true tight)
+    (.switch repo (.detach baseCid.hex) true tight) Outcome.unit
+  expectOk "tight cap switch detach" resSwDet
+  let (resSwMain, w9) ← stepObserved "tight cap switch main" cds others w8
+    (switch repo (.branch mainBr) false tight)
+    (.switch repo (.branch mainBr) false tight) Outcome.unit
+  expectOk "tight cap switch main" resSwMain
+  let (resDel, w10) ← stepObserved "tight cap deleteBranch" cds others w9
+    (deleteBranch repo br false tight) (.deleteBranch repo br false tight) Outcome.unit
+  expectOk "tight cap deleteBranch" resDel
+  let wtOpts : WorktreeAddOptions := { path := wtPath, detach := true }
+  let (resWtAdd, w11) ← stepObserved "tight cap worktreeAdd" cds others w10
+    (worktreeAdd repo wtOpts tight) (.worktreeAdd repo wtOpts tight) Outcome.unit
+  expectOk "tight cap worktreeAdd" resWtAdd
+  let (resWtRm, w12) ← stepObserved "tight cap worktreeRemove" cds others w11
+    (worktreeRemove repo wtPath true tight) (.worktreeRemove repo wtPath true tight) Outcome.unit
+  expectOk "tight cap worktreeRemove" resWtRm
+  let scopedOpts : WorktreeAddOptions := { path := scopedPath, detach := true }
+  let preRef ← IO.mkRef (none : Option WorldState)
+  let resScoped ← withWorktree repo scopedOpts tight fun p => do
+    preRef.set (some (← snapshotWorld cds others))
+    check (← isDirOnDisk p) "tight cap withWorktree creates directory"
+    pure "ok"
+  check (resScoped == .ok "ok") s!"tight cap withWorktree: got {repr resScoped}"
+  check (!(← pathExistsOnDisk scopedPath)) "tight cap withWorktree removes directory"
+  let pre? ← preRef.get
+  let w13 ← snapshotWorld cds others
+  let trace : WithWorktreeTrace String String := {
+    calls := if pre?.isSome then 1 else 0
+    path? := if pre?.isSome then some scopedPath else none
+    pre?
+    post := pre?.getD w12
+    result? := if pre?.isSome then some (.ok "ok") else none
+  }
+  checkStep "tight cap withWorktree" w12 w13
+    (.withWorktree repo scopedOpts tight {} trace) (.withWorktree (.ok "ok"))
+
+private def runDirectedRevPrecedence (root : ByteArray) (mainBr : RefName) : IO Unit := do
+  let repo := joinStr root "rev-prec-repo"
+  let repoCd := defaultCd repo false
+  let bare := joinStr root "rev-prec-bare"
+  let wtHex := joinStr root "rev-prec-wt-hex"
+  let wtRhm := joinStr root "rev-prec-wt-rhm"
+  let wtMiss := joinStr root "rev-prec-wt-miss"
+  expectOk "init rev-prec repo" (← init repo false (some mainBr))
+  expectOk "init rev-prec bare" (← init bare true (some mainBr))
+  let h1 ← expectOk "commit rev-prec h1" (← commit repo (mkIdent "h1" true))
+  let h2 ← expectOk "commit rev-prec h2" (← commit repo (mkIdent "h2" true))
+  let fake40 := "0123456789abcdef0123456789abcdef01234567"
+  let fake64 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let upFull := toUpperAsciiHex h1.hex
+  let pfxLen := if (h1.hex.take 8).toString == (h2.hex.take 8).toString then 12 else 8
+  let shortLower := (h1.hex.take pfxLen).toString
+  let shortUpper := toUpperAsciiHex shortLower
+  for (brName, target) in #[
+      (h1.hex, h2.hex),
+      ("refs/heads/main", h1.hex),
+      ("heads/main", h1.hex),
+      ("refs/heads/only", h1.hex),
+      ("heads/only2", h1.hex),
+      (fake40, h2.hex),
+      (fake64, h2.hex)] do
+    discard <| runRawGit repo #["update-ref", s!"refs/heads/{brName}", target]
+  let cds := #[repoCd, bare]
+  let others := #[wtHex, wtRhm, wtMiss]
+  let mut w ← snapshotWorld cds others
+  for (lbl, rev, want) in #[
+      ("full lower hex beats branch", h1.hex, Except.ok h1),
+      ("full upper hex beats branch", upFull, .ok h1),
+      ("upper short hex resolves", shortUpper, .ok h1),
+      ("missing full 40-hex beats branch", fake40, .error .notFound),
+      ("64-hex branch resolves in SHA-1 repo", fake64, .ok h2),
+      ("refs/heads/ beats literal branch", "refs/heads/main", .ok h2),
+      ("refs/heads/ falls back to literal branch", "refs/heads/only", .ok h1),
+      ("heads/ beats literal branch", "heads/main", .ok h2),
+      ("heads/ falls back to literal branch", "heads/only2", .ok h1)] do
+    let (res, w') ← stepObserved s!"revParseCommit {lbl}" cds others w
+      (revParseCommit repo rev) (.revParseCommit repo rev {}) Outcome.commit
+    check (res == want) s!"revParseCommit {lbl}: got {repr res}, want {repr want}"
+    w := w'
+  for (lbl, brName, rev, wantHead) in #[
+      ("full lower hex", "cb-hex", h1.hex, h1),
+      ("full upper hex", "cb-up", upFull, h1),
+      ("refs/heads/main", "cb-rhm", "refs/heads/main", h2),
+      ("heads/main", "cb-hm", "heads/main", h2)] do
+    let br : RefName := ⟨brName⟩
+    let (res, w') ← stepObserved s!"createBranch {lbl}" cds others w
+      (createBranch repo br (some rev)) (.createBranch repo br (some rev) false {}) Outcome.unit
+    expectOk s!"createBranch {lbl}" res
+    check ((← revParseCommit repo s!"refs/heads/{brName}") == .ok wantHead)
+      s!"createBranch {lbl} target commit"
+    w := w'
+  let (resCbMiss, w') ← stepObserved "createBranch missing full 40-hex" cds others w
+    (createBranch repo ⟨"cb-miss"⟩ (some fake40))
+    (.createBranch repo ⟨"cb-miss"⟩ (some fake40) false {}) Outcome.unit
+  expectErr "createBranch missing full 40-hex" .notFound resCbMiss
+  w := w'
+  for (lbl, target, wantHs) in #[
+      ("create full hex", SwitchTarget.create ⟨"sw-hex"⟩ (some h1.hex) false, HeadState.attached ⟨"sw-hex"⟩ (some h1)),
+      ("create refs/heads/main", .create ⟨"sw-rhm"⟩ (some "refs/heads/main") false, .attached ⟨"sw-rhm"⟩ (some h2)),
+      ("create heads/main", .create ⟨"sw-hm"⟩ (some "heads/main") false, .attached ⟨"sw-hm"⟩ (some h2)),
+      ("detach full hex", .detach h1.hex, .detached h1),
+      ("detach refs/heads/main", .detach "refs/heads/main", .detached h2),
+      ("detach heads/main", .detach "heads/main", .detached h2)] do
+    let (res, wNext) ← stepObserved s!"switch {lbl}" cds others w
+      (switch repo target) (.switch repo target false {}) Outcome.unit
+    expectOk s!"switch {lbl}" res
+    check ((← headState repo) == .ok wantHs) s!"switch {lbl} headState"
+    w := wNext
+  let (resBareDet, wNext) ← stepObserved "switch detach bare stays notARepo" cds others w
+    (switch bare (.detach "no-such-rev")) (.switch bare (.detach "no-such-rev") false {}) Outcome.unit
+  expectErr "switch detach bare stays notARepo" .notARepo resBareDet
+  w := wNext
+  for (lbl, wtPath, brName, rev, wantCid) in #[
+      ("full hex", wtHex, "wt-hex", h1.hex, h1),
+      ("refs/heads/main", wtRhm, "wt-rhm", "refs/heads/main", h2)] do
+    let wtOpts : WorktreeAddOptions := { path := wtPath, newBranch? := some ⟨brName⟩, target? := some rev }
+    let (res, wStep) ← stepObserved s!"worktreeAdd -b {lbl}" cds others w
+      (worktreeAdd repo wtOpts) (.worktreeAdd repo wtOpts {}) Outcome.unit
+    expectOk s!"worktreeAdd -b {lbl}" res
+    check ((← headState wtPath) == .ok (.attached ⟨brName⟩ (some wantCid)))
+      s!"worktreeAdd -b {lbl} headState"
+    w := wStep
+  let wtMissOpts : WorktreeAddOptions := { path := wtMiss, detach := true, target? := some fake40 }
+  let (resWtMiss, _) ← stepObserved "worktreeAdd detach missing full 40-hex" cds others w
+    (worktreeAdd repo wtMissOpts) (.worktreeAdd repo wtMissOpts {}) Outcome.unit
+  expectErr "worktreeAdd detach missing full 40-hex" .notFound resWtMiss
+  let some rSnap := w.repos.get? repoCd | fail "missing rev-prec repo snapshot"
+  let rWithShort : RepoState := { rSnap with branches := rSnap.branches.insert ⟨shortLower⟩ h2 }
+  check (resolveRev rWithShort none shortLower == some h2)
+    "short lowercase hex branch beats commit prefix"
+  check (resolveRev rWithShort none shortUpper == some h1)
+    "unmatched uppercase short hex prefix resolves commit"
+  let c256 : CommitId := ⟨"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"⟩
+  let r256 : RepoState := {
+    mainPath := "/r256".toUTF8
+    commits := ({} : Std.HashMap CommitId CommitNode).insert c256 {}
+    branches := ({} : Std.HashMap RefName CommitId)
+      |>.insert ⟨fake40⟩ c256
+      |>.insert ⟨fake64⟩ c256
+    worktrees := ({} : Std.HashMap ByteArray WorktreeState).insert "/r256".toUTF8 { head := .detached c256 }
+  }
+  check (resolveRev r256 none fake40 == some c256) "40-hex branch resolves in SHA-256 model repo"
+  check (resolveRev r256 none fake64 == none) "missing 64-hex shadows branch in SHA-256 model repo"
+
+private def runDirectedRuntimeGuardRegressions (root : ByteArray) (mainBr : RefName) : IO Unit := do
+  runDirectedBlockedWorktreeNewBranch root mainBr
+  runDirectedUncappedUnitMutations root mainBr
+  runDirectedRevPrecedence root mainBr
+
 private def runDirectedRegressions (root : ByteArray) (mainBr : RefName) : IO Unit := do
   let unbPeer := joinStr root "unborn-peer"
   let unbPeerCd := defaultCd unbPeer false
@@ -1388,6 +1640,8 @@ private def runDirectedRegressions (root : ByteArray) (mainBr : RefName) : IO Un
     (← createBranch packRepo ⟨"baz"⟩)
   expectErr "packed worktreeAdd newline collision stays commandFailed" .commandFailed
     (← worktreeAdd packRepo { path := joinStr root "pack-wt-baz", newBranch? := some ⟨"baz"⟩ })
+  runDirectedRuntimeGuardRegressions root mainBr
+
 
 private def runDirectedTail (root repo mainCd nonEmptyDir binRel : ByteArray) (mainBr : RefName)
     (c1 c2 : CommitId) (cds others : Array ByteArray) (w0 : WorldState) : IO Unit := do
