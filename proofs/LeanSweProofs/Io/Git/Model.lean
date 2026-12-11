@@ -274,14 +274,16 @@ private def isIdentCrudByte (b : UInt8) : Bool :=
   b ≤ 0x20 || b == 0x22 || b == 0x27 || b == 0x2C || b == 0x3A ||
     b == 0x3B || b == 0x3C || b == 0x3E || b == 0x5C
 
-private def isForbiddenIdentByte (b : UInt8) : Bool :=
-  b == 0 || b == 0x0A || b == 0x3C || b == 0x3E
+private def isForbiddenIdentChar (c : Char) : Bool :=
+  let n := c.val
+  n == 0 || n == 0x0A || n == 0x3C || n == 0x3E ||
+    (0xFDD0 ≤ n && n ≤ 0xFDEF) || (n &&& 0xFFFE) == 0xFFFE
 
 private def validIdent (s : String) : Bool :=
   let bs := s.toUTF8
   if h : 0 < bs.size then
     !isIdentCrudByte bs[0] && !isIdentCrudByte bs[bs.size - 1] &&
-      allBytes bs (!isForbiddenIdentByte ·)
+      s.all (!isForbiddenIdentChar ·)
   else
     false
 

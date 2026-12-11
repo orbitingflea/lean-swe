@@ -1557,6 +1557,11 @@ private def runDirectedIdentValidation (root : ByteArray) (mainBr : RefName) : I
   for b in (#[0x00, 0x0A, 0x3C, 0x3E] : Array UInt8) do
     let ch := String.ofList [Char.ofNat b.toNat]
     rejected := rejected.push ("A" ++ ch ++ "B")
+  let nonchars := (Array.range 32).map (· + 0xFDD0) ++
+    (Array.range 17).flatMap (fun p => #[(p <<< 16) ||| 0xFFFE, (p <<< 16) ||| 0xFFFF])
+  for cp in nonchars do
+    let ch := String.ofList [Char.ofNat cp]
+    rejected := rejected.push ch |>.push ("é" ++ ch) |>.push ("A" ++ ch ++ "B")
   for bad in rejected do
     for slot in [:4] do
       let (label, co) := mkSlotOpts slot bad
@@ -1572,7 +1577,12 @@ private def runDirectedIdentValidation (root : ByteArray) (mainBr : RefName) : I
     "Alice Smith", "O'Brien", "Doe, Jane", "Dr. A. B.", "a.b@example.org",
     ".", ".lead", "trail.", "A:B;C\"D\\E'F,G.H", "A  B",
     "\x7f", "\x7fA", "A\x7f", "A\x7fB", "A\tB", "A\rB", "A\x01B", "A\x1fB",
-    "é", "José García", "田中太郎", "🚀"
+    "é", "José García", "田中太郎", "🚀",
+    String.ofList [Char.ofNat 0xFDCF],
+    String.ofList [Char.ofNat 0xFDF0],
+    String.ofList [Char.ofNat 0xFFFD],
+    String.ofList [Char.ofNat 0x1FFFD],
+    String.ofList [Char.ofNat 0x10FFFD]
   ]
   for n in [:127] do
     let b := UInt8.ofNat (n + 1)
